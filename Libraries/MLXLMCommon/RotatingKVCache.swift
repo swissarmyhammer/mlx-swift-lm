@@ -198,15 +198,33 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
     }
 
     private func retainedView(tail: Int) -> (MLXArray, MLXArray)? {
-        guard let keys = self.keys, let values = self.values else { return nil }
+        guard let keys, let values, let ranges = retainedRanges(tail: tail) else { return nil }
+        return (rows(of: keys, in: ranges), rows(of: values, in: ranges))
+    }
+
+    /// Storage rows holding the trailing `tail` entries, in chronological order.
+    private func retainedRanges(tail: Int) -> [Range<Int>]? {
+        guard let keys else { return nil }
 
         let available = liveRows
         let prefix = Swift.min(keep, available)
         let requested = Swift.min(Swift.max(tail, 0), available)
         let bound = Swift.max(requested, prefix)
-        let ranges = rowRanges(
+        return rowRanges(
             prefix: prefix, recent: bound - prefix, end: keys.dim(HeadRowsAxis.row))
-        return (rows(of: keys, in: ranges), rows(of: values, in: ranges))
+    }
+
+    /// Marks the storage rows inside the attention window, so a decode step can attend the
+    /// ring in place and leave the rewind reserve, and any vacant rows, out.
+    private func attentionWindowMask(rows: Int) -> MLXArray? {
+        guard rows > maxCacheSize, let ranges = retainedRanges(tail: maxCacheSize) else {
+            return nil
+        }
+        var inWindow = [Bool](repeating: false, count: rows)
+        for range in ranges {
+            inWindow.replaceSubrange(range, with: repeatElement(true, count: range.count))
+        }
+        return MLXArray(inWindow)
     }
 
     /// The live keys and values in temporal order, the rewind reserve left out.
@@ -409,6 +427,38 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
             preconditionFailure("An in-place RotatingKVCache write leaves its buffers")
         }
         return result
+    }
+
+    /// Attends a single decode token to the ring in place when a rewind reserve is configured.
+    ///
+    /// ``update(keys:values:)`` returns a copy of the window without the reserve rows. This
+    /// masks the reserve rows instead, so a reserve costs no copy per token. Other writes and
+    /// caller-supplied masks take the ``update(keys:values:)`` path unchanged.
+    ///
+    /// Unlike upstream, this cache does not conform to ``KVCacheAttentionProtocol``: fork
+    /// attention paths (the prefill kernel, Inkling 2, DeepSeek-V4) treat a conforming cache as
+    /// one that owns its attention and leave their fast paths for it.
+    /// ``attentionWithCacheUpdate(queries:keys:values:cache:scale:mask:sinks:)`` calls this.
+    public func updateAndAttend(
+        queries: MLXArray,
+        keys: MLXArray,
+        values: MLXArray,
+        scale: Float,
+        mask: MLXFast.ScaledDotProductAttentionMaskMode,
+        sinks: MLXArray? = nil
+    ) -> MLXArray {
+        guard rewindCapacity > 0, keys.dim(HeadRowsAxis.row) == 1, case .none = mask else {
+            let (cachedKeys, cachedValues) = update(keys: keys, values: values)
+            return MLXFast.scaledDotProductAttention(
+                queries: queries, keys: cachedKeys, values: cachedValues, scale: scale,
+                mask: mask, sinks: sinks)
+        }
+        wrappedFlag = wrapped
+        let (ringKeys, ringValues) = updateInPlace(keys: keys, values: values)
+        let windowMask = attentionWindowMask(rows: ringKeys.dim(HeadRowsAxis.row))
+        return MLXFast.scaledDotProductAttention(
+            queries: queries, keys: ringKeys, values: ringValues, scale: scale,
+            mask: windowMask.map { .array($0) } ?? .none, sinks: sinks)
     }
 
     public override var state: [MLXArray] {

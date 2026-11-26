@@ -166,6 +166,9 @@ public func attentionWithCacheUpdate(
             queries: queries, keys: keys, values: values,
             scale: scale, mask: mask
         )
+    } else if let rotatingCache = cache as? RotatingKVCache {
+        return rotatingCache.updateAndAttend(
+            queries: queries, keys: keys, values: values, scale: scale, mask: mask, sinks: sinks)
     } else if let attentionCache = cache as? KVCacheAttentionProtocol {
         return attentionCache.updateAndAttend(
             queries: queries,
