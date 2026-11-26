@@ -147,6 +147,7 @@ public struct DeferredTokenLogProbabilities {
     let chosenLogProbability: MLXArray
     let topTokenIDs: MLXArray?
     let topLogProbabilities: MLXArray?
+    let entropy: MLXArray
 
     init(logProbabilities: MLXArray, token: MLXArray, topK: Int) {
         self.token = token
@@ -155,6 +156,7 @@ public struct DeferredTokenLogProbabilities {
         let tokenIndices = token[0..., .newAxis]
         self.chosenLogProbability = takeAlong(logProbabilities, tokenIndices, axis: -1)
             .asType(.float32)
+        self.entropy = Self.entropy(of: logProbabilities)
 
         let count = clampedCount(topK, to: logProbabilities.dim(-1))
         guard count > 0 else {
@@ -179,8 +181,19 @@ public struct DeferredTokenLogProbabilities {
             .asType(.float32)
     }
 
+    /// The entropy of each row of normalized log probabilities, in nats.
+    ///
+    /// Sums in `float32`: a `float16` sum over a large vocabulary loses precision. A token
+    /// with probability zero adds nothing, so a masked logit cannot give `0 * -inf = NaN`.
+    private static func entropy(of logProbabilities: MLXArray) -> MLXArray {
+        let logProbabilities = logProbabilities.asType(.float32)
+        let probabilities = exp(logProbabilities)
+        let terms = MLX.where(probabilities .> 0, probabilities * logProbabilities, 0)
+        return -terms.sum(axis: -1)
+    }
+
     var arrays: [MLXArray] {
-        [chosenLogProbability, topTokenIDs, topLogProbabilities].compactMap { $0 }
+        [chosenLogProbability, topTokenIDs, topLogProbabilities, entropy].compactMap { $0 }
     }
 
     /// Copies the values from the GPU into a `Sendable` value.
@@ -202,7 +215,8 @@ public struct DeferredTokenLogProbabilities {
             chosen: .init(
                 token: token.item(Int.self),
                 logProbability: chosenLogProbability.item(Float.self)),
-            topLogProbabilities: materializedTopLogProbabilities)
+            topLogProbabilities: materializedTopLogProbabilities,
+            entropy: entropy.item(Float.self))
     }
 }
 

@@ -146,12 +146,21 @@ public struct GenerateTokenLogProbabilities: Sendable, Equatable {
     /// top candidates.
     public let topLogProbabilities: [GenerateTokenLogProbability]
 
+    /// The Shannon entropy, in nats, of the distribution over the whole vocabulary.
+    ///
+    /// The top candidates alone cannot give this value: the probability outside them can
+    /// spread over many tokens. Iterators always report it; `nil` means the value was
+    /// built without it.
+    public let entropy: Float?
+
     public init(
         chosen: GenerateTokenLogProbability,
-        topLogProbabilities: [GenerateTokenLogProbability] = []
+        topLogProbabilities: [GenerateTokenLogProbability] = [],
+        entropy: Float? = nil
     ) {
         self.chosen = chosen
         self.topLogProbabilities = topLogProbabilities
+        self.entropy = entropy
     }
 }
 
