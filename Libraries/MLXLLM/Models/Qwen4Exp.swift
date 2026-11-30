@@ -497,6 +497,16 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
     }
 }
 
+extension Qwen4ExpModel: Qwen4ExpMTPTarget {
+    /// The shape of the pre-mixer streams that a call writes to `mtpLastHiddenStatesKey`.
+    public var mtpHyperStreams: Qwen4ExpHyperStreamShape {
+        let text = configuration.textConfiguration
+        return Qwen4ExpHyperStreamShape(
+            hiddenSize: text.hiddenSize, streamCount: text.hyperConnectionCount,
+            vocabularySize: text.vocabularySize)
+    }
+}
+
 extension Qwen4ExpModel: LoRAModel {
     /// The decoder layers.
     public var loraLayers: [Module] {

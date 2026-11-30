@@ -109,6 +109,16 @@ struct Qwen4ExpModelTests {
         #expect(qwen4ExpMaxDifference(streams, expected) <= Self.referenceTolerance)
     }
 
+    @Test("the MTP target states the width of the streams it emits")
+    func mtpTargetStatesTheStreamWidth() throws {
+        let target: any Qwen4ExpMTPTarget = Qwen4ExpModel(
+            try Qwen4ExpTinyFixture.configuration())
+
+        let expected = try Qwen4ExpTinyFixture.golden("hyperStreams")
+
+        #expect(target.mtpHyperStreams.rowWidth == expected.dim(-1))
+    }
+
     @Test("a call that does not ask for the drafter state emits none")
     func plainCallEmitsNoDrafterState() async throws {
         let model = try await Qwen4ExpTinyFixture.loadModel()
