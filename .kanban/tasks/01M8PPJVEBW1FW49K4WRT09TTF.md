@@ -32,6 +32,20 @@ comments:
   id: 01m8pvq20dcg66exrcf96v3rsy
   text: 'Full run on f91edbc6 (build with xctest per CLAUDE.md), all five bundles exit 0: MLXLMTests XCTest 1288/0 failures + Swift Testing 2919 passed (3 pre-existing known issues, same as ^vh5rfq1''s run); MLXGuidedGenerationTests 96; MLXFoundationModelsTests 776; CXGrammarTests 7; MLXHuggingFaceMacrosTests 11. Waiting for ^nrkamm2 on qwen4-exp for step 2.'
   timestamp: 2026-11-30T18:33:14.509031+00:00
+- actor: claude-code
+  id: 01m8py10fqcbfhxsv275971rbp
+  text: 'Step 2 landed as ce03015b (rebased onto qwen4-exp 41c0cc22, clean): Qwen4ExpTensorParallelPlan + Qwen4ExpDecoderLayer makeShards/shard + Qwen4ExpModel: TensorParallelShardable; qwen4_exp in shardableModelFamilies; MoE group all-sum on the model''s own Qwen4ExpSparseMoeBlock (float32 router, the one MoE per coordinator); GDN edits limited to the head split (adoptShardedHeads sets keyHeads/valueHeads; projections, conv1d, A_log, dt_bias, out_proj) — no snapshot/cache path touched; PLE edits limited to lookup + keepRows(summingAcross:) all-sum. Config reads split_ngram_parts (real config: text_config.split_ngram_parts = 128); sanitize throws Qwen4ExpCheckpointError.ngramShardLayoutMismatch if the checkpoint shards differ from the stated layout (128 x ceil(sum/128)). Tiny shard checkpoint recipe (TinyShardCheckpoint "qwen4_exp": 4 layers, 2 PLE layers each with a straddling head, 4-bit gs32 + 8-bit gs64 routers). In-process tests green: plan (7), GDN and MoE share sums (2), placement (2: every layer tensor split/whole/ngram exactly as agreed; every non-layer tensor whole), sanitize (17), TinyShardCheckpointTests, RemoteModelExecutorTests (52). Running scripts/shard-check.sh --tiny qwen4_exp (2 ring processes on localhost: teacher-forced + announce) now.'
+  timestamp: 2026-11-30T19:13:37.783542+00:00
+- actor: claude-code
+  id: 01m8pyssn89de5amr4bfmfy875
+  text: |-
+    ### implement — changed
+    - evidence: branch worktree-agent-a10c0775f5c76c224 at ce03015b (on qwen4-exp 41c0cc22); step 1 f91edbc6 already merged (d467e770). Files: Libraries/MLXLLM/Models/{Qwen4ExpTensorParallel (new), Qwen4ExpAttention, Qwen4ExpPLE, Qwen4Exp (MoE all-sum only), Qwen4ExpCheckpoint, Qwen4ExpSanitize, Qwen4ExpConfiguration}.swift, Libraries/MLXLMCommon/Remote/RemoteModelExecutor.swift, distributed-inference.md, Tests/MLXLMTestSupport/{TinyShardCheckpoint, TensorParallelShares}.swift, Tests/MLXLMTests/{Qwen4ExpTensorParallelTests, Qwen4ExpModelTensorParallelTests (new), Qwen4ExpSanitizeTests, Qwen4ExpCheckpointTests}.swift.
+    - scripts/shard-check.sh --tiny qwen4_exp (2 ring processes, localhost): PASS teacher-forced (prefill + 8 decode, max abs logit diff 4e-4, argmax agrees 9/9) and PASS announce (tokens equal). Covers the PLE all-sum with a straddling head on both PLE layers.
+    - five bundles (swift build --build-tests + xcrun xctest): MLXLMTests 1293 XCTest + 2981 Swift Testing, 0 failures (3 pre-existing known issues); MLXGuidedGenerationTests 96; MLXFoundationModelsTests 776; CXGrammarTests 7; MLXHuggingFaceMacrosTests 11. No new warnings.
+    - placement deviation: none. Notes: (1) the PLE shard rows come from text_config.split_ngram_parts (128) as ceil(320,001,446/128)=2,500,012, and sanitize now rejects a checkpoint whose shards differ; (2) load transient: the sharded loader evaluates each layer whole before splitting, so layer 1's full n-gram tables (29.8 GiB) materialize once per rank before the window slice (with the weight-broadcast hook they cross the link); steady state is the agreed ~52 GiB/rank.
+    - next: real 2-Mac run (not started), coordinated by the user; then /review.
+  timestamp: 2026-11-30T19:27:09.992183+00:00
 depends_on:
 - 01M8PPHCDB20S7EBCYWVH5RFQ1
 - 01M8PPHQ511PZDWPZ9BH31NQGP

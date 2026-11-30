@@ -30,6 +30,25 @@ comments:
     - Open: progress byte count (safetensorsByteCount) still counts the whole directory for a drafter load, since it runs before the model exists; only the progress fraction is affected (Inkling has the same).
     - Waiting for ^nrkamm2 on qwen4-exp for the end-to-end tests (greedy MTP == plain greedy, two-turn ChatSession reuse, CacheList fallback measurement).
   timestamp: 2026-11-30T18:44:12.642788+00:00
+- actor: claude-code
+  id: 01m8pxyw50sbxyzcn75c5fge7k
+  text: |-
+    After ^nrkamm2 (2236adf9): eb21b71c switches the drafter to Qwen4ExpConfiguration + Qwen4ExpDecoderLayer(.fullAttention, pleLayerIndex: nil), so qwen4_exp has ONE MoE (the model's float32 router); the Qwen35SparseMoeBlock size init is reverted. All drafter goldens still pass.
+
+    BLOCKER for the end-to-end acceptance (measured, not guessed): MTPSpeculativeTokenIterator on the tiny Qwen4ExpModel throws `.unsupportedSpeculativeCache` at init (test Qwen4ExpMTPGenerationTests, uncommitted). Cause:
+    - The iterator verifies either in place (target conforms to SpeculativeCacheRewindModel, recurrent leaves keep per-token snapshot slots, canRewindSpeculativeVerify) or through a staged round (KVCacheStorage.beginRound).
+    - Staged rounds can never serve this target: KVCacheRoundStrategyFactory returns nil for every recurrent leaf (ArraysCache GDN/PLE), independent of CacheList. So "teach staged rounds about a two-child CacheList" would not help.
+    - In place already handles CacheList (canRewindSpeculativeVerify and rewindSpeculativeEntries recurse/trim a CacheList). What is missing is target-side: Qwen4ExpModel is not a SpeculativeCacheRewindModel, its GDN does not save GatedDeltaDecodeKernel snapshots under mtpVerifyKeepsSnapshotsKey, and its linear caches are plain ArraysCache (MambaCache.selectSpeculativeSlot restores 2 slots only). The 4-slot PLE caches also need their PLE conv state (slot 2) and n-gram context (slot 3) rewound per verify token.
+    DECISION on ^h31nqgp: keep CacheList; do not add CacheList to staged rounds (dead path for a hybrid target). MTP for qwen4_exp requires in-place verify in the target. Asked the coordinator whether I implement that (Qwen4Exp.swift/GDN/PLE caches, owned by ^nrkamm2) or whether it goes to a new card.
+  timestamp: 2026-11-30T19:12:27.808878+00:00
+- actor: claude-code
+  id: 01m8pxz9xwbk3qzrrmv1yy8gt5
+  text: |-
+    ### implement — stuck
+    - evidence: branch qwen4-exp-mtp, commits d428896a (named weight files), 667a6253 (drafter), eb21b71c (drafter on the model's config/decoder layer/MoE); all merged-able on top of qwen4-exp 2236adf9, not pushed. Before the rebase all five bundles were green: MLXLMTests 1293 XCTest + 2929 Swift Testing, 3 known issues already in the suite; MLXGuidedGenerationTests 96; MLXFoundationModelsTests 776; CXGrammarTests 7; MLXHuggingFaceMacrosTests 11. After eb21b71c, all qwen4_exp MTP drafter suites pass. The 2 uncommitted end-to-end tests fail with .unsupportedSpeculativeCache.
+    - blocker: the target has no in-place speculative verify (no SpeculativeCacheRewindModel, no GDN snapshot slots, no rewind of the PLE slots), and a staged round cannot hold recurrent leaves. The greedy MTP == plain test, the acceptance rate and the two-turn ChatSession MTP test cannot run until this exists.
+    - next: the coordinator decides whether this card implements the target's in-place verify or a new card does it.
+  timestamp: 2026-11-30T19:12:41.916141+00:00
 depends_on:
 - 01M8PPHCDB20S7EBCYWVH5RFQ1
 - 01M8PPHQ511PZDWPZ9BH31NQGP
