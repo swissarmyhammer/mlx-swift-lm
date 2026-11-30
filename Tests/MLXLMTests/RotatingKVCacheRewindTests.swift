@@ -527,4 +527,33 @@ final class RotatingKVCacheRewindTests: XCTestCase {
             }
         }
     }
+
+    func testSinksReachTheInPlaceDecodeAttention() {
+        // The fork's attentionWithCacheUpdate takes sinks (GPT-OSS, Flint, DeepSeek-V4). The
+        // in-place path must keep them, or a sink head would attend as if it had none.
+        let sinks = MLXArray([0.8] as [Float])
+        let cache = RotatingKVCache(maxSize: 8, keep: 2, step: 4, rewindCapacity: 5)
+        let reference = RotatingKVCache(maxSize: 8, keep: 2, step: 4, rewindCapacity: 5)
+        for position in 0 ..< 30 {
+            let positions = position ..< (position + 1)
+            let actual = attentionWithCacheUpdate(
+                queries: query(1), keys: keyRows(positions), values: valueRows(positions),
+                cache: cache, scale: 1, sinks: sinks)
+            let (keys, values) = reference.update(
+                keys: keyRows(positions), values: valueRows(positions))
+            let expected = MLXFast.scaledDotProductAttention(
+                queries: query(1), keys: keys, values: values, scale: 1, mask: .none,
+                sinks: sinks)
+            XCTAssertTrue(
+                allClose(actual, expected, atol: 1e-5).item(Bool.self), "position=\(position)")
+        }
+    }
+
+    func testRotatingCacheDoesNotOwnItsAttention() {
+        // Fork attention paths read a KVCacheAttentionProtocol cache as one that attends in its
+        // own way: the prefill kernel leaves its fast path, and Inkling 2 stops with a
+        // precondition. The in-place decode is reached through attentionWithCacheUpdate.
+        let cache: KVCache = RotatingKVCache(maxSize: 8, rewindCapacity: 4)
+        XCTAssertFalse(cache is KVCacheAttentionProtocol)
+    }
 }
