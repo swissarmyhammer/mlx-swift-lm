@@ -1,0 +1,78 @@
+// Copyright © 2026 Apple Inc.
+
+import Foundation
+import MLX
+import Testing
+
+@testable import MLXLLM
+@testable import MLXLMCommon
+
+/// The tiny `qwen4_exp` checkpoint in the real (mlx-vlm) naming, and the goldens the mlx-lm
+/// reference computed from it.
+///
+/// `tools/qwen4exp_model_goldens.py` writes both resources: `Resources/Qwen4ExpTiny` holds
+/// `config.json` and `model.safetensors` in the layout of
+/// `mlx-community/Qwen3.8-Flash-Next-4bit-mtp` (keys under `language_model.`, the n-gram tables
+/// as `shards.K`, `block_inject_weight`, `w` norms, 8-bit gs64 router and shared expert gate,
+/// extra `mtp.*` and `vision_tower.*` tensors), and `Resources/Qwen4ExpTinyGoldens.safetensors`
+/// holds what the reference computes after its own `sanitize` loads that checkpoint.
+enum Qwen4ExpTinyFixture {
+    /// The name of the checkpoint directory among the resources of the bundle.
+    private static let checkpointName = "Qwen4ExpTiny"
+
+    /// The name of the golden file among the resources of the bundle.
+    private static let goldensName = "Qwen4ExpTinyGoldens"
+
+    /// The extension of a weight file.
+    private static let weightsExtension = "safetensors"
+
+    /// The tokens the reference prefilled in its chunked run, `[start, end)` each.
+    static let referenceChunks = [0 ..< 7, 7 ..< 13, 13 ..< 20]
+
+    /// The directory of the tiny checkpoint.
+    static func directory() throws -> URL {
+        try #require(Bundle.module.url(forResource: checkpointName, withExtension: nil))
+    }
+
+    /// The configuration of the tiny checkpoint.
+    static func configuration() throws -> Qwen4ExpConfiguration {
+        let data = try Data(contentsOf: directory().appendingPathComponent("config.json"))
+        return try JSONDecoder().decode(Qwen4ExpConfiguration.self, from: data)
+    }
+
+    /// The tiny model with the weights of the checkpoint, loaded as the model factory loads
+    /// them: through `prepareCheckpoint`, with the per-layer quantization of `config.json`.
+    static func loadModel() async throws -> Qwen4ExpModel {
+        let directory = try directory()
+        let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
+        let base = try JSONDecoder().decode(BaseConfiguration.self, from: data)
+        let model = Qwen4ExpModel(try configuration())
+        try await loadWeights(
+            modelDirectory: directory, model: model,
+            perLayerQuantization: base.perLayerQuantization)
+        return model
+    }
+
+    /// The raw tensors of the checkpoint, before any sanitize.
+    static func rawCheckpoint() throws -> ModelCheckpoint {
+        let directory = try directory()
+        let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
+        let base = try JSONDecoder().decode(BaseConfiguration.self, from: data)
+        let weights = try loadArrays(
+            url: directory.appendingPathComponent("model.\(weightsExtension)"))
+        return ModelCheckpoint(weights: weights, perLayerQuantization: base.perLayerQuantization)
+    }
+
+    /// The goldens of the reference, by name: `ids`, `logits`, `hyperStreams`,
+    /// `chunkedLogits`, `decodeTokens` and `decodeLogits`.
+    static func goldens() throws -> [String: MLXArray] {
+        let url = try #require(
+            Bundle.module.url(forResource: goldensName, withExtension: weightsExtension))
+        return try loadArrays(url: url)
+    }
+
+    /// The golden named `name`.
+    static func golden(_ name: String) throws -> MLXArray {
+        try #require(try goldens()[name])
+    }
+}

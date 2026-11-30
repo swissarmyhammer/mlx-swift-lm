@@ -41,6 +41,7 @@ enum HybridRecurrentModelFixture: String, CaseIterable, Sendable {
     case prismHadamardQwen35
     case prismHadamardQwen35VL
     case inkling2
+    case qwen4Exp
 
     /// The seed of the initializer weights of each tiny model.
     private static let weightSeed: UInt64 = 43
@@ -146,6 +147,11 @@ enum HybridRecurrentModelFixture: String, CaseIterable, Sendable {
             // four convolution states. Layers 0, 1, 2 and 4 have a window of 8 tokens, thus the
             // prompt and its tail wrap their rotating caches.
             return try Inkling2ModelTests.makeModel()
+        case .qwen4Exp:
+            // The tiny qwen4_exp model of `Qwen4ExpModelTests`: linear layers 0 and 2 with a
+            // PLE, each with an `ArraysCache` of four slots, and full-attention layers 1 and 3,
+            // each with a `CacheList` of the attention and the indexer cache.
+            return Qwen4ExpModel(try Qwen4ExpTinyFixture.configuration())
         }
     }
 

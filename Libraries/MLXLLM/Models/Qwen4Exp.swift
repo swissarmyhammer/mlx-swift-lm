@@ -1,0 +1,524 @@
+// Copyright © 2026 Apple Inc.
+
+// Port of the `qwen4_exp` model of mlx-lm bf0446b (`mlx_lm/models/qwen4_exp/layers.py`:
+// `RMSNormGated`, `GatedDeltaNet`, `SparseMoeBlock`, `DecoderLayer`; `model.py`:
+// `Qwen4ExpModel`, `Model`). The attention is in `Qwen4ExpAttention.swift`, the PLE in
+// `Qwen4ExpPLE.swift`, the hyper connections in `Qwen4ExpHyperConnection.swift` and the
+// checkpoint rules in `Qwen4ExpCheckpoint.swift`.
+
+import Foundation
+import MLX
+import MLXLMCommon
+import MLXNN
+
+// MARK: - Gated delta net
+
+/// The gated RMSNorm of the `qwen4_exp` gated delta net: the norm of the output, times the
+/// activation of the gate, in float32. The checkpoint stores `weight` as is.
+final class Qwen4ExpRMSNormGated: Module {
+    /// The activation of the gate: `output_gate_type`.
+    enum Activation {
+        /// `sigmoid(gate)`, the `output_gate_type` of Qwen3.8-Flash-Next.
+        case sigmoid
+        /// `silu(gate)`, any other `output_gate_type`.
+        case silu
+
+        /// The activation `outputGateType` names, as the reference reads it.
+        init(outputGateType: String) {
+            self = outputGateType == "sigmoid" ? .sigmoid : .silu
+        }
+    }
+
+    @ParameterInfo(key: "weight") var weight: MLXArray
+
+    /// The epsilon of the norm.
+    let eps: Float
+
+    /// The activation of the gate.
+    let activation: Activation
+
+    init(dimensions: Int, activation: Activation, eps: Float) {
+        self.eps = eps
+        self.activation = activation
+        _weight.wrappedValue = MLXArray.ones([dimensions])
+        super.init()
+    }
+
+    /// The normed `x` times the activated `gate`, rounded once to the dtype of `x`.
+    func callAsFunction(_ x: MLXArray, gate: MLXArray) -> MLXArray {
+        let normed = MLXFast.rmsNorm(x, weight: weight, eps: eps)
+        let gate32 = gate.asType(.float32)
+        let activated =
+            switch activation {
+            case .sigmoid: sigmoid(gate32)
+            case .silu: silu(gate32)
+            }
+        return (normed * activated).asType(x.dtype)
+    }
+}
+
+/// The gated delta net of a `qwen4_exp` linear-attention layer.
+///
+/// Unlike Qwen 3.5 it gates its output with `output_gate_type` (sigmoid in Qwen3.8-Flash-Next),
+/// so it runs the op path of the gated delta rule and not the fused decode kernels of
+/// ``Qwen35GatedDeltaNet``, whose output norm is a SwiGLU. Its cache slots are
+/// ``convStateSlot`` and ``recurrentStateSlot``; a PLE in the same layer adds the slots of
+/// ``Qwen4ExpPLECacheSlot``. The net advances the cache once per call, after the PLE read the
+/// lengths of the cache.
+///
+/// The head counts are stored properties, so that a tensor-parallel rank can take its share of
+/// them along with its share of the projections.
+final class Qwen4ExpGatedDeltaNet: Module {
+    /// The cache slot of the conv state: the last `convKernelSize - 1` conv inputs.
+    static let convStateSlot = 0
+
+    /// The cache slot of the recurrent state, float32 `[B, valueHeads, valueHeadDim,
+    /// keyHeadDim]`.
+    static let recurrentStateSlot = 1
+
+    /// The slots of the `ArraysCache` of a linear layer without a PLE.
+    static let cacheSlotCount = 2
+
+    /// The query and the key each take `keyDim` channels of the conv, ahead of the `valueDim`
+    /// channels of the value.
+    static let queryKeyParts = 2
+
+    /// The width of the hidden state.
+    let hiddenSize: Int
+    /// The value heads.
+    var valueHeads: Int
+    /// The key heads.
+    var keyHeads: Int
+    /// The width of one key head.
+    let keyHeadDim: Int
+    /// The width of one value head.
+    let valueHeadDim: Int
+    /// The kernel size of the depthwise conv.
+    let convKernelSize: Int
+
+    @ModuleInfo(key: "conv1d") var conv1d: Conv1d
+    @ModuleInfo(key: "in_proj_qkv") var inProjQKV: Linear
+    @ModuleInfo(key: "in_proj_z") var inProjZ: Linear
+    @ModuleInfo(key: "in_proj_b") var inProjB: Linear
+    @ModuleInfo(key: "in_proj_a") var inProjA: Linear
+    @ParameterInfo(key: "dt_bias") var dtBias: MLXArray
+    @ParameterInfo(key: "A_log") var aLog: MLXArray
+    @ModuleInfo(key: "norm") var norm: Qwen4ExpRMSNormGated
+    @ModuleInfo(key: "out_proj") var outProj: Linear
+
+    init(_ configuration: Qwen4ExpTextConfiguration) {
+        let c = configuration
+        hiddenSize = c.hiddenSize
+        valueHeads = c.linearValueHeads
+        keyHeads = c.linearKeyHeads
+        keyHeadDim = c.linearKeyHeadDim
+        valueHeadDim = c.linearValueHeadDim
+        convKernelSize = c.linearConvKernelSize
+        let keyDim = c.linearKeyHeads * c.linearKeyHeadDim
+        let valueDim = c.linearValueHeads * c.linearValueHeadDim
+        let convDim = keyDim * Self.queryKeyParts + valueDim
+        _conv1d.wrappedValue = Conv1d(
+            inputChannels: convDim, outputChannels: convDim, kernelSize: c.linearConvKernelSize,
+            stride: 1, padding: 0, dilation: 1, groups: convDim, bias: false)
+        _inProjQKV.wrappedValue = Linear(c.hiddenSize, convDim, bias: false)
+        _inProjZ.wrappedValue = Linear(c.hiddenSize, valueDim, bias: false)
+        _inProjB.wrappedValue = Linear(c.hiddenSize, c.linearValueHeads, bias: false)
+        _inProjA.wrappedValue = Linear(c.hiddenSize, c.linearValueHeads, bias: false)
+        _dtBias.wrappedValue = MLXArray.ones([c.linearValueHeads])
+        _aLog.wrappedValue = MLXArray.zeros([c.linearValueHeads])
+        _norm.wrappedValue = Qwen4ExpRMSNormGated(
+            dimensions: c.linearValueHeadDim,
+            activation: .init(outputGateType: c.outputGateType), eps: c.rmsNormEps)
+        _outProj.wrappedValue = Linear(valueDim, c.hiddenSize, bias: false)
+        super.init()
+    }
+
+    /// The channels of the key part of the conv.
+    var keyDim: Int { keyHeads * keyHeadDim }
+
+    /// The channels of the value part of the conv.
+    var valueDim: Int { valueHeads * valueHeadDim }
+
+    /// The channels of the conv: the query, the key and the value.
+    var convDim: Int { keyDim * Self.queryKeyParts + valueDim }
+
+    /// The gated delta net of `x` after the state in `cache`.
+    ///
+    /// - Parameters:
+    ///   - x: the block input, `[B, S, hiddenSize]`.
+    ///   - mask: `[B, S]`, true at real tokens, or `nil` when no row is padded.
+    ///   - cache: the layer cache, which this call advances by `S`, or `nil`.
+    /// - Returns: `[B, S, hiddenSize]`.
+    func callAsFunction(_ x: MLXArray, mask: MLXArray?, cache: ArraysCache?) -> MLXArray {
+        let batch = x.dim(0)
+        let tokens = x.dim(1)
+        var qkv = inProjQKV(x)
+        let z = inProjZ(x).reshaped(batch, tokens, valueHeads, valueHeadDim)
+        let b = inProjB(x)
+        let a = inProjA(x)
+
+        if let mask {
+            qkv = MLX.where(mask[.ellipsis, .newAxis], qkv, MLXArray.zeros(like: qkv))
+        }
+        let convState =
+            cache?[Self.convStateSlot]
+            ?? MLXArray.zeros([batch, convKernelSize - 1, convDim], dtype: x.dtype)
+        let convInput = concatenated([convState, qkv], axis: 1)
+        if let cache {
+            cache[Self.convStateSlot] = Qwen4ExpPLELayer.keepLast(
+                convInput, count: convKernelSize - 1, lengths: cache.currentLengths)
+        }
+        let convOut = silu(conv1d(convInput))
+
+        let parts = split(convOut, indices: [keyDim, Self.queryKeyParts * keyDim], axis: -1)
+        let (q, k) = GatedDeltaQueryKeyNorm.normalized(
+            query: parts[0].reshaped(batch, tokens, keyHeads, keyHeadDim),
+            key: parts[1].reshaped(batch, tokens, keyHeads, keyHeadDim), dtype: x.dtype)
+        let v = parts[2].reshaped(batch, tokens, valueHeads, valueHeadDim)
+
+        let (out, state) = gatedDeltaUpdate(
+            q: q, k: k, v: v, a: a, b: b, aLog: aLog, dtBias: dtBias,
+            state: cache?[Self.recurrentStateSlot], mask: mask, useKernel: !training)
+        if let cache {
+            cache[Self.recurrentStateSlot] = state
+            cache.advance(tokens)
+        }
+        return outProj(norm(out, gate: z).reshaped(batch, tokens, -1))
+    }
+}
+
+// MARK: - Sparse MoE
+
+/// The sparse MoE block of `qwen4_exp`: float32 router logits, the softmax of the top-k logits,
+/// the routed experts, and a shared expert behind a sigmoid gate.
+final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+    /// The experts each token uses.
+    let topK: Int
+
+    @ModuleInfo(key: "gate") var gate: Linear
+    @ModuleInfo(key: "switch_mlp") var switchMLP: SwitchGLU
+    @ModuleInfo(key: "shared_expert") var sharedExpert: Qwen3NextMLP
+    @ModuleInfo(key: "shared_expert_gate") var sharedExpertGate: Linear
+
+    init(_ configuration: Qwen4ExpTextConfiguration) {
+        let c = configuration
+        topK = c.expertsPerToken
+        _gate.wrappedValue = Linear(c.hiddenSize, c.expertCount, bias: false)
+        _switchMLP.wrappedValue = SwitchGLU(
+            inputDims: c.hiddenSize, hiddenDims: c.moeIntermediateSize, numExperts: c.expertCount)
+        _sharedExpert.wrappedValue = Qwen3NextMLP(
+            dimensions: c.hiddenSize, hiddenDimensions: c.sharedExpertIntermediateSize)
+        _sharedExpertGate.wrappedValue = Linear(c.hiddenSize, 1, bias: false)
+        super.init()
+    }
+
+    /// The MoE output of `x`, `[B, S, hiddenSize]`.
+    func callAsFunction(_ x: MLXArray) -> MLXArray {
+        let logits = gate(x.asType(.float32))
+        let indices = argPartition(-logits, kth: topK - 1, axis: -1)[.ellipsis, ..<topK]
+        let weights = softmax(takeAlong(logits, indices, axis: -1), axis: -1, precise: true)
+        let routed = (switchMLP(x, indices) * weights[.ellipsis, .newAxis]).sum(axis: -2)
+        return routed.asType(x.dtype) + sigmoid(sharedExpertGate(x)) * sharedExpert(x)
+    }
+}
+
+// MARK: - Decoder layer
+
+/// The token mixer of a `qwen4_exp` decoder layer.
+public enum Qwen4ExpLayerKind: Sendable, Equatable {
+    /// A gated delta net, with an `ArraysCache`.
+    case linearAttention
+    /// QSA attention, with a `CacheList` of the attention and the indexer cache.
+    case fullAttention
+}
+
+/// A `qwen4_exp` decoder layer: an optional PLE, then the token mixer and the MoE block, each
+/// read from and written back into the hyper-connection streams by a ``Qwen4ExpGatedResidual``.
+///
+/// The layer has no input norm: the `hc_norm` of each hyper connection normalizes the streams.
+final class Qwen4ExpDecoderLayer: Module {
+    /// The token mixer of the layer.
+    let kind: Qwen4ExpLayerKind
+
+    @ModuleInfo(key: "linear_attn") var linearAttn: Qwen4ExpGatedDeltaNet?
+    @ModuleInfo(key: "self_attn") var selfAttn: Qwen4ExpAttention?
+    @ModuleInfo(key: "mlp") var mlp: Qwen4ExpSparseMoeBlock
+    @ModuleInfo(key: "ple") var ple: Qwen4ExpPLELayer?
+    @ModuleInfo(key: "attn_hyper_connection") var attnHyperConnection: Qwen4ExpGatedResidual
+    @ModuleInfo(key: "mlp_hyper_connection") var mlpHyperConnection: Qwen4ExpGatedResidual
+
+    /// Creates a layer of random weight.
+    ///
+    /// The MTP drafter builds its full-attention layer without a PLE through this initializer.
+    ///
+    /// - Parameters:
+    ///   - configuration: the text configuration.
+    ///   - kind: the token mixer.
+    ///   - pleLayerIndex: the index of the layer among the PLE layers, or `nil` for no PLE. A
+    ///     PLE needs a linear layer, whose `ArraysCache` holds its slots.
+    init(
+        _ configuration: Qwen4ExpTextConfiguration, kind: Qwen4ExpLayerKind, pleLayerIndex: Int?
+    ) {
+        precondition(
+            pleLayerIndex == nil || kind == .linearAttention, "a PLE needs a linear layer")
+        let c = configuration
+        self.kind = kind
+        switch kind {
+        case .linearAttention: _linearAttn.wrappedValue = Qwen4ExpGatedDeltaNet(c)
+        case .fullAttention: _selfAttn.wrappedValue = Qwen4ExpAttention(c.attentionConfiguration)
+        }
+        _mlp.wrappedValue = Qwen4ExpSparseMoeBlock(c)
+        _ple.wrappedValue = pleLayerIndex.map {
+            Qwen4ExpPLELayer(c.pleConfiguration, pleLayerIndex: $0)
+        }
+        _attnHyperConnection.wrappedValue = Self.hyperConnection(c)
+        _mlpHyperConnection.wrappedValue = Self.hyperConnection(c)
+        super.init()
+    }
+
+    /// Creates decoder layer `layerIndex` of `configuration`, with its kind and its PLE.
+    convenience init(_ configuration: Qwen4ExpTextConfiguration, layerIndex: Int) {
+        self.init(
+            configuration,
+            kind: configuration.isLinearLayer(layerIndex) ? .linearAttention : .fullAttention,
+            pleLayerIndex: configuration.pleLayerIndex(ofLayer: layerIndex))
+    }
+
+    /// A hyper connection with the block-inject combine.
+    private static func hyperConnection(_ c: Qwen4ExpTextConfiguration) -> Qwen4ExpGatedResidual {
+        Qwen4ExpGatedResidual(
+            hiddenSize: c.hiddenSize, streamCount: c.hyperConnectionCount,
+            lowRank: c.hyperConnectionLowRank, eps: c.rmsNormEps, combinesBlock: true)
+    }
+
+    /// A new cache for this layer.
+    func makeCache() -> KVCache {
+        switch kind {
+        case .linearAttention:
+            ArraysCache(
+                size: ple == nil
+                    ? Qwen4ExpGatedDeltaNet.cacheSlotCount : Qwen4ExpPLECacheSlot.count)
+        case .fullAttention:
+            Qwen4ExpAttention.makeCache()
+        }
+    }
+
+    /// The streams after this layer.
+    ///
+    /// - Parameters:
+    ///   - hyper: the hyper-connection streams, `[B, S, streamCount * hiddenSize]`.
+    ///   - mask: the attention mask of a full-attention layer.
+    ///   - convMask: `[B, S]`, true at real tokens, for the gated delta net and the PLE, or
+    ///     `nil` when no row is padded.
+    ///   - cache: the layer cache, or `nil`.
+    ///   - ids: the token ids, `[B, S]`, for the PLE.
+    /// - Returns: the streams, of the shape of `hyper`.
+    func callAsFunction(
+        _ hyper: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, convMask: MLXArray?,
+        cache: KVCache?, ids: MLXArray
+    ) -> MLXArray {
+        var h = hyper
+        // The PLE reads the cache lengths before the gated delta net advances the cache.
+        if let ple {
+            h = h + ple(h, ids: ids, cache: cache as? ArraysCache, mask: convMask)
+        }
+
+        let (attentionInput, attentionInject) = attnHyperConnection.mixedWithInject(h)
+        let mixed: MLXArray
+        if let linearAttn {
+            mixed = linearAttn(attentionInput, mask: convMask, cache: cache as? ArraysCache)
+        } else if let selfAttn {
+            mixed = selfAttn(attentionInput, mask: mask, cache: cache as? CacheList)
+        } else {
+            preconditionFailure("a qwen4_exp decoder layer has a token mixer")
+        }
+        h = Qwen4ExpGatedResidual.inject(mixed, into: h, scales: attentionInject)
+
+        let (mlpInput, mlpInject) = mlpHyperConnection.mixedWithInject(h)
+        return Qwen4ExpGatedResidual.inject(mlp(mlpInput), into: h, scales: mlpInject)
+    }
+}
+
+// MARK: - Model
+
+/// The `qwen4_exp` backbone: the token embedding tiled into the hyper-connection streams, the
+/// decoder layers, and the final `hyper_connection_mixer`, which merges the streams (there is
+/// no final norm).
+public final class Qwen4ExpModelInner: Module {
+    @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
+
+    let layers: [Qwen4ExpDecoderLayer]
+
+    @ModuleInfo(key: "hyper_connection_mixer") var hyperConnectionMixer: Qwen4ExpGatedResidual
+
+    /// The number of hyper-connection streams.
+    let streamCount: Int
+
+    /// The first full-attention layer, whose cache makes the attention mask of every
+    /// full-attention layer.
+    let firstAttentionLayer: Int?
+
+    /// The first linear layer, whose cache makes the padding mask of every linear layer.
+    let firstLinearLayer: Int?
+
+    init(_ configuration: Qwen4ExpTextConfiguration) {
+        let c = configuration
+        _embedTokens.wrappedValue = Embedding(
+            embeddingCount: c.vocabularySize, dimensions: c.hiddenSize)
+        layers = (0 ..< c.hiddenLayers).map { Qwen4ExpDecoderLayer(c, layerIndex: $0) }
+        _hyperConnectionMixer.wrappedValue = Qwen4ExpGatedResidual(
+            hiddenSize: c.hiddenSize, streamCount: c.hyperConnectionCount,
+            lowRank: c.hyperConnectionLowRank, eps: c.rmsNormEps, combinesBlock: false)
+        streamCount = c.hyperConnectionCount
+        firstAttentionLayer = layers.firstIndex { $0.kind == .fullAttention }
+        firstLinearLayer = layers.firstIndex { $0.kind == .linearAttention }
+        super.init()
+    }
+
+    /// The hyper-connection streams after the last decoder layer, before the mixer.
+    ///
+    /// - Parameters:
+    ///   - ids: the token ids, `[B, S]`.
+    ///   - cache: the cache of each layer, or `nil`.
+    /// - Returns: `[B, S, streamCount * hiddenSize]`.
+    func hyperStreams(_ ids: MLXArray, cache: [KVCache]?) -> MLXArray {
+        let embedded = embedTokens(ids)
+        let attentionCache = firstAttentionLayer.flatMap {
+            (cache?[$0] as? CacheList)?[Qwen4ExpAttentionCacheChild.attention]
+        }
+        let mask = createAttentionMask(h: embedded, cache: attentionCache)
+        let convMask = firstLinearLayer.flatMap {
+            (cache?[$0] as? ArraysCache)?.makeMask(N: embedded.dim(1))
+        }
+        var hyper = tiled(embedded, repetitions: [1, 1, streamCount])
+        for (index, layer) in layers.enumerated() {
+            hyper = layer(hyper, mask: mask, convMask: convMask, cache: cache?[index], ids: ids)
+        }
+        return hyper
+    }
+}
+
+/// A `qwen4_exp` text model (Qwen3.8-Flash-Next): ``Qwen4ExpModelInner`` and the LM head.
+///
+/// The checkpoint is a vision-language checkpoint; this model loads its text part only. When
+/// the model state asks for the drafter state (`mtpEmitFlagKey`), a call writes the pre-mixer
+/// hyper streams, `[B, T, hc_count * hidden_size]`, to `mtpLastHiddenStatesKey`, the input of
+/// the `qwen4_exp` MTP head.
+public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
+    /// The configuration of the checkpoint.
+    public let configuration: Qwen4ExpConfiguration
+
+    /// The vocabulary size.
+    public let vocabularySize: Int
+
+    /// The key and value heads of each layer, as ``Qwen35TextModel`` states them: the heads of
+    /// a full-attention layer for every layer.
+    public internal(set) var kvHeads: [Int]
+
+    /// The backbone.
+    public let model: Qwen4ExpModelInner
+
+    @ModuleInfo(key: "lm_head") var lmHead: Linear?
+
+    /// Creates a model of random weight.
+    public init(_ configuration: Qwen4ExpConfiguration) {
+        let text = configuration.textConfiguration
+        self.configuration = configuration
+        vocabularySize = text.vocabularySize
+        kvHeads = Array(repeating: text.kvHeads, count: text.hiddenLayers)
+        model = Qwen4ExpModelInner(text)
+        if !text.tieWordEmbeddings {
+            _lmHead.wrappedValue = Linear(text.hiddenSize, text.vocabularySize, bias: false)
+        }
+        super.init()
+    }
+
+    /// The token embedding, which the MTP drafter shares.
+    public var mtpTokenEmbedding: Embedding { model.embedTokens }
+
+    /// The LM head, which the MTP drafter shares; `nil` with tied embeddings.
+    public var mtpLMHead: Linear? { lmHead }
+
+    /// The logits of the merged streams.
+    private func logits(ofStreams streams: MLXArray) -> MLXArray {
+        let merged = model.hyperConnectionMixer.mixed(streams)
+        guard let lmHead else { return model.embedTokens.asLinear(merged) }
+        return lmHead(merged)
+    }
+
+    public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+        logits(ofStreams: model.hyperStreams(inputs, cache: cache))
+    }
+
+    /// The logits of `input` and, when `state` asks for the drafter state, the pre-mixer
+    /// hyper streams under `mtpLastHiddenStatesKey`.
+    public func callAsFunction(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput {
+        let streams = model.hyperStreams(input.tokens, cache: cache)
+        let logits = logits(ofStreams: streams)
+        guard state?[mtpEmitFlagKey] ?? false else { return LMOutput(logits: logits) }
+        var emitted = state ?? LMOutput.State()
+        emitted[mtpLastHiddenStatesKey] = streams
+        return LMOutput(logits: logits, state: emitted)
+    }
+
+    /// One cache per layer: an `ArraysCache` for a linear layer (four slots with a PLE), and a
+    /// `CacheList` of the attention and the indexer `KVCacheSimple` for a full-attention layer.
+    public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
+        model.layers.map { $0.makeCache() }
+    }
+
+    /// The MTP head and the vision tower, which this text model never reads.
+    public var excludedCheckpointNamespaces: [String] {
+        Qwen4ExpCheckpoint.excludedNamespaces
+    }
+
+    /// Strips the wrapper prefixes from the tensors and from the per-layer quantization, then
+    /// applies the rules of ``sanitize(weights:)``; the per-head n-gram tables take the
+    /// quantization of their shards.
+    public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+        try Qwen4ExpCheckpoint.prepare(checkpoint, for: self)
+    }
+
+    /// The reference `sanitize`: prefixes, the MTP and vision drops, the n-gram hash constants,
+    /// the n-gram shards, the block inject, the conv layout, the `1 + w` norms and the expert
+    /// `gate_up_proj`.
+    public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
+        try Qwen4ExpCheckpoint.sanitize(weights, for: self)
+    }
+
+    /// The hash of each PLE layer, by decoder layer index.
+    var ngramHashers: [Int: Qwen4ExpNGramHasher] {
+        Dictionary(
+            uniqueKeysWithValues: model.layers.enumerated().compactMap { index, layer in
+                layer.ple.map { (index, $0.pleEmbedding.hasher) }
+            })
+    }
+}
+
+extension Qwen4ExpModel: Qwen4ExpMTPTarget {
+    /// The shape of the pre-mixer streams that a call writes to `mtpLastHiddenStatesKey`.
+    public var mtpHyperStreams: Qwen4ExpHyperStreamShape {
+        let text = configuration.textConfiguration
+        return Qwen4ExpHyperStreamShape(
+            hiddenSize: text.hiddenSize, streamCount: text.hyperConnectionCount,
+            vocabularySize: text.vocabularySize)
+    }
+}
+
+extension Qwen4ExpModel: LoRAModel {
+    /// The decoder layers.
+    public var loraLayers: [Module] {
+        model.layers
+    }
+}
+
+extension Qwen4ExpModel {
+    /// The XML tool-call format of the Qwen 3.5 chat template, which Qwen3.8 keeps.
+    public var toolCallFormat: ToolCallFormat? { .qwen35 }
+
+    /// The Qwen 3.5 reasoning protocol, which replays the reasoning of a past turn into the
+    /// history render, thus the prompt cache extends across tool rounds.
+    public var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.qwen35 }
+}
