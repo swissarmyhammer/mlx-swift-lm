@@ -66,6 +66,9 @@ struct Qwen4ExpPromptCacheTests {
     /// prefill: the two sum in another order.
     private static let logitTolerance: Float = 1e-4
 
+    /// The tokens of an MTP verify round: three drafts and the bonus.
+    private static let mtpBlockSize = 4
+
     /// The text of the first user turn.
     private static let firstTurn = "first question"
 
@@ -157,6 +160,35 @@ struct Qwen4ExpPromptCacheTests {
         // message; the prompt of the second turn is the longest render.
         let secondPrompt = try #require(prompts.max { $0.count < $1.count })
         #expect(secondInfo.cachedPromptTokenCount == firstInfo.totalPromptTokenCount)
+        #expect(second.tokens == (try coldGreedyTokens(model, prompt: secondPrompt)))
+    }
+
+    @Test("a second ChatSession turn with MTP reuses the first prompt and matches a cold run")
+    func secondMTPTurnReusesTheCacheAndMatchesAColdRun() async throws {
+        let model = try await Qwen4ExpTinyFixture.loadModel()
+        let drafter = MTPDrafterContainer(
+            context: MTPDrafterContext(
+                configuration: ModelConfiguration(id: "qwen4-exp-tiny-mtp"),
+                model: Qwen4ExpMTPDraftModel(try Qwen4ExpTinyFixture.configuration())))
+        let (renders, continuation) = AsyncStream<[Int]>.makeStream()
+        let session = ChatSession(
+            context(model: model, renders: continuation),
+            speculativeDecoding: try SpeculativeDecodingConfig(
+                mtpDrafter: drafter, blockSize: Self.mtpBlockSize),
+            generateParameters: Self.parameters)
+
+        let first = try await respond(session, to: Self.firstTurn)
+        let second = try await respond(session, to: Self.secondTurn)
+        continuation.finish()
+        var prompts: [[Int]] = []
+        for await render in renders { prompts.append(render) }
+
+        let firstInfo = try #require(first.info)
+        let secondInfo = try #require(second.info)
+        let secondPrompt = try #require(prompts.max { $0.count < $1.count })
+        #expect(secondInfo.cachedPromptTokenCount == firstInfo.totalPromptTokenCount)
+        #expect(secondInfo.passthroughReason == nil)
+        #expect((secondInfo.proposedDraftTokens ?? 0) > 0)
         #expect(second.tokens == (try coldGreedyTokens(model, prompt: secondPrompt)))
     }
 

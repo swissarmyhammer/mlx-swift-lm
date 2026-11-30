@@ -125,6 +125,11 @@ public final class Qwen4ExpMTPDraftModel: Module, ResumableMTPDrafterModel,
     /// The type name and a hash of ``configuration``, which decides the drafter cache layers.
     public let drafterID: MTPDrafterID
 
+    /// The longest verify the hybrid target rewinds in place: the drafts its
+    /// `maximumNativeTargetCacheRewind` holds and the bonus token. A longer round would need a
+    /// staged round, which the target's recurrent caches cannot take.
+    public let maximumBlockSize: Int? = GatedDeltaDecodeKernel.mostTokens
+
     /// Qwen owns a private cache and reads the target hidden rows only.
     public let requiresSharedTargetKV = false
 
