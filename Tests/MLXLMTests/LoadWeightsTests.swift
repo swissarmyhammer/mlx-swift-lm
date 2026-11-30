@@ -24,6 +24,18 @@ private final class SidecarDeclaringModel: TwoLayerModel, AdditionalWeightFilesP
     var additionalWeightFiles: [String] { ["projector.safetensors"] }
 }
 
+/// A model of the head alone, which names the one file that holds it, as an MTP drafter names
+/// the MTP file of its target's checkpoint.
+private final class HeadOnlyModel: Module, BaseLanguageModel, ExclusiveWeightFilesProviding {
+    @ModuleInfo(key: "projector") var projector: Linear
+
+    override init() {
+        _projector.wrappedValue = Linear(weight: MLXArray.zeros([2, 2]))
+    }
+
+    var exclusiveWeightFiles: [String] { ["model-mtp-00001-of-00001.safetensors"] }
+}
+
 private final class PreparedSidecarDeclaringModel: TwoLayerModel,
     AdditionalWeightFilesProviding, LanguageModel, KVCacheDimensionProvider
 {
@@ -522,6 +534,83 @@ final class LoadWeightsTests: XCTestCase {
             ["model.safetensors"])
     }
 
+    // MARK: - Named files
+
+    func testNamedSelectionReadsOnlyTheNamedFileAndNotTheIndex() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        try writeEmptyFile("model-00001-of-00001.safetensors", in: directory)
+        try writeEmptyFile(Self.headFile, in: directory)
+        try writeIndex(
+            [
+                "layer.weight": "model-00001-of-00001.safetensors",
+                "projector.weight": Self.headFile,
+            ],
+            in: directory)
+
+        XCTAssertEqual(
+            try safetensorWeightURLs(in: directory, selection: .named([Self.headFile]))
+                .map(\.lastPathComponent),
+            [Self.headFile])
+    }
+
+    func testNamedSelectionThrowsForAFileTheDirectoryDoesNotHold() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        XCTAssertThrowsError(
+            try safetensorWeightURLs(in: directory, selection: .named([Self.headFile]))
+        ) { error in
+            XCTAssertEqual(
+                error as? WeightLoadingError,
+                .namedWeightFileMissing(name: Self.headFile, modelDirectory: directory))
+        }
+    }
+
+    func testNamedSelectionRejectsANameThatClimbsOutOfTheModelDirectory() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        XCTAssertThrowsError(
+            try safetensorWeightURLs(in: directory, selection: .named(["../head.safetensors"]))
+        ) { error in
+            XCTAssertEqual(
+                error as? WeightLoadingError,
+                .weightFileOutsideModelDirectory(
+                    entry: "../head.safetensors", modelDirectory: directory))
+        }
+    }
+
+    func testLoadWeightsReadsOnlyTheFilesAnExclusiveModelNames() async throws {
+        for selection in [WeightFileSelection.automatic, .allFilesPresent] {
+            let directory = try makeTemporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            try writeIndexedCheckpointWithHead(in: directory)
+
+            // The index names both files, so reading through it would install `layer.weight`
+            // as well, which the head-only model has no parameter for.
+            let model = HeadOnlyModel()
+            try await loadWeights(
+                modelDirectory: directory, model: model, weightFileSelection: selection)
+
+            XCTAssertEqual(
+                model.projector.weight.asArray(Float.self), [1, 2, 3, 4], "\(selection)")
+        }
+    }
+
+    func testLoadWeightsSkipsAnExclusiveModelWhenTheCallerSkipsTheWeights() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try writeIndexedCheckpointWithHead(in: directory)
+
+        let model = HeadOnlyModel()
+        try await loadWeights(
+            modelDirectory: directory, model: model, weightFileSelection: .skipped)
+
+        XCTAssertEqual(model.projector.weight.asArray(Float.self), [0, 0, 0, 0])
+    }
+
     // MARK: - Caller policy
 
     func testAllFilesPresentOverridesTheIndex() throws {
@@ -704,6 +793,25 @@ final class LoadWeightsTests: XCTestCase {
             ],
             url: directory.appendingPathComponent("projector.safetensors"))
         try writeIndex(["layer.weight": "model.safetensors"], in: directory)
+    }
+
+    /// The file a head-only model names, as a drafter names the MTP file of its target.
+    private static let headFile = "model-mtp-00001-of-00001.safetensors"
+
+    /// Writes a checkpoint whose index names the main file and the head file, the layout of a
+    /// target that ships its MTP head beside its own weights.
+    private func writeIndexedCheckpointWithHead(in directory: URL) throws {
+        let mainFile = "model-00001-of-00001.safetensors"
+        try save(
+            arrays: ["layer.weight": MLXArray.ones([2, 2])],
+            url: directory.appendingPathComponent(mainFile))
+        try save(
+            arrays: [
+                "projector.weight": MLXArray(converting: [1.0, 2.0, 3.0, 4.0]).reshaped(2, 2)
+            ],
+            url: directory.appendingPathComponent(Self.headFile))
+        try writeIndex(
+            ["layer.weight": mainFile, "projector.weight": Self.headFile], in: directory)
     }
 
     private func makeTemporaryDirectory() throws -> URL {
