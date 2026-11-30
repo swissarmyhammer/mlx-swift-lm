@@ -9,166 +9,7 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
-// MARK: - Configuration
-
-/// The `config.json` of a `qwen4_exp` checkpoint, as its MTP drafter reads it: the model type and
-/// the sizes of the `text_config` that the MTP head shares with the target.
-public struct Qwen4ExpMTPConfiguration: Codable, Sendable {
-    /// The `model_type` of the checkpoint, `qwen4_exp`.
-    public let modelType: String
-
-    /// The `text_config` of the checkpoint.
-    public let text: Qwen4ExpMTPTextConfiguration
-
-    enum CodingKeys: String, CodingKey {
-        case modelType = "model_type"
-        case text = "text_config"
-    }
-}
-
-/// The sizes of a `qwen4_exp` `text_config` that its MTP head reads.
-public struct Qwen4ExpMTPTextConfiguration: Codable, Sendable {
-    /// `hidden_size`: the width of one hyper-connection stream.
-    public let hiddenSize: Int
-    /// `num_attention_heads`.
-    public let attentionHeads: Int
-    /// `num_key_value_heads`.
-    public let kvHeads: Int
-    /// `head_dim`.
-    public let headDim: Int
-    /// `rms_norm_eps`.
-    public let rmsNormEps: Float
-    /// `vocab_size`.
-    public let vocabularySize: Int
-    /// `num_experts`.
-    public let expertCount: Int
-    /// `num_experts_per_tok`.
-    public let expertsPerToken: Int
-    /// `moe_intermediate_size`.
-    public let moeIntermediateSize: Int
-    /// `shared_expert_intermediate_size`.
-    public let sharedExpertIntermediateSize: Int
-    /// `hc_count`: the number of hyper-connection streams.
-    public let streamCount: Int
-    /// `hc_lowrank`: the rank of the stream mix.
-    public let mixRank: Int
-    /// `indexer_n_heads`.
-    public let indexerHeads: Int
-    /// `indexer_kv_heads`.
-    public let indexerKVHeads: Int
-    /// `indexer_head_dim`.
-    public let indexerHeadDim: Int
-    /// `indexer_budget`.
-    public let indexerBudget: Int
-    /// `indexer_compress_ratio`.
-    public let indexerCompressRatio: Int
-    /// `mtp_num_hidden_layers`: the decoder layers of the MTP head.
-    public let mtpLayerCount: Int
-    /// `rope_parameters`: the RoPE base and the rotated part of each head.
-    public let ropeParameters: RopeParameters
-
-    /// The RoPE parameters of a `qwen4_exp` `text_config`.
-    public struct RopeParameters: Codable, Sendable {
-        /// `rope_theta`.
-        public let ropeTheta: Float
-        /// `partial_rotary_factor`.
-        public let partialRotaryFactor: Float
-
-        enum CodingKeys: String, CodingKey {
-            case ropeTheta = "rope_theta"
-            case partialRotaryFactor = "partial_rotary_factor"
-        }
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case hiddenSize = "hidden_size"
-        case attentionHeads = "num_attention_heads"
-        case kvHeads = "num_key_value_heads"
-        case headDim = "head_dim"
-        case rmsNormEps = "rms_norm_eps"
-        case vocabularySize = "vocab_size"
-        case expertCount = "num_experts"
-        case expertsPerToken = "num_experts_per_tok"
-        case moeIntermediateSize = "moe_intermediate_size"
-        case sharedExpertIntermediateSize = "shared_expert_intermediate_size"
-        case streamCount = "hc_count"
-        case mixRank = "hc_lowrank"
-        case indexerHeads = "indexer_n_heads"
-        case indexerKVHeads = "indexer_kv_heads"
-        case indexerHeadDim = "indexer_head_dim"
-        case indexerBudget = "indexer_budget"
-        case indexerCompressRatio = "indexer_compress_ratio"
-        case mtpLayerCount = "mtp_num_hidden_layers"
-        case ropeParameters = "rope_parameters"
-    }
-
-    /// The width of one target hidden row and of one predictor row: every stream side by side.
-    public var streamsWidth: Int { hiddenSize * streamCount }
-
-    /// The stream shape a compatible target emits.
-    public var hyperStreams: Qwen4ExpHyperStreamShape {
-        Qwen4ExpHyperStreamShape(
-            hiddenSize: hiddenSize, streamCount: streamCount, vocabularySize: vocabularySize)
-    }
-
-    /// The sizes of the QSA attention of an MTP layer.
-    var attention: Qwen4ExpAttentionConfiguration {
-        Qwen4ExpAttentionConfiguration(
-            hiddenSize: hiddenSize, attentionHeads: attentionHeads, kvHeads: kvHeads,
-            headDim: headDim, rmsNormEps: rmsNormEps, ropeTheta: ropeParameters.ropeTheta,
-            partialRotaryFactor: ropeParameters.partialRotaryFactor, indexerHeads: indexerHeads,
-            indexerKVHeads: indexerKVHeads, indexerHeadDim: indexerHeadDim,
-            indexerBudget: indexerBudget, indexerCompressRatio: indexerCompressRatio)
-    }
-
-    /// A hyper connection of the MTP head: with the combine inside a layer, without it as the
-    /// final mixer.
-    func hyperConnection(combinesBlock: Bool) -> Qwen4ExpGatedResidual {
-        Qwen4ExpGatedResidual(
-            hiddenSize: hiddenSize, streamCount: streamCount, lowRank: mixRank, eps: rmsNormEps,
-            combinesBlock: combinesBlock)
-    }
-}
-
 // MARK: - Predictor
-
-/// The decoder layer of the MTP head: QSA attention and the routed experts, each between two
-/// hyper connections, without a PLE.
-final class Qwen4ExpMTPDecoderLayer: Module {
-    @ModuleInfo(key: "attn_hyper_connection") var attentionHyperConnection: Qwen4ExpGatedResidual
-    @ModuleInfo(key: "self_attn") var selfAttention: Qwen4ExpAttention
-    @ModuleInfo(key: "mlp_hyper_connection") var mlpHyperConnection: Qwen4ExpGatedResidual
-    @ModuleInfo(key: "mlp") var mlp: Qwen35SparseMoeBlock
-
-    init(_ text: Qwen4ExpMTPTextConfiguration) {
-        _attentionHyperConnection.wrappedValue = text.hyperConnection(combinesBlock: true)
-        _selfAttention.wrappedValue = Qwen4ExpAttention(text.attention)
-        _mlpHyperConnection.wrappedValue = text.hyperConnection(combinesBlock: true)
-        _mlp.wrappedValue = Qwen35SparseMoeBlock(
-            hiddenSize: text.hiddenSize, expertCount: text.expertCount,
-            expertsPerToken: text.expertsPerToken, intermediateSize: text.moeIntermediateSize,
-            sharedIntermediateSize: text.sharedExpertIntermediateSize, normalizesTopK: true)
-        super.init()
-    }
-
-    /// The streams after the attention and the experts.
-    ///
-    /// - Parameters:
-    ///   - streams: The hyper-connection streams, `[B, T, streams * hidden]`.
-    ///   - cache: The cache of ``Qwen4ExpAttention/makeCache()``, which the call extends.
-    /// - Returns: The updated streams, of the shape of `streams`.
-    func callAsFunction(_ streams: MLXArray, cache: CacheList?) -> MLXArray {
-        let attentionInput = attentionHyperConnection.mixedWithInject(streams)
-        let mask = createAttentionMask(
-            h: attentionInput.mixed, cache: cache?[Qwen4ExpAttentionCacheChild.attention])
-        let attended = Qwen4ExpGatedResidual.inject(
-            selfAttention(attentionInput.mixed, mask: mask, cache: cache), into: streams,
-            scales: attentionInput.inject)
-        let mlpInput = mlpHyperConnection.mixedWithInject(attended)
-        return Qwen4ExpGatedResidual.inject(
-            mlp(mlpInput.mixed), into: attended, scales: mlpInput.inject)
-    }
-}
 
 /// The MTP head of `qwen4_exp` (`Qwen4ExpMTPDraftModel` of mlx-vlm): it fuses the embedding of a
 /// token with the hyper-connection streams of the position before, runs its decoder layer over
@@ -176,30 +17,41 @@ final class Qwen4ExpMTPDecoderLayer: Module {
 ///
 /// The embedding is normalized and projected once and added to each stream; the streams are
 /// normalized together (one RMSNorm over every stream), then projected each on its own. The
-/// streams the head gives are its next input; ``hyperConnectionMixer`` mixes them into the
-/// input of the target's LM head.
+/// decoder layer is a full-attention ``Qwen4ExpDecoderLayer`` of the target's configuration,
+/// without a PLE. The streams the head gives are its next input; ``hyperConnectionMixer`` mixes
+/// them into the input of the target's LM head.
 final class Qwen4ExpMTPPredictor: Module {
     @ModuleInfo(key: "pre_fc_norm_embedding") var preFCNormEmbedding: RMSNorm
     @ModuleInfo(key: "pre_fc_norm_hidden") var preFCNormHidden: RMSNorm
     @ModuleInfo(key: "fc_embedding") var fcEmbedding: Linear
     @ModuleInfo(key: "fc_hidden") var fcHidden: Linear
-    @ModuleInfo(key: "layers") var layers: [Qwen4ExpMTPDecoderLayer]
+    @ModuleInfo(key: "layers") var layers: [Qwen4ExpDecoderLayer]
     @ModuleInfo(key: "hyper_connection_mixer") var hyperConnectionMixer: Qwen4ExpGatedResidual
 
     /// The number of streams.
     let streamCount: Int
 
-    init(_ text: Qwen4ExpMTPTextConfiguration) {
-        streamCount = text.streamCount
+    /// The token ids a layer without a PLE is handed: only a PLE reads them.
+    private static var unreadTokenIds: MLXArray { MLXArray.zeros([1, 0], dtype: .int32) }
+
+    /// The decoder layers of the head. The checkpoint ships one, and mlx-vlm builds one whatever
+    /// `mtp_num_hidden_layers` states.
+    private static let layerCount = 1
+
+    init(_ text: Qwen4ExpTextConfiguration) {
+        let streamsWidth = text.hiddenSize * text.hyperConnectionCount
+        streamCount = text.hyperConnectionCount
         _preFCNormEmbedding.wrappedValue = RMSNorm(
             dimensions: text.hiddenSize, eps: text.rmsNormEps)
-        _preFCNormHidden.wrappedValue = RMSNorm(dimensions: text.streamsWidth, eps: text.rmsNormEps)
+        _preFCNormHidden.wrappedValue = RMSNorm(dimensions: streamsWidth, eps: text.rmsNormEps)
         _fcEmbedding.wrappedValue = Linear(text.hiddenSize, text.hiddenSize, bias: false)
         _fcHidden.wrappedValue = Linear(text.hiddenSize, text.hiddenSize, bias: false)
-        _layers.wrappedValue = (0 ..< max(text.mtpLayerCount, 1)).map { _ in
-            Qwen4ExpMTPDecoderLayer(text)
+        _layers.wrappedValue = (0 ..< Self.layerCount).map { _ in
+            Qwen4ExpDecoderLayer(text, kind: .fullAttention, pleLayerIndex: nil)
         }
-        _hyperConnectionMixer.wrappedValue = text.hyperConnection(combinesBlock: false)
+        _hyperConnectionMixer.wrappedValue = Qwen4ExpGatedResidual(
+            hiddenSize: text.hiddenSize, streamCount: text.hyperConnectionCount,
+            lowRank: text.hyperConnectionLowRank, eps: text.rmsNormEps, combinesBlock: false)
         super.init()
     }
 
@@ -208,7 +60,7 @@ final class Qwen4ExpMTPPredictor: Module {
     /// The cache does not rotate: the target's full-attention caches do not either, and the
     /// indexer pools blocks of every past key.
     func newCache() -> [KVCache] {
-        layers.map { _ in Qwen4ExpAttention.makeCache() }
+        layers.map { $0.makeCache() }
     }
 
     /// The fused input streams of a token embedding and the streams of the position before
@@ -242,7 +94,11 @@ final class Qwen4ExpMTPPredictor: Module {
         precondition(cache.count == layers.count, "qwen4_exp MTP cache/layer count mismatch")
         var streams = fused(inputsEmbeds: inputsEmbeds, hiddenStates: hiddenStates)
         for (layer, layerCache) in zip(layers, cache) {
-            streams = layer(streams, cache: layerCache as? CacheList)
+            let mask = createAttentionMask(
+                h: streams,
+                cache: (layerCache as? CacheList)?[Qwen4ExpAttentionCacheChild.attention])
+            streams = layer(
+                streams, mask: mask, convMask: nil, cache: layerCache, ids: Self.unreadTokenIds)
         }
         return streams
     }
@@ -264,7 +120,7 @@ public final class Qwen4ExpMTPDraftModel: Module, ResumableMTPDrafterModel,
     StatefulMTPDistributionDrafterModel, ExclusiveWeightFilesProviding
 {
     /// The configuration the drafter was built from.
-    public let configuration: Qwen4ExpMTPConfiguration
+    public let configuration: Qwen4ExpConfiguration
 
     /// The type name and a hash of ``configuration``, which decides the drafter cache layers.
     public let drafterID: MTPDrafterID
@@ -302,17 +158,25 @@ public final class Qwen4ExpMTPDraftModel: Module, ResumableMTPDrafterModel,
     /// Creates the drafter of a checkpoint's configuration, with random weights.
     ///
     /// - Parameter configuration: The checkpoint's `config.json`.
-    public init(_ configuration: Qwen4ExpMTPConfiguration) {
+    public init(_ configuration: Qwen4ExpConfiguration) {
         self.configuration = configuration
         self.drafterID = MTPDrafterID(
             drafterType: Qwen4ExpMTPDraftModel.self, configuration: configuration)
-        _mtp.wrappedValue = Qwen4ExpMTPPredictor(configuration.text)
+        _mtp.wrappedValue = Qwen4ExpMTPPredictor(configuration.textConfiguration)
         super.init()
     }
 
     /// The width of the target hidden rows the drafter reads and of its seed hidden row: every
     /// stream side by side.
-    public var hiddenSize: Int? { configuration.text.streamsWidth }
+    public var hiddenSize: Int? { expectedStreams.rowWidth }
+
+    /// The stream shape a compatible target emits.
+    private var expectedStreams: Qwen4ExpHyperStreamShape {
+        let text = configuration.textConfiguration
+        return Qwen4ExpHyperStreamShape(
+            hiddenSize: text.hiddenSize, streamCount: text.hyperConnectionCount,
+            vocabularySize: text.vocabularySize)
+    }
 
     /// The MTP file of the checkpoint, the only file the drafter reads.
     public var exclusiveWeightFiles: [String] { [Qwen4ExpMTPRegistration.weightFile] }
@@ -320,7 +184,7 @@ public final class Qwen4ExpMTPDraftModel: Module, ResumableMTPDrafterModel,
     /// Throws unless `target` is a ``Qwen4ExpMTPTarget`` whose streams and vocabulary match the
     /// drafter's configuration.
     public func validateCompatibility(with target: any LanguageModel) throws {
-        let expected = configuration.text.hyperStreams
+        let expected = expectedStreams
         guard let target = target as? any Qwen4ExpMTPTarget else {
             throw MTPDrafterCompatibilityError.incompatibleTarget(
                 drafter: "Qwen4ExpMTPDraftModel", expected: "a qwen4_exp target",

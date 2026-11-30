@@ -35,9 +35,9 @@ enum Qwen4ExpMTPFixtures {
     }
 
     /// The configuration of the reference run.
-    static func configuration() throws -> Qwen4ExpMTPConfiguration {
+    static func configuration() throws -> Qwen4ExpConfiguration {
         try JSONDecoder().decode(
-            Qwen4ExpMTPConfiguration.self, from: Data(Reference.configJSON.utf8))
+            Qwen4ExpConfiguration.self, from: Data(Reference.configJSON.utf8))
     }
 
     /// The drafter weights of the reference run, in the checkpoint layout: `mtp.` names,
@@ -65,14 +65,14 @@ enum Qwen4ExpMTPFixtures {
 
     /// The tiny target of the reference run: its embedding and LM head.
     static func target() throws -> Qwen4ExpMTPFixtureTarget {
-        let text = try configuration().text
+        let text = try configuration().textConfiguration
         let shape = [text.vocabularySize, text.hiddenSize]
         return Qwen4ExpMTPFixtureTarget(
             embedding: hashedArray(
                 seed: Reference.embedSeed, shape: shape, scale: Reference.inputScale),
             head: hashedArray(seed: Reference.headSeed, shape: shape, scale: Reference.headScale),
             streams: Qwen4ExpHyperStreamShape(
-                hiddenSize: text.hiddenSize, streamCount: text.streamCount,
+                hiddenSize: text.hiddenSize, streamCount: text.hyperConnectionCount,
                 vocabularySize: text.vocabularySize))
     }
 
@@ -84,10 +84,10 @@ enum Qwen4ExpMTPFixtures {
 
     /// The target hidden rows of the prompt, shape `[1, prompt, streams * hidden]`.
     static func targetHidden() throws -> MLXArray {
-        let text = try configuration().text
+        let text = try configuration().textConfiguration
         return hashedArray(
             seed: Reference.hiddenSeed,
-            shape: [1, Reference.prompt.count, text.streamCount * text.hiddenSize],
+            shape: [1, Reference.prompt.count, text.hyperConnectionCount * text.hiddenSize],
             scale: Reference.inputScale)
     }
 }

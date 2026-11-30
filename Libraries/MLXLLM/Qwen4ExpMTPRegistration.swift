@@ -19,7 +19,7 @@ public enum Qwen4ExpMTPRegistration {
     /// Registers the drafter for the `qwen4_exp` model type with the shared drafter registry.
     public static func register() async {
         await MTPDrafterTypeRegistry.shared.registerDrafter(
-            modelTypes: modelTypes, configuration: Qwen4ExpMTPConfiguration.self,
+            modelTypes: modelTypes, configuration: Qwen4ExpConfiguration.self,
             create: { Qwen4ExpMTPDraftModel($0) })
     }
 }
