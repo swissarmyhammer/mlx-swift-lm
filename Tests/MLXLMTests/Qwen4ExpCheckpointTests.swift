@@ -41,6 +41,17 @@ import Testing
                 == Qwen4ExpGoldens.splitBiasesTables.map(\.values))
     }
 
+    /// A table of no rows at the end of a shard splits to an empty table, as the window of a
+    /// head that a tensor-parallel process holds no row of.
+    @Test func aTableOfNoRowsAtTheEndOfAShardIsEmpty() {
+        let rows = Qwen4ExpGoldens.splitShardRows
+        let table = MLXArray(Int32(0) ..< Int32(2 * rows)).reshaped(-1, 1)
+
+        let tables = Qwen4ExpCheckpoint.splitRows(shards(of: table), sizes: [rows, 0, rows])
+
+        #expect(tables.map { $0.dim(0) } == [rows, 0, rows])
+    }
+
     /// The hash of the tiny config, whose seed the checks test.
     private let hasher = Qwen4ExpNGramHasher(
         configuration: tinyNGramConfiguration, pleLayerIndex: tinyPLELayerIndex)
