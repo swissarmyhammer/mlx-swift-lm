@@ -37,7 +37,12 @@ public struct Qwen4ExpHyperStreamShape: Sendable, Equatable {
 /// states: a target that conforms writes the hyper-connection streams before its final
 /// `hyper_connection_mixer`, shape `[B, T, streamCount * hiddenSize]`, when the state it is
 /// handed sets ``mtpEmitFlagKey``. A chunked `prepare` hands the same rows of each chunk to
-/// `LMOutput.State.feedMTPPrefillChunk(tokens:output:positionDeltas:)`.
+/// `LMOutput.State.feedMTPPrefillChunk(tokens:output:positionDeltas:)`. The drafter keeps a cache
+/// of its own, so the target shares no K/V: it writes an empty ``mtpSharedKVSourceIndicesKey``.
+///
+/// The MTP iterator verifies the drafts of a round in place, so the target also conforms to
+/// ``SpeculativeCacheRewindModel`` and keeps the state of its recurrent layers after each verify
+/// token when the state sets ``mtpVerifyKeepsSnapshotsKey``.
 ///
 /// The protocol lives here, beside the MTP state keys, so that a target in MLXLLM and a target
 /// in MLXVLM can both conform.

@@ -306,15 +306,22 @@ public final class Qwen4ExpNGramEmbedding: Module {
     ///     context from one call to the next.
     /// - Returns: the concatenated head embeddings, `[B, S, embeddingDimensions]`, summed over
     ///   the processes of ``group`` when the tables keep the rows of one process.
-    public func callAsFunction(_ ids: MLXArray, cache: ArraysCache?) -> MLXArray {
+    public func callAsFunction(
+        _ ids: MLXArray, cache: ArraysCache?, keepsSnapshots: Bool = false
+    ) -> MLXArray {
         let eos = MLXArray(Int32(hasher.configuration.eosTokenId)).asType(ids.dtype)
         let context = cache?[Qwen4ExpPLECacheSlot.ngramContext].map { $0 ^ eos }
         let history = hasher.history(ids: ids, context: context)
         if let cache {
+            let contextLength = hasher.configuration.contextLength
             cache[Qwen4ExpPLECacheSlot.ngramContext] =
                 Qwen4ExpPLELayer.keepLast(
-                    history, count: hasher.configuration.contextLength,
-                    lengths: cache.currentLengths) ^ eos
+                    history, count: contextLength, lengths: cache.currentLengths) ^ eos
+            if keepsSnapshots {
+                Qwen4ExpPLELayer.saveVerifyWindow(
+                    history ^ eos, of: cache, slot: Qwen4ExpPLECacheSlot.ngramContext,
+                    stateRows: contextLength)
+            }
         }
         let embedding = lookup(rows: hasher.rows(history: history))
         return group.map { MLXDistributed.allSum(embedding, group: $0) } ?? embedding
@@ -460,11 +467,12 @@ public final class Qwen4ExpPLELayer: Module {
     ///   - mask: `[B, S]`, true at real tokens; padding reads as EOS and adds nothing.
     /// - Returns: the update, of the shape of `hidden`.
     public func callAsFunction(
-        _ hidden: MLXArray, ids: MLXArray, cache: ArraysCache?, mask: MLXArray?
+        _ hidden: MLXArray, ids: MLXArray, cache: ArraysCache?, mask: MLXArray?,
+        keepsSnapshots: Bool = false
     ) -> MLXArray {
         let eos = MLXArray(Int32(pleEmbedding.hasher.configuration.eosTokenId)).asType(ids.dtype)
         let maskedIds = mask.map { MLX.where($0, ids, eos) } ?? ids
-        let embedding = pleEmbedding(maskedIds, cache: cache)
+        let embedding = pleEmbedding(maskedIds, cache: cache, keepsSnapshots: keepsSnapshots)
 
         let key = normKey(keyProj(embedding)).splitStreams(streamCount)
         let value = valueProj(embedding)
@@ -477,11 +485,11 @@ public final class Qwen4ExpPLELayer: Module {
         if let mask {
             gated = MLX.where(mask[.ellipsis, .newAxis], gated, MLXArray.zeros(like: gated))
         }
-        return gated + shortConv(normConv(gated), cache: cache)
+        return gated + shortConv(normConv(gated), cache: cache, keepsSnapshots: keepsSnapshots)
     }
 
     /// The dilated depthwise conv of `x` after the cached state, through SiLU.
-    private func shortConv(_ x: MLXArray, cache: ArraysCache?) -> MLXArray {
+    private func shortConv(_ x: MLXArray, cache: ArraysCache?, keepsSnapshots: Bool) -> MLXArray {
         let state =
             cache?[Qwen4ExpPLECacheSlot.convState]
             ?? MLXArray.zeros([x.dim(0), convStateLength, x.dim(-1)], dtype: x.dtype)
@@ -489,8 +497,31 @@ public final class Qwen4ExpPLELayer: Module {
         if let cache {
             cache[Qwen4ExpPLECacheSlot.convState] = Self.keepLast(
                 full, count: convStateLength, lengths: cache.currentLengths)
+            if keepsSnapshots {
+                Self.saveVerifyWindow(
+                    full, of: cache, slot: Qwen4ExpPLECacheSlot.convState,
+                    stateRows: convStateLength)
+            }
         }
         return silu(conv1d(full))
+    }
+
+    /// Records the input window of a PLE slot over a speculative verify pass, so that a rollback
+    /// of the pass restores the slot to its state after the accepted tokens.
+    ///
+    /// - Parameters:
+    ///   - window: The state of the slot before the pass, then one row per token of the pass,
+    ///     on axis 1.
+    ///   - cache: The layer cache, a `MambaCache` of the PLE slots.
+    ///   - slot: The PLE slot of ``Qwen4ExpPLECacheSlot``.
+    ///   - stateRows: The rows of state the slot keeps.
+    static func saveVerifyWindow(
+        _ window: MLXArray, of cache: ArraysCache, slot: Int, stateRows: Int
+    ) {
+        guard let cache = cache as? MambaCache else {
+            preconditionFailure("a verify that keeps snapshots runs over a MambaCache")
+        }
+        cache.saveSpeculativeWindow(window, ofSlot: slot, stateRows: stateRows)
     }
 
     /// The last `count` steps of `x` (axis 1); a right-padded row ends at its length.

@@ -266,6 +266,13 @@ struct Qwen4ExpMTPRegistrationTests {
         }
     }
 
+    @Test("A round holds no more drafts than the target rewinds in place")
+    func blockSizeFollowsTheTargetRewind() throws {
+        let drafter = try Fixtures.drafter()
+        let drafts = try #require(drafter.maximumBlockSize) - GatedDeltaDecodeKernel.decodeTokens
+        #expect(drafts == GatedDeltaDecodeKernel.mostRewoundTokens)
+    }
+
     @Test("The drafter states the width of the target hidden rows it reads")
     func hiddenSizeIsTheStreamWidth() throws {
         let text = try Fixtures.configuration().textConfiguration
