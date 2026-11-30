@@ -49,6 +49,25 @@ comments:
     - blocker: the target has no in-place speculative verify (no SpeculativeCacheRewindModel, no GDN snapshot slots, no rewind of the PLE slots), and a staged round cannot hold recurrent leaves. The greedy MTP == plain test, the acceptance rate and the two-turn ChatSession MTP test cannot run until this exists.
     - next: the coordinator decides whether this card implements the target's in-place verify or a new card does it.
   timestamp: 2026-11-30T19:12:41.916141+00:00
+- actor: claude-code
+  id: 01m8pznanc6yn57xxehb8kr4b3
+  text: |-
+    In-place verify landed (coordinator decision: do (b) in this card). Branch qwen4-exp-mtp on 41c0cc22: 567e8cdd (MambaCache extra-slot windows), ccac3b43 (qwen4_exp target verifies in place), 81cf4efc (drafter block cap + end-to-end tests).
+    - DECISION (CacheList vs staged round, ^h31nqgp): keep CacheList and add NO staged-round support. A staged round cannot hold the recurrent leaves of this hybrid target, so that path stays closed whatever CacheList does. The in-place rewind already trims both children of the CacheList. The coordinator agreed.
+    - Target: under mtpVerifyKeepsSnapshotsKey, Qwen4ExpGatedDeltaNet keeps a GatedDeltaDecodeKernel snapshot per verify token (one-token op-path updates, through Snapshots.gatedDeltaUpdate with the conv window). Qwen4ExpPLELayer and Qwen4ExpNGramEmbedding record the input windows of their slots 2 and 3 (saveSpeculativeWindow). The linear caches are MambaCache(slotCount: 2 or 4). Qwen4ExpModel: SpeculativeCacheRewindModel with depth GatedDeltaDecodeKernel.mostRewoundTokens; the drafter's maximumBlockSize is mostTokens. The rewind of a verify pass now also restores the extra slots of a MambaCache.
+    - Found by the end-to-end test: the iterator asserts unless the target writes mtpSharedKVSourceIndicesKey. The target now writes an empty one, because the drafter reads no target K/V.
+    - Acceptance results (tiny model): greedy MTP equals plain greedy with the qwen4_exp drafter, and with ScriptedRejectionDrafter covering every count of rejected drafts at block sizes 2, 4 and 6. Rewinding a verify by 1 to 3 tokens leaves the cache of a run of the kept tokens: GDN states, PLE slots and attention all within 1e-5. A two-turn ChatSession with MTP reuses the first turn's cache (cachedPromptTokenCount equals the first total), speculates (passthroughReason nil, proposed > 0), and matches a cold greedy run. Acceptance rate with random drafter weights: 0/39 drafts at block 4. That is expected for an untrained head; the real rate needs the 4-bit-mtp on the 2-Mac split.
+    - Overlap with ^rt09ttf: the GDN edit is confined to the snapshot path (a new private deltaRule plus the save) and the PLE edit to the slot windows. No change to head storage or to the lookup.
+  timestamp: 2026-11-30T19:42:12.140546+00:00
+- actor: claude-code
+  id: 01m8pznfxcmynj39kdx3dsgnjm
+  text: |-
+    ### implement — changed
+    - evidence: commits 567e8cdd, ccac3b43, 81cf4efc on qwen4-exp-mtp (on 41c0cc22, not pushed), after d428896a, 667a6253, eb21b71c (already merged). The run of all five bundles at 81cf4efc was green: MLXLMTests passed (1293 XCTest, 0 failures; the Swift Testing run passed with the 3 known issues already in the suite), MLXGuidedGenerationTests 96 passed, MLXFoundationModelsTests 776 passed, CXGrammarTests 7 passed, MLXHuggingFaceMacrosTests 11 passed.
+    - files: Libraries/MLXLMCommon/{Load.swift, LanguageModel.swift, QwenMTP.swift, ArraysCache.swift, MTPDrafterModelFactory.swift, Qwen4ExpMTPTarget.swift}, Libraries/MLXLLM/{Models/Qwen4ExpMTP.swift, Qwen4ExpMTPRegistration.swift, Models/Qwen4Exp.swift, Models/Qwen4ExpPLE.swift, Models/Qwen35MTP.swift}, Libraries/MLXVLM/Models/Qwen35MTP.swift; tests Qwen4ExpMTP*, Qwen4ExpVerifyRewindTests, MambaCacheSpeculativeWindowTests, LoadWeightsTests, Qwen4ExpPromptCacheTests, Inkling2DraftTests.
+    - open: the real acceptance rate (2-Mac 4-bit-mtp run, ^rt09ttf); the load-progress byte count of a drafter load still counts the whole directory; once pushed, send the sha and MTPDrafterRegistration.qwen4Exp to foundationmodelsacpagent-a1 and foundationmodelscluster-a7.
+    - next: review
+  timestamp: 2026-11-30T19:42:17.516341+00:00
 depends_on:
 - 01M8PPHCDB20S7EBCYWVH5RFQ1
 - 01M8PPHQ511PZDWPZ9BH31NQGP
