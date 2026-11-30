@@ -1,6 +1,25 @@
 ---
 assignees:
 - claude-code
+comments:
+- actor: claude-code
+  id: 01m8pq9sd4s0f5xtrvnpz4dya3
+  text: 'mlx-community/Qwen3.8-Flash-Next-OptiQ-2bit is downloaded to the local HF cache (75 GiB, 34 files): snapshot 378a28d455c35545eaa9e2ccb75db9f2490fd2f7. Pin this revision in the IntegrationTesting #hubDownloader() test. The 4-bit-mtp is also cached (models--mlx-community--Qwen3.8-Flash-Next-4bit-mtp).'
+  timestamp: 2026-11-30T17:16:05.412500+00:00
+- actor: claude-code
+  id: 01m8prc5sgkdm14y1pwe6g8mve
+  text: 'From ^h31nqgp (merged on qwen4-exp at the merge commit): call Qwen4ExpAttention(Qwen4ExpAttentionConfiguration(...)) and Qwen4ExpAttention.makeCache() -> CacheList(attention, indexer); callAsFunction(x, mask:, cache: CacheList?, leftPadding:). RMSNorm weights are used as stored, so sanitize must do the 1 + w fold (q_norm, k_norm, q_layernorm, k_layernorm) by the reference rule. Open follow-ups: (1) the fused quantized q/k/v projection (+ index_qk_proj), as Qwen35 does, for speed; (2) KV-cache quantization skips the indexer cache (affine); TurboQuant and variance-normalized are unchecked with the indexer cache, so make the cache plan leave the indexer child unquantized; (3) the indexer''s top-k tie order can differ from Python on a real checkpoint (ReLU gives exact-zero ties), so the first-token match against the reference may differ past the 2048-token budget. Compare short prompts.'
+  timestamp: 2026-11-30T17:34:52.208748+00:00
+- actor: claude-code
+  id: 01m8psvxbfahmwfxf3gxs8c33z
+  text: |-
+    CHANGE (2026-11-30, from foundationmodelsacpagent-a1, on behalf of the user): the user deleted the Qwen3.8-Flash-Next-OptiQ-2bit download. Do NOT download it again, and drop the earlier pin comment. The only real checkpoint is mlx-community/Qwen3.8-Flash-Next-4bit-mtp (105 GiB, on both Macs), which does not fit one Mac. So the first full real-model run is the 2-Mac split in ^rt09ttf.
+    This card instead uses tiny fixtures plus teacher-forced checks. A one-Mac real-weight check that fits: load the real 4-bit-mtp config and a subset of its tensors (embed_tokens, the first few layers including PLE layer 1 and at least one full-attention layer, read straight from the safetensors through the index), run them teacher-forced on a short prompt, and compare the hidden streams against the Python reference on the same subset. That exercises the real sanitize (shards.K → per-head tables, block_inject merge, 1 + w fold, mixed 4/8-bit quantization) without the 105 GiB. Message foundationmodelsacpagent-a1 before any GPU run that loads real weights.
+  timestamp: 2026-11-30T18:00:56.431838+00:00
+- actor: claude-code
+  id: 01m8pswd8md4xqmmbxpkv2nbgc
+  text: 'CHANGE (2026-11-30, the user via foundationmodelsacpagent-a1: "just test on multi mac"): SKIP the one-Mac teacher-forced subset check against the real 4-bit-mtp tensors. This card uses tiny fixtures and Python-reference goldens only, with no real-weight GPU run. Real-model testing happens only through the 2-Mac split in ^rt09ttf. Make sanitize testable on a synthetic checkpoint in the real naming (language_model.*, shards.K, block_inject_weight, mixed 4/8-bit quantization overrides), so ^rt09ttf hits few surprises. Priority: land this card quickly so ^rt09ttf can start.'
+  timestamp: 2026-11-30T18:01:12.724824+00:00
 depends_on:
 - 01M8PPHCDB20S7EBCYWVH5RFQ1
 - 01M8PPHQ511PZDWPZ9BH31NQGP

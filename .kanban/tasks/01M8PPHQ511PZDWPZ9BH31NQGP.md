@@ -1,8 +1,26 @@
 ---
 assignees:
 - claude-code
-position_column: todo
-position_ordinal: '8280'
+comments:
+- actor: claude-code
+  id: 01m8pqn3bf6dhp4tdnyc5z7r7s
+  text: |-
+    Research + implementation notes:
+    - Fork cache facts: CacheList(KVCacheSimple, KVCacheSimple) works with trim (CacheList.trim trims both), copy, state/metaState (CacheList.restore), and KVCacheStorage checkpoint/restore (both leaves classify as .trim). BUT KVCacheStorage.beginRound refuses CacheList entries ("Nested CacheList topologies are refused"), so MTP staged rounds will fall back to unstaged decoding for qwen4_exp full-attention layers. That is for the MTP card to decide (keep CacheList and accept the fallback, or teach beginRound/KVCacheRoundStrategy about a two-leaf CacheList).
+    - Indexer value placeholder is one wide ([B,1,T,1]); a side effect is that affine KV quantization (maybeAffineQuantizeKVCache) skips the indexer child (toQuantized throws on head dim 1) while it quantizes the attention child. TurboQuant/varianceNormalized paths were not checked for the indexer child.
+    - No left-padded attention cache exists in the fork (only ArraysCache has leftPadding), so left padding is an explicit `leftPadding: MLXArray?` argument (per-row pad), positions = cache.offset - pad, as the reference BatchKVCache.
+    - Golden generator: scratchpad goldens-qsa/qsa_goldens.py. The ref clone's mlx_lm/__init__ needs a missing _version.py, so the script loads mlx_lm as a bare namespace; it needs `uv run --python 3.12` (default python is too old for `tuple[...]` annotations). Weights/inputs come from an integer hash reproduced bit for bit in Swift; the generator asserts a top-k score gap > 1e-3 so masks compare exactly.
+    - Mutation check: block RoPE scale 1 instead of compress_ratio makes 7 of 16 tests fail.
+  timestamp: 2026-11-30T17:22:16.047173+00:00
+- actor: claude-code
+  id: 01m8prb715hhst4ke92az2en49
+  text: |-
+    ### implement — changed
+    - evidence: commit 11aac5ae on worktree-agent-aa5cc3070138a977a (based on qwen4-exp 4a627e5f); 3 files — Libraries/MLXLLM/Models/Qwen4ExpAttention.swift, Tests/MLXLMTests/Qwen4ExpAttentionTests.swift, Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift. Qwen4ExpAttentionTests 16/16 pass; full run: MLXLMTests 1288 XCTest + 2874 Swift Testing pass (3 pre-existing known issues), MLXGuidedGenerationTests 96, MLXFoundationModelsTests 776, CXGrammarTests 7, MLXHuggingFaceMacrosTests 11 — all pass.
+    - next: review. Open items for later cards: MTP staged rounds refuse CacheList entries (fallback to unstaged); fused q/k/v(+index_qk) projection not added; TurboQuant handling of the indexer child unverified.
+  timestamp: 2026-11-30T17:34:20.709268+00:00
+position_column: review
+position_ordinal: '80'
 title: 'qwen4_exp: QSA sparse attention (indexer + gated attention) and its cache'
 ---
 Part of ^bwxh369 (umbrella). Branch: qwen4-exp.

@@ -1,6 +1,11 @@
 ---
 assignees:
 - claude-code
+comments:
+- actor: claude-code
+  id: 01m8prc1yp50rr6swpt3xskd14
+  text: 'From ^h31nqgp (merged on qwen4-exp): full-attention layers use CacheList(KVCacheSimple attention, KVCacheSimple indexer keys). The fork''s staged speculative rounds (KVCacheRound / RotatingStagedKVCache) do not accept CacheList entries, so MTP verify on these layers falls back to unstaged, trim-based decoding. Decide here: accept the fallback (measure it), or teach staged rounds about a two-child CacheList. The user''s goal is speed with cache reuse; MTP must not be slower than plain. Also note that the mlx-vlm drafter uses a QSAKVCache for its one layer; in the fork that is Qwen4ExpAttention.makeCache().'
+  timestamp: 2026-11-30T17:34:48.278257+00:00
 depends_on:
 - 01M8PPHCDB20S7EBCYWVH5RFQ1
 - 01M8PPHQ511PZDWPZ9BH31NQGP

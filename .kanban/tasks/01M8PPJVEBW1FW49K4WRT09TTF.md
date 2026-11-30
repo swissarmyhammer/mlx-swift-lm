@@ -1,10 +1,14 @@
 ---
 assignees:
 - claude-code
+comments:
+- actor: claude-code
+  id: 01m8pswpwfdq3acz3tps2nnfnb
+  text: 'The user wants real-model testing ONLY through this 2-Mac split ("just test on multi mac"), as early as possible. This card therefore runs in parallel with ^nrkamm2 (assembly). Start with layer-level sharding and its tiny 2-rank tests on the merged layer modules: QSA attention head split, PLE rank-local lookup + all-sum, GDN head split, MoE/shared expert intermediate split. Wire TensorParallelShardable on the full model when ^nrkamm2 lands on qwen4-exp (coordinate by rebasing). The first real run is mlx-community/Qwen3.8-Flash-Next-4bit-mtp on m5u1 + m5u2. Message foundationmodelsacpagent-a1 before it, and coordinate with foundationmodelscluster-a7 (planner at FoundationModelsCluster 8627be9).'
+  timestamp: 2026-11-30T18:01:22.575347+00:00
 depends_on:
 - 01M8PPHCDB20S7EBCYWVH5RFQ1
 - 01M8PPHQ511PZDWPZ9BH31NQGP
-- 01M8PPJ8HZM42273BNMNRKAMM2
 position_column: todo
 position_ordinal: '8580'
 title: 'qwen4_exp: tensor-parallel sharding for the 2-Mac cluster'
