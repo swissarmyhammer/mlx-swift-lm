@@ -165,8 +165,14 @@ struct Inkling2DraftLoadingTests {
             MTPDrafterRegistry.inkling2_mini_oq4e_mtp.downloadPatterns == [
                 Inkling2DraftRegistration.weightFile, "config.json",
             ])
+        // The heads shipped beside their targets name their own files; every other drafter
+        // checkpoint downloads whole.
+        let headsBesideTargets = [
+            MTPDrafterRegistry.inkling2_mini_oq4e_mtp.name,
+            MTPDrafterRegistry.qwen3_8_flash_next_4bit_mtp.name,
+        ]
         let others = MTPDrafterRegistry.shared.models.filter {
-            $0.name != MTPDrafterRegistry.inkling2_mini_oq4e_mtp.name
+            !headsBesideTargets.contains($0.name)
         }
         #expect(!others.isEmpty)
         #expect(others.allSatisfy { $0.downloadPatterns == nil })

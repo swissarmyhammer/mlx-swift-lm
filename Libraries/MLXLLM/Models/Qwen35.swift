@@ -714,23 +714,43 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
     /// or nil for whole experts.
     private(set) var group: MLXDistributed.Group?
 
-    init(_ args: Qwen35TextConfiguration) {
-        self.normTopkProb = args.normTopkProb
-        self.numExperts = args.numExperts
-        self.topK = args.numExpertsPerTok
+    convenience init(_ args: Qwen35TextConfiguration) {
+        self.init(
+            hiddenSize: args.hiddenSize, expertCount: args.numExperts,
+            expertsPerToken: args.numExpertsPerTok, intermediateSize: args.moeIntermediateSize,
+            sharedIntermediateSize: args.sharedExpertIntermediateSize,
+            normalizesTopK: args.normTopkProb)
+    }
 
-        _gate.wrappedValue = Linear(args.hiddenSize, args.numExperts, bias: false)
+    /// Creates the block of the given sizes, which the `qwen4_exp` MTP predictor shares.
+    ///
+    /// - Parameters:
+    ///   - hiddenSize: The width of the hidden states.
+    ///   - expertCount: The routed experts.
+    ///   - expertsPerToken: The experts each token routes to.
+    ///   - intermediateSize: The intermediate width of each routed expert.
+    ///   - sharedIntermediateSize: The intermediate width of the shared expert.
+    ///   - normalizesTopK: Whether the scores of the picked experts sum to one.
+    init(
+        hiddenSize: Int, expertCount: Int, expertsPerToken: Int, intermediateSize: Int,
+        sharedIntermediateSize: Int, normalizesTopK: Bool
+    ) {
+        self.normTopkProb = normalizesTopK
+        self.numExperts = expertCount
+        self.topK = expertsPerToken
+
+        _gate.wrappedValue = Linear(hiddenSize, expertCount, bias: false)
         _switchMLP.wrappedValue = SwitchGLU(
-            inputDims: args.hiddenSize,
-            hiddenDims: args.moeIntermediateSize,
-            numExperts: args.numExperts
+            inputDims: hiddenSize,
+            hiddenDims: intermediateSize,
+            numExperts: expertCount
         )
 
         _sharedExpert.wrappedValue = Qwen3NextMLP(
-            dimensions: args.hiddenSize,
-            hiddenDimensions: args.sharedExpertIntermediateSize
+            dimensions: hiddenSize,
+            hiddenDimensions: sharedIntermediateSize
         )
-        _sharedExpertGate.wrappedValue = Linear(args.hiddenSize, 1, bias: false)
+        _sharedExpertGate.wrappedValue = Linear(hiddenSize, 1, bias: false)
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
