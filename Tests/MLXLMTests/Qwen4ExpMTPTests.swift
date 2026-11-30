@@ -108,11 +108,14 @@ struct Qwen4ExpMTPSanitizeTests {
     func mergesBlockInject() throws {
         let drafter = Qwen4ExpMTPDraftModel(try Fixtures.configuration())
         let sanitized = try drafter.sanitize(weights: Fixtures.checkpointWeights())
-        let text = try Fixtures.configuration().text
+        let text = try Fixtures.configuration().textConfiguration
         let down = try #require(
             sanitized["mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight"])
         #expect(
-            down.shape == [text.mixRank + text.streamCount, text.streamCount * text.hiddenSize])
+            down.shape == [
+                text.hyperConnectionLowRank + text.hyperConnectionCount,
+                text.hyperConnectionCount * text.hiddenSize,
+            ])
     }
 
     @Test("The reference checkpoint fills every drafter parameter, with none left over")
@@ -132,7 +135,7 @@ struct Qwen4ExpMTPRealLayoutTests {
     @Test("The 54 tensors of model-mtp-00001-of-00001.safetensors fill the drafter of its config")
     func realTensorsFillTheDrafter() throws {
         let data = Data(Qwen4ExpMTPCheckpointLayout.configJSON.utf8)
-        let configuration = try JSONDecoder().decode(Qwen4ExpMTPConfiguration.self, from: data)
+        let configuration = try JSONDecoder().decode(Qwen4ExpConfiguration.self, from: data)
         let base = try JSONDecoder().decode(BaseConfiguration.self, from: data)
         let drafter = Qwen4ExpMTPDraftModel(configuration)
         // Lazy zeros: the shapes and dtypes decide the load, and nothing evaluates.
@@ -265,8 +268,8 @@ struct Qwen4ExpMTPRegistrationTests {
 
     @Test("The drafter states the width of the target hidden rows it reads")
     func hiddenSizeIsTheStreamWidth() throws {
-        let text = try Fixtures.configuration().text
-        #expect(try Fixtures.drafter().hiddenSize == text.streamCount * text.hiddenSize)
+        let text = try Fixtures.configuration().textConfiguration
+        #expect(try Fixtures.drafter().hiddenSize == text.hyperConnectionCount * text.hiddenSize)
     }
 }
 
