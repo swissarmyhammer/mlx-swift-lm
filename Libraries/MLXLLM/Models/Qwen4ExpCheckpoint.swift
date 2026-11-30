@@ -1,0 +1,147 @@
+// Copyright © 2026 Apple Inc.
+
+// Port of the `qwen4_exp` sanitize helpers of mlx-lm bf0446b
+// (`mlx_lm/models/qwen4_exp/checkpoint.py`: `_split_rows`, `_merge_linears` for the block
+// inject, `_check_ngram_constant`).
+
+import Foundation
+import MLX
+
+/// A hash constant that a `qwen4_exp` checkpoint stores beside each n-gram embedding.
+///
+/// The model rebuilds the constants from the config and does not load them; the sanitize step
+/// checks the stored ones with ``Qwen4ExpCheckpoint/checkNGramConstant(_:value:hasher:)`` and
+/// then drops them.
+public enum Qwen4ExpNGramConstant: String, CaseIterable, Sendable {
+    /// `layer_multipliers`: ``Qwen4ExpNGramHasher/multipliers``.
+    case layerMultipliers = "layer_multipliers"
+
+    /// `ngram_heads_vocab_sizes`: ``Qwen4ExpNGramHasher/headVocabularySizes``.
+    case headVocabularySizes = "ngram_heads_vocab_sizes"
+
+    /// `ngram_heads_offsets`: ``Qwen4ExpNGramHasher/headOffsets``.
+    case headOffsets = "ngram_heads_offsets"
+
+    /// The constant a checkpoint key names, or `nil` when the key is not a hash constant.
+    ///
+    /// - Parameter weightKey: a checkpoint key, such as
+    ///   `model.layers.1.ple.ple_embedding.layer_multipliers`.
+    public init?(weightKey: String) {
+        guard
+            let constant = Self.allCases.first(where: {
+                weightKey.hasSuffix("ple_embedding.\($0.rawValue)")
+            })
+        else { return nil }
+        self = constant
+    }
+}
+
+/// The reasons a `qwen4_exp` checkpoint does not fit the model.
+public enum Qwen4ExpCheckpointError: Error, Equatable, LocalizedError {
+    /// A stored n-gram hash constant is not the value the config rebuilds.
+    case ngramConstantMismatch(
+        constant: Qwen4ExpNGramConstant, rebuilt: [Int64], checkpoint: [Int64])
+
+    /// A description that names the constant and both values.
+    public var errorDescription: String? {
+        switch self {
+        case .ngramConstantMismatch(let constant, let rebuilt, let checkpoint):
+            "\(constant.rawValue): the n-gram hash constants rebuilt from the config do not "
+                + "match the checkpoint (\(rebuilt) vs \(checkpoint)); check `seed` and the "
+                + "hash parameters"
+        }
+    }
+}
+
+/// The sanitize helpers of a `qwen4_exp` checkpoint, for the model's `sanitize`.
+public enum Qwen4ExpCheckpoint {
+    /// The parts of a linear layer, quantized or not, that a merge concatenates.
+    private static let linearParts = ["weight", "scales", "biases"]
+
+    /// Splits a table stored as equal row shards into tables of `sizes` rows (`_split_rows`).
+    ///
+    /// The checkpoint stores each n-gram embedding as equal row shards
+    /// (`ngram_embedding.shards.K`); the model keeps one table per head. Call this once each
+    /// for the `weight`, `scales` and `biases` of a quantized table. Rows past the last head,
+    /// the padding of the last shard, are dropped.
+    ///
+    /// - Parameters:
+    ///   - shards: the shards in order; each has the same number of rows.
+    ///   - sizes: the number of rows of each table, as
+    ///     ``Qwen4ExpNGramHasher/headVocabularySizes``.
+    /// - Returns: one table per entry of `sizes`.
+    public static func splitRows(_ shards: [MLXArray], sizes: [Int]) -> [MLXArray] {
+        precondition(!shards.isEmpty, "a table has at least one shard")
+        let rows = shards[0].dim(0)
+        precondition(
+            sizes.reduce(0, +) <= rows * shards.count, "the shards hold fewer rows than the sizes")
+        return zip(Qwen4ExpNGramMath.offsets(of: sizes), sizes).map { start, size in
+            let end = start + size
+            let pieces = (start / rows ... (end - 1) / rows).map { shard in
+                let base = shard * rows
+                return shards[shard][max(start - base, 0) ..< min(end - base, rows)]
+            }
+            return concatenated(pieces)
+        }
+    }
+
+    /// Merges each `block_inject_weight` into the `input_mix_weight_down` of its hyper
+    /// connection, after the mix rows, with its scales and biases when quantized.
+    ///
+    /// - Parameter weights: the checkpoint weights; the block-inject keys are removed.
+    public static func mergeBlockInject(_ weights: inout [String: MLXArray]) {
+        let suffix = "block_inject_weight.weight"
+        for key in Array(weights.keys) where key.hasSuffix(suffix) {
+            let prefix = key.dropLast(suffix.count)
+            let down = "\(prefix)input_mix_weight_down"
+            mergeLinears(&weights, parts: [down, "\(prefix)block_inject_weight"], target: down)
+        }
+    }
+
+    /// Concatenates the linear layers `parts` into `target` along the output axis, with their
+    /// scales and biases when quantized (`_merge_linears`).
+    private static func mergeLinears(
+        _ weights: inout [String: MLXArray], parts: [String], target: String
+    ) {
+        for name in linearParts {
+            let keys = parts.map { "\($0).\(name)" }
+            guard keys.allSatisfy({ weights[$0] != nil }) else { continue }
+            let arrays = keys.compactMap { weights.removeValue(forKey: $0) }
+            weights["\(target).\(name)"] = concatenated(arrays, axis: -2)
+        }
+    }
+
+    /// Checks a stored n-gram hash constant against the value the config rebuilds
+    /// (`_check_ngram_constant`).
+    ///
+    /// - Parameters:
+    ///   - constant: the constant the checkpoint key names.
+    ///   - value: the stored value.
+    ///   - hasher: the hash of the PLE layer the key belongs to.
+    /// - Throws: ``Qwen4ExpCheckpointError/ngramConstantMismatch(constant:rebuilt:checkpoint:)``
+    ///   when the values differ, which a wrong `seed` causes.
+    public static func checkNGramConstant(
+        _ constant: Qwen4ExpNGramConstant, value: MLXArray, hasher: Qwen4ExpNGramHasher
+    ) throws {
+        let rebuilt = hasher.rebuiltValues(of: constant)
+        let stored = value.asType(.int64).asArray(Int64.self)
+        guard value.shape == [rebuilt.count], stored == rebuilt else {
+            throw Qwen4ExpCheckpointError.ngramConstantMismatch(
+                constant: constant, rebuilt: rebuilt, checkpoint: stored)
+        }
+    }
+}
+
+extension Qwen4ExpNGramHasher {
+    /// The value of `constant` that this hash rebuilt from the config.
+    ///
+    /// - Parameter constant: the hash constant.
+    /// - Returns: its values as int64, the dtype of the checkpoint.
+    public func rebuiltValues(of constant: Qwen4ExpNGramConstant) -> [Int64] {
+        switch constant {
+        case .layerMultipliers: multipliers
+        case .headVocabularySizes: headVocabularySizes.map { Int64($0) }
+        case .headOffsets: headOffsets.map { Int64($0) }
+        }
+    }
+}
