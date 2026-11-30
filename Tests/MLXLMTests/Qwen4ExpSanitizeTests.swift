@@ -97,6 +97,35 @@ struct Qwen4ExpSanitizeTests {
         #expect(!checkpoint.weights.keys.contains { $0.contains(".shards.") })
     }
 
+    /// A model of the tiny checkpoint whose config states `split_ngram_parts` as `parts`.
+    private static func model(ngramShardCount parts: Int) throws -> Qwen4ExpModel {
+        var configuration = try Qwen4ExpTinyFixture.configuration()
+        configuration.textConfiguration.ngramShardCount = parts
+        return Qwen4ExpModel(configuration)
+    }
+
+    /// The n-gram shards of the tiny checkpoint.
+    private static let tinyShardCount = 3
+
+    @Test("n-gram shards that split_ngram_parts states load")
+    func acceptsTheStatedShardCount() throws {
+        let model = try Self.model(ngramShardCount: Self.tinyShardCount)
+
+        let prepared = try model.prepareCheckpoint(Qwen4ExpTinyFixture.rawCheckpoint())
+
+        #expect(prepared.weights["\(Self.ngramTables).0.weight"] != nil)
+    }
+
+    @Test(
+        "n-gram shards that split_ngram_parts does not state throw, as a split would misplace them")
+    func rejectsAnotherShardCount() throws {
+        let model = try Self.model(ngramShardCount: Self.tinyShardCount + 1)
+
+        #expect(throws: Qwen4ExpCheckpointError.self) {
+            try model.prepareCheckpoint(Qwen4ExpTinyFixture.rawCheckpoint())
+        }
+    }
+
     @Test("the per-head tables keep the quantization of the shards")
     func perHeadTablesKeepTheShardQuantization() throws {
         let plan = try #require(try Self.prepared().checkpoint.perLayerQuantization)

@@ -72,6 +72,10 @@ public struct Qwen4ExpTextConfiguration: Codable, Sendable {
     public var pleLayerIds: [Int]
     /// `ple_conv_kernel_size` (4 when the config has none).
     public var pleConvKernelSize: Int
+    /// `split_ngram_parts`: the equal row shards (`ngram_embedding.shards.K`) of each n-gram
+    /// table in the checkpoint, or `nil` when the config does not state them. The reference
+    /// does not read it; a tensor-parallel split keeps the rows of whole shards on each process.
+    public var ngramShardCount: Int?
     /// `seed`: the seed of the n-gram hash (1234 when the config has none).
     public var seed: Int
     /// The attention kind of each layer, `"linear_attention"` or `"full_attention"`, from
@@ -115,6 +119,7 @@ public struct Qwen4ExpTextConfiguration: Codable, Sendable {
         case pleEmbeddingDimensions = "ple_embed_dim"
         case pleLayerIds = "ple_layer_ids"
         case pleConvKernelSize = "ple_conv_kernel_size"
+        case ngramShardCount = "split_ngram_parts"
         case seed
         case layerTypes = "layer_types"
         case outputGateType = "output_gate_type"
@@ -173,6 +178,7 @@ public struct Qwen4ExpTextConfiguration: Codable, Sendable {
         pleConvKernelSize =
             try c.decodeIfPresent(Int.self, forKey: .pleConvKernelSize)
             ?? Defaults.pleConvKernelSize
+        ngramShardCount = try c.decodeIfPresent(Int.self, forKey: .ngramShardCount)
         seed = try c.decodeIfPresent(Int.self, forKey: .seed) ?? Defaults.seed
         layerTypes = try HybridAttentionSchedule(
             hiddenLayerCount: hiddenLayers,

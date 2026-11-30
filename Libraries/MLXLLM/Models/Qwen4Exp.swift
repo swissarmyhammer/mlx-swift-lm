@@ -200,6 +200,10 @@ final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
     @ModuleInfo(key: "shared_expert") var sharedExpert: Qwen3NextMLP
     @ModuleInfo(key: "shared_expert_gate") var sharedExpertGate: Linear
 
+    /// The group whose all-sum adds the partial outputs of the processes that each hold a
+    /// slice of every expert and of the shared expert, or `nil` for a whole block.
+    private(set) var group: MLXDistributed.Group?
+
     init(_ configuration: Qwen4ExpTextConfiguration) {
         let c = configuration
         topK = c.expertsPerToken
@@ -218,7 +222,18 @@ final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
         let indices = argPartition(-logits, kth: topK - 1, axis: -1)[.ellipsis, ..<topK]
         let weights = softmax(takeAlong(logits, indices, axis: -1), axis: -1, precise: true)
         let routed = (switchMLP(x, indices) * weights[.ellipsis, .newAxis]).sum(axis: -2)
-        return routed.asType(x.dtype) + sigmoid(sharedExpertGate(x)) * sharedExpert(x)
+        let sum = routed.asType(x.dtype) + sigmoid(sharedExpertGate(x)) * sharedExpert(x)
+        return group.map { MLXDistributed.allSum(sum, group: $0) } ?? sum
+    }
+
+    /// Sums the partial outputs of the experts across `group`, whose processes each hold a slice
+    /// of the inner width of every expert and of the shared expert.
+    ///
+    /// The router weights and the shared expert gate scale each token by factors every process
+    /// computes whole, so the sum of the partial outputs is the output, and one all-sum covers
+    /// the routed and the shared experts.
+    func adoptShardedExperts(group: MLXDistributed.Group) {
+        self.group = group
     }
 }
 

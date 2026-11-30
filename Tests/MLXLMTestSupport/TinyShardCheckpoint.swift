@@ -107,6 +107,9 @@ private enum Recipe {
     case prismHadamardQwen35
     /// The tiny Inkling 2 target with NVFP4 experts, with or without its loop.
     case inkling2(loop: Bool)
+    /// A `qwen4_exp` configuration with two PLE layers whose n-gram tables straddle the shard
+    /// boundary of two processes, 4-bit with 8-bit routers.
+    case qwen4Exp
 
     /// The recipe of each family of ``RemoteModelExecutor/shardableModelFamilies``.
     static let byFamily: [String: Recipe] = [
@@ -119,10 +122,14 @@ private enum Recipe {
         "prism_hadamard_qwen35": .prismHadamardQwen35,
         "inkling2": .inkling2(loop: false),
         "inkling2_loop": .inkling2(loop: true),
+        "qwen4_exp": .qwen4Exp,
     ]
 
     /// The seed of the random weights of a Qwen 3.5 model.
     private static let qwen35Seed: UInt64 = 5
+
+    /// The seed of the random weights of a `qwen4_exp` model.
+    private static let qwen4ExpSeed: UInt64 = 7
 
     /// The seed of the random weights and signs of a prism pack.
     private static let prismSeed: UInt64 = 6
@@ -151,6 +158,8 @@ private enum Recipe {
                 configuration["text_config"] = text
             }
             return configuration
+        case .qwen4Exp:
+            return try TinyQwen4Exp.configuration(modelType: modelType)
         }
     }
 
@@ -159,6 +168,10 @@ private enum Recipe {
         switch self {
         case .qwen35, .qwen35Text:
             let model = try await Self.createModel(json: json, seed: Self.qwen35Seed)
+            try Self.quantize(model, json: json)
+            return model
+        case .qwen4Exp:
+            let model = try await Self.createModel(json: json, seed: Self.qwen4ExpSeed)
             try Self.quantize(model, json: json)
             return model
         case .prismHadamardQwen35:
@@ -230,6 +243,59 @@ private enum TinyQwen35 {
             configuration.merge(try JSONObject.parse(expertShapeJSON)) { $1 }
         }
         return configuration
+    }
+}
+
+/// The configuration of the tiny `qwen4_exp` checkpoint: every head count, expert width and
+/// input width splits across two processes in whole 4-bit groups of 32, and each of the two PLE
+/// layers has an n-gram head table that straddles the boundary of the `split_ngram_parts` shards
+/// of the two processes (rows 112 to 172 across row 120, and rows 144 to 222 across row 154).
+private enum TinyQwen4Exp {
+
+    /// The text configuration. Layers 0 and 2 are gated delta layers with a PLE; layers 1 and 3
+    /// are QSA attention layers.
+    static let textJSON = """
+        {
+          "model_type": "qwen4_exp_text", "hidden_size": 64, "num_hidden_layers": 4,
+          "full_attention_interval": 2, "num_attention_heads": 4, "num_key_value_heads": 2,
+          "head_dim": 32, "vocab_size": 64, "rms_norm_eps": 1e-06,
+          "rope_parameters": {"rope_theta": 10000.0, "partial_rotary_factor": 0.25},
+          "eos_token_id": 7, "num_experts": 4, "num_experts_per_tok": 2,
+          "moe_intermediate_size": 64, "shared_expert_intermediate_size": 64,
+          "linear_num_key_heads": 2, "linear_num_value_heads": 4, "linear_key_head_dim": 32,
+          "linear_value_head_dim": 16, "linear_conv_kernel_dim": 4, "hc_count": 4,
+          "hc_lowrank": 32, "indexer_n_heads": 2, "indexer_kv_heads": 1, "indexer_head_dim": 32,
+          "indexer_budget": 8, "indexer_compress_ratio": 4, "ngram_size": 3,
+          "heads_per_ngram": 2, "ngram_vocab_size_base": 50, "ple_embed_dim": 128,
+          "ple_conv_kernel_size": 4, "ple_layer_ids": [1, 3], "split_ngram_parts": 4,
+          "output_gate_type": "sigmoid", "tie_word_embeddings": false
+        }
+        """
+
+    /// The quantization of every layer but the routers.
+    static let quantizationJSON = #"{"group_size": 32, "bits": 4}"#
+
+    /// The quantization of the router and of the shared expert gate of each layer, as the real
+    /// checkpoint stores them.
+    static let routerQuantizationJSON = #"{"group_size": 64, "bits": 8}"#
+
+    /// The layers whose quantization is ``routerQuantizationJSON``, relative to a decoder layer.
+    static let routerLayers = ["mlp.gate", "mlp.shared_expert_gate"]
+
+    /// The `config.json`, naming `modelType`.
+    static func configuration(modelType: String) throws -> [String: Any] {
+        let text = try JSONObject.parse(textJSON)
+        let layers = try JSONDecoder().decode(
+            Qwen4ExpTextConfiguration.self, from: Data(textJSON.utf8)
+        ).hiddenLayers
+        let router = try JSONObject.parse(routerQuantizationJSON)
+        var quantization = try JSONObject.parse(quantizationJSON)
+        for layer in 0 ..< layers {
+            for path in routerLayers {
+                quantization["model.layers.\(layer).\(path)"] = router
+            }
+        }
+        return ["model_type": modelType, "quantization": quantization, "text_config": text]
     }
 }
 
