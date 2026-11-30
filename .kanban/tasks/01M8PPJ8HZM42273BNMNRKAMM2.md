@@ -46,6 +46,22 @@ comments:
     TP hooks (^rt09ttf): shard per decoder layer through `model.layers`: GDN by heads (in_proj_qkv split q/k/v segments like Qwen35TensorParallelPlan.gatedDeltaInputSegments, in_proj_z/b/a, conv1d, dt_bias/A_log, norm, out_proj input shard), then set `keyHeads`/`valueHeads`; attention by heads (Qwen4ExpAttention heads are `let` from ^h31nqgp — needs an adopt method; the indexer stays whole or replicated); MoE like Qwen35 (experts' inner width + shared expert, router/shared gate whole, one all-sum). Hyper connections, PLE (n-gram tables could split by head via Qwen4ExpNGramEmbedding.lookup + all-sum), embed and lm_head stay whole. Update `kvHeads` after sharding.
     Follow-ups carded: ^trrkyav (fast decode path), ^25rdvae (GenerateParameters in newCache: maxKVSize / KV quant skipping the indexer; left-padded batches).
   timestamp: 2026-11-30T18:48:05.299787+00:00
+- actor: claude-code
+  id: 01m8px8nxhfteam1ten7g1hfbs
+  text: |-
+    Rebased qwen4-exp-model onto qwen4-exp a50827e8. Commits: 5f084e67 (model assembly, sanitize, tests, fixture) and 7d620a66 (Qwen4ExpModel adopts Qwen4ExpMTPTarget; mtpHyperStreams = (hidden_size, hc_count, vocab_size)). MLXLMTests green after the rebase: 1293 XCTest + 2968 Swift Testing tests (3 known issues in other suites, there before this work).
+    Qwen35SparseMoeBlock: still not reused. Its router runs in x's dtype (bf16 on the real checkpoint) and softmaxes all 512 logits; the reference routes on float32 logits (`gate(x.astype(float32))`) and softmaxes the top-10. The tiny float32 goldens would not show the difference, but on the real checkpoint bf16 router logits can change near-tie picks and the expert weights. If the drafter agent adds a float32-router option to its init, Qwen4ExpDecoderLayer can switch with one line, because the keys match (gate / switch_mlp / shared_expert / shared_expert_gate).
+    Failed approach to note: the first ChatSession test read the last template render as the second-turn prompt, but the session also renders probes (messages with empty content) to find the end of the last message, so the last render is a probe. The test now uses the longest render.
+  timestamp: 2026-11-30T19:00:20.529158+00:00
+- actor: claude-code
+  id: 01m8pxcf7absfbava56a0gdv9d
+  text: |-
+    ### implement — changed
+    - evidence: branch qwen4-exp-model, commits 5f084e67 + 7d620a66 on qwen4-exp a50827e8. Files: Libraries/MLXLLM/Models/{Qwen4Exp,Qwen4ExpConfiguration,Qwen4ExpSanitize}.swift (new), Qwen4ExpCheckpoint.swift (noPLELayer error), LLMModelFactory.swift (qwen4_exp), Package.swift (resources), Tests/MLXLMTests/{Qwen4ExpModelTests,Qwen4ExpSanitizeTests,Qwen4ExpPromptCacheTests,Qwen4ExpTinyFixture}.swift, Resources/Qwen4ExpTiny + Qwen4ExpTinyGoldens.safetensors, HybridRecurrentCacheOffsetTests (qwen4Exp), tools/qwen4exp_model_goldens.py.
+    - tests (xcrun xctest, all five bundles, built with swift build --build-tests): MLXLMTests 1293 XCTest + 2968 Swift Testing passed (3 known issues, pre-existing, in other suites); MLXFoundationModelsTests 776 passed; MLXGuidedGenerationTests 96; CXGrammarTests 7; MLXHuggingFaceMacrosTests 11. 0 failures.
+    - No real checkpoint downloaded or loaded (per the CHANGE comments); safetensors headers only.
+    - next: /review. Real-model run is ^rt09ttf.
+  timestamp: 2026-11-30T19:02:24.746023+00:00
 depends_on:
 - 01M8PPHCDB20S7EBCYWVH5RFQ1
 - 01M8PPHQ511PZDWPZ9BH31NQGP
