@@ -272,8 +272,13 @@ public final class Qwen4ExpNGramEmbedding: Module {
     /// The hash of this layer.
     public let hasher: Qwen4ExpNGramHasher
 
-    /// One table per head, `[headVocabularySizes[h], headDimensions]`.
+    /// One table per head, `[headVocabularySizes[h], headDimensions]`, or the rows of each
+    /// head that a tensor-parallel process holds (``windows``).
     @ModuleInfo(key: "ngram_embedding") public var tables: [Embedding]
+
+    /// The rows of each head table that this tensor-parallel process holds, or `nil` when the
+    /// tables are whole.
+    private(set) var windows: [Qwen4ExpNGramRowWindow]?
 
     /// Creates the tables of one PLE layer, of random weight.
     ///
@@ -311,11 +316,67 @@ public final class Qwen4ExpNGramEmbedding: Module {
 
     /// Gathers one row of each head table.
     ///
+    /// A tensor-parallel process that holds only some rows (``keepRows(_:)``) gathers the rows
+    /// it holds and writes zeros for the others, so the sum over the processes is the whole
+    /// lookup.
+    ///
     /// - Parameter rows: the head-local rows, `[B, S, headCount]`.
     /// - Returns: the concatenated head embeddings, `[B, S, embeddingDimensions]`.
     public func lookup(rows: MLXArray) -> MLXArray {
-        concatenated(
-            tables.enumerated().map { head, table in table(rows[.ellipsis, head]) }, axis: -1)
+        guard let windows else {
+            return concatenated(
+                tables.enumerated().map { head, table in table(rows[.ellipsis, head]) }, axis: -1)
+        }
+        return concatenated(heldLookups(rows: rows, windows: windows), axis: -1)
+    }
+
+    /// The embedding of each head from the rows this process holds, zero where it holds no
+    /// row.
+    private func heldLookups(rows: MLXArray, windows: [Qwen4ExpNGramRowWindow]) -> [MLXArray] {
+        let held = zip(tables, windows).enumerated().map { head, tableAndWindow in
+            let (table, window) = tableAndWindow
+            return window.count > 0
+                ? Self.heldLookup(
+                    rows[.ellipsis, head], table: table, window: window,
+                    headOffset: hasher.headOffsets[head])
+                : nil
+        }
+        guard let reference = held.lazy.compactMap({ $0 }).first else {
+            preconditionFailure("keepRows(_:) keeps the rows of at least one head")
+        }
+        let zeros = MLXArray.zeros(like: reference)
+        return held.map { $0 ?? zeros }
+    }
+
+    /// The embedding of the head-local `rows` from `table`, which holds the rows of `window`,
+    /// zero for a row outside it.
+    private static func heldLookup(
+        _ rows: MLXArray, table: Embedding, window: Qwen4ExpNGramRowWindow, headOffset: Int
+    ) -> MLXArray {
+        let local = rows - MLXArray(Int64(window.start - headOffset))
+        let isHeld = (local .>= 0) .&& (local .< window.count)
+        let embedding = table(clip(local, min: 0, max: window.count - 1))
+        return MLX.where(isHeld[.ellipsis, .newAxis], embedding, MLXArray.zeros(like: embedding))
+    }
+
+    /// Keeps only the rows of each head table in `windows`, the rows of the checkpoint shards
+    /// of one tensor-parallel process; ``lookup(rows:)`` then gives that process's part of the
+    /// sum over the processes.
+    ///
+    /// - Parameter windows: one window per head, inside its whole table, at least one of them
+    ///   not empty.
+    func keepRows(_ windows: [Qwen4ExpNGramRowWindow]) {
+        precondition(self.windows == nil, "the tables already keep the rows of one process")
+        precondition(windows.count == tables.count, "one window per head table")
+        precondition(windows.contains { $0.count > 0 }, "a process holds the rows of a head")
+        for (head, (table, window)) in zip(tables, windows).enumerated() {
+            let first = window.start - hasher.headOffsets[head]
+            let kept = table.parameters().flattened().map { key, value in
+                (key, contiguous(value[first ..< first + window.count]))
+            }
+            table.update(parameters: ModuleParameters.unflattened(kept))
+        }
+        self.windows = windows
     }
 }
 

@@ -320,10 +320,10 @@ final class Qwen4ExpAttention: Module {
     @ModuleInfo(key: "k_norm") var kNorm: RMSNorm
     @ModuleInfo(key: "indexer") var indexer: Qwen4ExpIndexer
 
-    /// The query heads.
-    let attentionHeads: Int
-    /// The key and value heads.
-    let kvHeads: Int
+    /// The query heads: all of them, or the share of one tensor-parallel process.
+    private(set) var attentionHeads: Int
+    /// The key and value heads: all of them, or the share of one tensor-parallel process.
+    private(set) var kvHeads: Int
     /// The factor of each score before the softmax.
     let scale: Float
     /// The partial RoPE of the queries and keys.
@@ -347,6 +347,15 @@ final class Qwen4ExpAttention: Module {
         _kNorm.wrappedValue = RMSNorm(dimensions: c.headDim, eps: c.rmsNormEps)
         _indexer.wrappedValue = Qwen4ExpIndexer(configuration)
         super.init()
+    }
+
+    /// Takes the head counts of one process of a tensor-parallel group, whose projections keep
+    /// the rows of its heads.
+    ///
+    /// - Parameter shares: The heads of the process.
+    func adoptShardedHeads(_ shares: Qwen4ExpAttentionShares) {
+        attentionHeads = shares.attentionHeads
+        kvHeads = shares.kvHeads
     }
 
     /// A new cache for one layer: the attention keys and values, then the indexer keys.

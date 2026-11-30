@@ -68,14 +68,17 @@ public enum Qwen4ExpCheckpoint {
     /// - Parameters:
     ///   - shards: the shards in order; each has the same number of rows.
     ///   - sizes: the number of rows of each table, as
-    ///     ``Qwen4ExpNGramHasher/headVocabularySizes``.
-    /// - Returns: one table per entry of `sizes`.
+    ///     ``Qwen4ExpNGramHasher/headVocabularySizes``; a size may be zero.
+    /// - Returns: one table per entry of `sizes`; a table of zero rows is empty.
     public static func splitRows(_ shards: [MLXArray], sizes: [Int]) -> [MLXArray] {
         precondition(!shards.isEmpty, "a table has at least one shard")
         let rows = shards[0].dim(0)
         precondition(
             sizes.reduce(0, +) <= rows * shards.count, "the shards hold fewer rows than the sizes")
         return zip(Qwen4ExpNGramMath.offsets(of: sizes), sizes).map { start, size in
+            // A table of no rows, such as a head of which a tensor-parallel process holds
+            // none, reads no shard.
+            guard size > 0 else { return shards[0][0 ..< 0] }
             let end = start + size
             let pieces = (start / rows ... (end - 1) / rows).map { shard in
                 let base = shard * rows
