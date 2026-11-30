@@ -18,6 +18,18 @@ comments:
     - Download: a registry entry with downloadPatterns [model-mtp-00001-of-00001.safetensors, config.json] keeps a by-id drafter load from fetching 105 GiB.
     - Target requirement (for ^nrkamm2): protocol Qwen4ExpMTPTarget (embedding, lm_head, stream shape) plus emitting the pre-mixer streams to mtpLastHiddenStatesKey under mtpEmitFlagKey. Sent to main for relay.
   timestamp: 2026-11-30T18:17:10.634520+00:00
+- actor: claude-code
+  id: 01m8pwb4q2a03me144rz4s6f51
+  text: |-
+    Drafter landed on branch qwen4-exp-mtp (from qwen4-exp c301b144): 151d8da5 (ExclusiveWeightFilesProviding + WeightFileSelection.named), b979bc42 (drafter, sanitize, registration, tests).
+    - Registration name: MTPDrafterRegistration.qwen4Exp (registers model_type qwen4_exp in MTPDrafterTypeRegistry.shared). Registry entry MTPDrafterRegistry.qwen3_8_flash_next_4bit_mtp downloads [model-mtp-00001-of-00001.safetensors, config.json].
+    - TARGET REQUIREMENT for ^nrkamm2: adopt `Qwen4ExpMTPTarget` (Libraries/MLXLMCommon/Qwen4ExpMTPTarget.swift; in MLXLMCommon so an MLXVLM target can adopt it): mtpTokenEmbedding, mtpLMHead (nil = tied), mtpHyperStreams (Qwen4ExpHyperStreamShape). When the passed state has mtpEmitFlagKey, write the PRE-MIXER hyper streams [B, T, hc_count*hidden] to mtpLastHiddenStatesKey, and hand each chunk to feedMTPPrefillChunk in a chunked prepare. For in-place verify (SpeculativeCacheRewindModel + GDN snapshot slots, as Qwen35) CacheList is fine: canRewindSpeculativeVerify recurses into CacheList children, so the staged-round refusal only matters when the target does not verify in place.
+    - Reuse: Qwen35SparseMoeBlock.init(hiddenSize:expertCount:expertsPerToken:intermediateSize:sharedIntermediateSize:normalizesTopK:) for the drafter MoE (same keys); the drafter's decoder layer is Qwen4ExpMTPDecoderLayer until the model's layer lands.
+    - Positions: Qwen4ExpAttention reads positions from its cache offset; a cold start at a warm position shifts every q and k alike, and RoPE scores depend only on distance, so positionOffset does not enter (mlx-vlm uses absolute positions; the difference is rounding only).
+    - Goldens: scratchpad goldens-mtp/mtp_goldens.py (mlx-vlm 0.7.12 drafter, bare-namespace import, needs pillow + transformers in uv). Two greedy near-ties hit with a 0.5 head scale; head scale 8 removed them. Mutation check: dropping the 1 + w fold fails 5 tests.
+    - Open: progress byte count (safetensorsByteCount) still counts the whole directory for a drafter load, since it runs before the model exists; only the progress fraction is affected (Inkling has the same).
+    - Waiting for ^nrkamm2 on qwen4-exp for the end-to-end tests (greedy MTP == plain greedy, two-turn ChatSession reuse, CacheList fallback measurement).
+  timestamp: 2026-11-30T18:44:12.642788+00:00
 depends_on:
 - 01M8PPHCDB20S7EBCYWVH5RFQ1
 - 01M8PPHQ511PZDWPZ9BH31NQGP
