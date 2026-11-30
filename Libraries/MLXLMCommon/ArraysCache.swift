@@ -269,7 +269,26 @@ public class MambaCache: ArraysCache {
         /// the kept tokens after a rollback. A rollback selects among the slots
         /// of these tokens only.
         var keptTokenCount: Int
+        /// The input window of each extra slot the pass wrote, by slot.
+        var windows: [Int: SlotWindow]
     }
+
+    /// The input window of an extra slot over a verify pass: the state of the slot before the
+    /// pass, `stateRows` rows, then one row per token of the pass. The state of the slot after
+    /// `accepted` tokens is the `stateRows` rows from row `accepted`.
+    private struct SlotWindow {
+        var window: MLXArray
+        var stateRows: Int
+
+        /// The state of the slot after `accepted` tokens of the pass.
+        func state(afterToken accepted: Int) -> MLXArray {
+            contiguous(window[0..., accepted ..< accepted + stateRows])
+        }
+    }
+
+    /// The windows of the extra slots of the verify pass in progress, which
+    /// ``saveSpeculativeSnapshots(_:)`` takes into the slots of that pass.
+    private var pendingWindows: [Int: SlotWindow] = [:]
 
     /// The transient speculative data of the last verify pass: what a
     /// rollback of that pass restores. It is never part of the state, a copy,
@@ -289,8 +308,39 @@ public class MambaCache: ArraysCache {
     /// The slots of a Mamba layer: the convolution state and the recurrent state.
     private static let stateSlotCount = 2
 
+    /// The slot of the convolution state.
+    private static let convStateSlot = 0
+
+    /// The slot of the recurrent state.
+    private static let recurrentStateSlot = 1
+
     public init(leftPadding: [Int]? = nil) {
         super.init(size: Self.stateSlotCount, leftPadding: leftPadding)
+    }
+
+    /// A cache of the convolution and recurrent states, then `slotCount - 2` extra slots of a
+    /// layer that keeps more state, such as the PLE conv state and n-gram context of a
+    /// `qwen4_exp` linear layer. A verify pass rewinds an extra slot through the window
+    /// ``saveSpeculativeWindow(_:ofSlot:stateRows:)`` records.
+    ///
+    /// - Parameter slotCount: The slots, at least the two of the gated delta net.
+    package init(slotCount: Int) {
+        precondition(slotCount >= Self.stateSlotCount, "a Mamba cache holds its two states")
+        super.init(size: slotCount)
+    }
+
+    /// Records the input window of extra slot `slot` over the verify pass in progress, so that a
+    /// rollback of that pass restores the slot too. Call it before the gated delta net saves the
+    /// snapshots of the same pass (``saveSpeculativeSnapshots(_:)``), which takes the windows.
+    ///
+    /// - Parameters:
+    ///   - window: The state of the slot before the pass, `stateRows` rows on axis 1, then one
+    ///     row per token of the pass.
+    ///   - slot: The extra slot.
+    ///   - stateRows: The rows of state the slot keeps.
+    package func saveSpeculativeWindow(_ window: MLXArray, ofSlot slot: Int, stateRows: Int) {
+        precondition(slot >= Self.stateSlotCount, "the two states rewind through the snapshots")
+        pendingWindows[slot] = SlotWindow(window: window, stateRows: stateRows)
     }
 
     /// Keep the snapshot slots of a verify pass, as transient speculative
@@ -304,7 +354,9 @@ public class MambaCache: ArraysCache {
     /// - Parameter snapshots: The states after each token of the verify pass.
     package func saveSpeculativeSnapshots(_ snapshots: GatedDeltaDecodeKernel.Snapshots) {
         speculative = SpeculativeSlots(
-            snapshots: snapshots, start: position, keptTokenCount: snapshots.tokenCount)
+            snapshots: snapshots, start: position, keptTokenCount: snapshots.tokenCount,
+            windows: pendingWindows)
+        pendingWindows = [:]
     }
 
     /// The number of snapshot slots of the last verify pass this cache can
@@ -337,17 +389,20 @@ public class MambaCache: ArraysCache {
         guard let slots = speculative, (1 ..< slots.keptTokenCount).contains(tokenCount)
         else { return false }
         let accepted = slots.keptTokenCount - tokenCount
-        cache = [
-            contiguous(slots.snapshots.convState(afterToken: accepted)),
-            contiguous(slots.snapshots.recurrentState(afterToken: accepted)),
-        ]
+        cache[Self.convStateSlot] = contiguous(slots.snapshots.convState(afterToken: accepted))
+        cache[Self.recurrentStateSlot] = contiguous(
+            slots.snapshots.recurrentState(afterToken: accepted))
+        for (slot, window) in slots.windows {
+            cache[slot] = window.state(afterToken: accepted)
+        }
         position = slots.start.advanced(by: accepted)
         // No rollback rejects the head token of a pass, thus a pass that holds only that token
         // has no slot left to roll back into, and gives its snapshot buffer back at once.
         speculative =
             accepted > Self.unrejectableHeadTokenCount
             ? SpeculativeSlots(
-                snapshots: slots.snapshots, start: slots.start, keptTokenCount: accepted)
+                snapshots: slots.snapshots, start: slots.start, keptTokenCount: accepted,
+                windows: slots.windows)
             : nil
         return true
     }
@@ -358,6 +413,7 @@ public class MambaCache: ArraysCache {
     /// Release the transient speculative data: the snapshot slots.
     package func discardSpeculativeCheckpoint() {
         speculative = nil
+        pendingWindows = [:]
     }
 
     public override func copy() -> any KVCache {
