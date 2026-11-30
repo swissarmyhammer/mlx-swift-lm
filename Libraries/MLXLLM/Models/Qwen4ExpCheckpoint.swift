@@ -36,6 +36,16 @@ public enum Qwen4ExpNGramConstant: String, CaseIterable, Sendable {
     }
 }
 
+/// How a `qwen4_exp` checkpoint stores one n-gram table: equal row shards
+/// (`ngram_embedding.shards.K`).
+public struct Qwen4ExpNGramShardLayout: Equatable, Sendable {
+    /// The shards.
+    public let shards: Int
+
+    /// The rows of each shard.
+    public let rows: Int
+}
+
 /// The reasons a `qwen4_exp` checkpoint does not fit the model.
 public enum Qwen4ExpCheckpointError: Error, Equatable, LocalizedError {
     /// A stored n-gram hash constant is not the value the config rebuilds.
@@ -45,9 +55,18 @@ public enum Qwen4ExpCheckpointError: Error, Equatable, LocalizedError {
     /// An n-gram tensor names a decoder layer that has no PLE in the config.
     case noPLELayer(key: String)
 
+    /// The n-gram shards of a table are not the shards that `split_ngram_parts` states, so a
+    /// tensor-parallel split by shard would misplace their rows.
+    case ngramShardLayoutMismatch(
+        key: String, stated: Qwen4ExpNGramShardLayout, checkpoint: Qwen4ExpNGramShardLayout)
+
     /// A description that names the constant and both values, or the tensor.
     public var errorDescription: String? {
         switch self {
+        case .ngramShardLayoutMismatch(let key, let stated, let checkpoint):
+            "\(key): the checkpoint stores \(checkpoint.shards) n-gram shards of "
+                + "\(checkpoint.rows) rows, but split_ngram_parts states \(stated.shards) "
+                + "shards of \(stated.rows) rows"
         case .ngramConstantMismatch(let constant, let rebuilt, let checkpoint):
             "\(constant.rawValue): the n-gram hash constants rebuilt from the config do not "
                 + "match the checkpoint (\(rebuilt) vs \(checkpoint)); check `seed` and the "

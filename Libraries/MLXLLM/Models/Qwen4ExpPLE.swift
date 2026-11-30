@@ -280,6 +280,10 @@ public final class Qwen4ExpNGramEmbedding: Module {
     /// tables are whole.
     private(set) var windows: [Qwen4ExpNGramRowWindow]?
 
+    /// The group whose all-sum adds the lookups of the processes that each hold some rows, or
+    /// `nil` when the tables are whole or a caller sums the lookups itself.
+    private(set) var group: MLXDistributed.Group?
+
     /// Creates the tables of one PLE layer, of random weight.
     ///
     /// - Parameters:
@@ -300,7 +304,8 @@ public final class Qwen4ExpNGramEmbedding: Module {
     ///   - ids: the new token ids, `[B, S]`.
     ///   - cache: the layer cache; its ``Qwen4ExpPLECacheSlot/ngramContext`` slot carries the
     ///     context from one call to the next.
-    /// - Returns: the concatenated head embeddings, `[B, S, embeddingDimensions]`.
+    /// - Returns: the concatenated head embeddings, `[B, S, embeddingDimensions]`, summed over
+    ///   the processes of ``group`` when the tables keep the rows of one process.
     public func callAsFunction(_ ids: MLXArray, cache: ArraysCache?) -> MLXArray {
         let eos = MLXArray(Int32(hasher.configuration.eosTokenId)).asType(ids.dtype)
         let context = cache?[Qwen4ExpPLECacheSlot.ngramContext].map { $0 ^ eos }
@@ -311,7 +316,8 @@ public final class Qwen4ExpNGramEmbedding: Module {
                     history, count: hasher.configuration.contextLength,
                     lengths: cache.currentLengths) ^ eos
         }
-        return lookup(rows: hasher.rows(history: history))
+        let embedding = lookup(rows: hasher.rows(history: history))
+        return group.map { MLXDistributed.allSum(embedding, group: $0) } ?? embedding
     }
 
     /// Gathers one row of each head table.
@@ -361,11 +367,16 @@ public final class Qwen4ExpNGramEmbedding: Module {
 
     /// Keeps only the rows of each head table in `windows`, the rows of the checkpoint shards
     /// of one tensor-parallel process; ``lookup(rows:)`` then gives that process's part of the
-    /// sum over the processes.
+    /// sum over the processes, which a call sums across `group`.
     ///
-    /// - Parameter windows: one window per head, inside its whole table, at least one of them
-    ///   not empty.
-    func keepRows(_ windows: [Qwen4ExpNGramRowWindow]) {
+    /// - Parameters:
+    ///   - windows: one window per head, inside its whole table, at least one of them not
+    ///     empty.
+    ///   - group: the group whose all-sum adds the lookups of its processes after each call, or
+    ///     `nil` for a caller that sums the lookups itself.
+    func keepRows(
+        _ windows: [Qwen4ExpNGramRowWindow], summingAcross group: MLXDistributed.Group? = nil
+    ) {
         precondition(self.windows == nil, "the tables already keep the rows of one process")
         precondition(windows.count == tables.count, "one window per head table")
         precondition(windows.contains { $0.count > 0 }, "a process holds the rows of a head")
@@ -377,6 +388,7 @@ public final class Qwen4ExpNGramEmbedding: Module {
             table.update(parameters: ModuleParameters.unflattened(kept))
         }
         self.windows = windows
+        self.group = group
     }
 }
 

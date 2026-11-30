@@ -68,7 +68,7 @@ public final class RemoteModelExecutor {
     /// knows.
     public static let shardableModelFamilies = [
         "inkling2", "inkling2_loop", "prism_hadamard_qwen35", "qwen3_5", "qwen3_5_moe",
-        "qwen3_5_text", "qwen3_8", "qwen3_8_moe", "qwen3_8_text",
+        "qwen3_5_text", "qwen3_8", "qwen3_8_moe", "qwen3_8_text", "qwen4_exp",
     ]
 
     /// What a worker runs before it loads a model, for a planner.
