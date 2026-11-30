@@ -148,6 +148,16 @@ public final class MTPDrafterRegistry: AbstractModelRegistry, @unchecked Sendabl
         return configuration
     }()
 
+    /// The MTP head (`model-mtp-00001-of-00001.safetensors`) of Qwen3.8-Flash-Next 4-bit, which
+    /// the checkpoint ships beside its 105 GiB of target shards. The drafter loads the head alone,
+    /// thus a download fetches the head and `config.json`, the one file of configuration the
+    /// drafter reads.
+    public static let qwen3_8_flash_next_4bit_mtp: ModelConfiguration = {
+        var configuration = ModelConfiguration(id: "mlx-community/Qwen3.8-Flash-Next-4bit-mtp")
+        configuration.downloadPatterns = ["model-mtp-00001-of-00001.safetensors", "config.json"]
+        return configuration
+    }()
+
     private static func all() -> [ModelConfiguration] {
         [
             gemma4_26B_assistant_bf16,
@@ -158,6 +168,7 @@ public final class MTPDrafterRegistry: AbstractModelRegistry, @unchecked Sendabl
             lfm2_2_6B_dspark,
             lfm2_8B_A1B_dspark,
             inkling2_mini_oq4e_mtp,
+            qwen3_8_flash_next_4bit_mtp,
         ]
     }
 }
