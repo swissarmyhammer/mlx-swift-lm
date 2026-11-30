@@ -6,11 +6,37 @@ comments:
   id: 01m8pswpwfdq3acz3tps2nnfnb
   text: 'The user wants real-model testing ONLY through this 2-Mac split ("just test on multi mac"), as early as possible. This card therefore runs in parallel with ^nrkamm2 (assembly). Start with layer-level sharding and its tiny 2-rank tests on the merged layer modules: QSA attention head split, PLE rank-local lookup + all-sum, GDN head split, MoE/shared expert intermediate split. Wire TensorParallelShardable on the full model when ^nrkamm2 lands on qwen4-exp (coordinate by rebasing). The first real run is mlx-community/Qwen3.8-Flash-Next-4bit-mtp on m5u1 + m5u2. Message foundationmodelsacpagent-a1 before it, and coordinate with foundationmodelscluster-a7 (planner at FoundationModelsCluster 8627be9).'
   timestamp: 2026-11-30T18:01:22.575347+00:00
+- actor: claude-code
+  id: 01m8ptn1p242h26v4qn570kc17
+  text: |-
+    Picked up (worktree branch worktree-agent-a10c0775f5c76c224, reset to qwen4-exp c301b144). Research:
+    - 2-rank tests in one process: Tests/MLXLMTestSupport/TensorParallelShares (keep(rank:of:in:splits) + sum(over:)), as Qwen35MoETensorParallelTests does; no cluster. The real 2-process check is scripts/shard-check.sh --tiny <family> (ShardCheck tiny-checkpoint, recipe per family in Tests/MLXLMTestSupport/TinyShardCheckpoint.swift, ring on localhost).
+    - Sharded load (loadShardedModelContext): lazy load + sanitize of the whole checkpoint, then per layer willShard eval(full layer) -> shard -> didShard eval(shares). So layer 1's full PLE (29.8 GiB) evaluates once per rank before its window slice is kept; with the weight broadcast hook (rank 1 without files) the full PLE is all-summed over the link. Steady state matches the agreed placement; the transient is reported.
+    - Qwen4ExpAttention.attentionHeads/kvHeads are `let`; sharding needs them settable (adoptShardedHeads, as Qwen35Attention).
+    - Shard layout of the n-gram tables: split_ngram_parts (128) shards of ceil(sum(sizes)/parts) rows (320,001,446/128 -> 2,500,012).
+    - ^nrkamm2 (branch qwen4-exp-model) has no commits yet; GDN/MoE Swift types do not exist on the base. Reference GDN has the same q/k/v/z/b/a layout as Qwen35GatedDeltaNet.
+  timestamp: 2026-11-30T18:14:40.066432+00:00
+- actor: claude-code
+  id: 01m8pv1mmpcrqarnbrhgccrn9g
+  text: 'Step 1 (part): f91edbc6 on worktree-agent-a10c0775f5c76c224 — Qwen4ExpTensorParallel.swift (Qwen4ExpAttentionShares, Qwen4ExpAttention.headSplits, Qwen4ExpNGramRowWindow, Qwen4ExpNGramShardPlan), Qwen4ExpAttention.adoptShardedHeads (heads now private(set) var), Qwen4ExpNGramEmbedding.keepRows + windowed lookup (zeros outside the window), splitRows accepts zero-size tables (it trapped on a zero size at a shard edge: `Range requires lowerBound <= upperBound`). Tests (Qwen4ExpTensorParallelTests, 12 cases) green: attention head shares sum to the whole attention through a sparse prefill (12 tokens > budget 8) + 3 decode steps; real layout windows (shardRows 2,500,012, rank 0 heads 0-8, rank 1 heads 8-15, head 8 split at 160,000,768 from 160,000,374); kept rows == splitRows(rank''s shards, clipped sizes); 4-bit gs32 lookups of 2 ranks sum exactly to the whole through prefill + decode. Design note: in the sharded load the per-head tables come from sanitize (all shards, lazy) and keepRows slices the window after the layer''s willShard eval, so it also works with the weight-broadcast hook. GDN / MoE wait for ^nrkamm2 (no commits on qwen4-exp-model yet).'
+  timestamp: 2026-11-30T18:21:32.694021+00:00
+- actor: claude-code
+  id: 01m8pvnv5w7kxjaqfpx7nfj4kq
+  text: 'Coordinator note received: ^nrkamm2 is asked to reuse Qwen35SparseMoeBlock for the qwen4_exp MoE (same keys), so the MoE / shared-expert split will reuse the Qwen3.5 TP code (Qwen35TensorParallelPlan.expertSplits, makeInputShard of shared_expert.down_proj, adoptShardedExperts) — no separate MoE shard path is written. Order: attention (done), PLE (done), GDN next. The GDN Swift type does not exist on qwen4-exp yet; if ^nrkamm2 reuses Qwen35GatedDeltaNet the Qwen3.5 GDN split (in_proj_qkv segments [keyDim, 2·keyDim], z/b/a, conv1d, A_log, dt_bias, out_proj) applies as is; otherwise a GDN split is written for the new type once it lands. Drafter: MTPDrafterRegistration.qwen4Exp, rank 0 only (MLXLMCommon/Qwen4ExpMTPTarget.swift).'
+  timestamp: 2026-11-30T18:32:34.748393+00:00
+- actor: claude-code
+  id: 01m8pvp8xx2fw6wjgbng058cm0
+  text: 'Peeked (read-only) at ^nrkamm2''s uncommitted worktree: it writes its own Qwen4ExpGatedDeltaNet (sigmoid RMSNormGated, op path, keyHeads/valueHeads as vars for TP; in_proj_qkv/z/b/a, conv1d, dt_bias, A_log, out_proj), not Qwen35GatedDeltaNet. So the GDN split is new code for that type (Qwen3.5 layout: in_proj_qkv and conv1d segments [keyDim, 2·keyDim], z/b/a/dt_bias/A_log by value head, out_proj sharded-to-all). Written once the type is committed on qwen4-exp, to avoid coding against moving work.'
+  timestamp: 2026-11-30T18:32:48.829159+00:00
+- actor: claude-code
+  id: 01m8pvq20dcg66exrcf96v3rsy
+  text: 'Full run on f91edbc6 (build with xctest per CLAUDE.md), all five bundles exit 0: MLXLMTests XCTest 1288/0 failures + Swift Testing 2919 passed (3 pre-existing known issues, same as ^vh5rfq1''s run); MLXGuidedGenerationTests 96; MLXFoundationModelsTests 776; CXGrammarTests 7; MLXHuggingFaceMacrosTests 11. Waiting for ^nrkamm2 on qwen4-exp for step 2.'
+  timestamp: 2026-11-30T18:33:14.509031+00:00
 depends_on:
 - 01M8PPHCDB20S7EBCYWVH5RFQ1
 - 01M8PPHQ511PZDWPZ9BH31NQGP
-position_column: todo
-position_ordinal: '8580'
+position_column: doing
+position_ordinal: '8180'
 title: 'qwen4_exp: tensor-parallel sharding for the 2-Mac cluster'
 ---
 Part of ^bwxh369 (umbrella; its comments hold the placement agreed with foundationmodelscluster-a7, whose planner at FoundationModelsCluster 8627be9 sizes to it: 52.1 GiB per rank plus 1.61 GiB of MTP on rank 0).

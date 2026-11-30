@@ -20,11 +20,22 @@ comments:
   id: 01m8pswd8md4xqmmbxpkv2nbgc
   text: 'CHANGE (2026-11-30, the user via foundationmodelsacpagent-a1: "just test on multi mac"): SKIP the one-Mac teacher-forced subset check against the real 4-bit-mtp tensors. This card uses tiny fixtures and Python-reference goldens only, with no real-weight GPU run. Real-model testing happens only through the 2-Mac split in ^rt09ttf. Make sanitize testable on a synthetic checkpoint in the real naming (language_model.*, shards.K, block_inject_weight, mixed 4/8-bit quantization overrides), so ^rt09ttf hits few surprises. Priority: land this card quickly so ^rt09ttf can start.'
   timestamp: 2026-11-30T18:01:12.724824+00:00
+- actor: claude-code
+  id: 01m8pvd9sn35jctd5xfptk2hqz
+  text: |-
+    Picked up on branch qwen4-exp-model (worktree branch reset to c301b144; qwen4-exp itself is checked out in the main repo). Research:
+    - Real 4bit-mtp headers: mlx-vlm layout (language_model.*), conv1d already mlx (C,K,1), block_inject_weight quantized 4-bit [4 rows], 128 n-gram shards x 2500012 rows (16 heads of ~20M, head dim 160), mlp.gate + shared_expert_gate 8-bit gs64 via per-layer quant keys `language_model.model.layers.N.mlp.gate`. Since the names carry `language_model.` + `shards.K`, the reference folds 1+w (fold=True) for this checkpoint. text eos_token_id = 248044.
+    - The default prepareCheckpoint only rewrites tensors, not per-layer quant keys: a sanitize that strips `language_model.` in weights only would load the 8-bit gates as 4-bit. So prepareCheckpoint maps names with ModelCheckpoint.mapNames (tensors and quant keys together) and moves the shard quant settings to the per-head tables.
+    - Qwen35GatedDeltaNet cannot be reused: its output norm (Qwen3NextRMSNormGated + decode kernels) is SiLU; qwen4_exp's output_gate_type is sigmoid. New Qwen4ExpGatedDeltaNet on the op path (gatedDeltaUpdate + GatedDeltaQueryKeyNorm). Perf (fused projections, decode kernels with sigmoid gate, compiled decode) is follow-up work.
+    - loadModelContainer tries the VLM factory first; it has no qwen4_exp, so registering qwen4_exp in LLMModelFactory alone resolves it to the text model; vision/mtp namespaces are excluded from reading.
+    - Default LLMModel.prepare already calls feedMTPPrefillChunk with the output state, so emitting the hyper streams from callAsFunction(_:cache:state:) covers chunked prefill for the drafter.
+    Fixture: tools/qwen4exp_model_goldens.py builds a tiny model in the reference, quantizes it mixed (4/32 + 8/64 gates), writes it in the real naming (language_model.*, shards.K padded, block_inject_weight, w norms, one torch-layout conv, junk mtp/vision tensors + quant keys), reloads it through the reference sanitize (round-trip asserted), and writes goldens (one-shot logits, chunked + decode logits, pre-mixer hyper streams).
+  timestamp: 2026-11-30T18:27:54.805256+00:00
 depends_on:
 - 01M8PPHCDB20S7EBCYWVH5RFQ1
 - 01M8PPHQ511PZDWPZ9BH31NQGP
-position_column: todo
-position_ordinal: '8380'
+position_column: doing
+position_ordinal: '80'
 title: 'qwen4_exp: assemble the model, load the checkpoint, generate on one Mac with prompt-cache reuse'
 ---
 Part of ^bwxh369 (umbrella). Branch: qwen4-exp. Builds on ^vh5rfq1 (PLE, GatedResidual) and ^h31nqgp (QSA attention).
