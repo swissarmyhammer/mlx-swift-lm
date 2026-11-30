@@ -304,10 +304,16 @@ public final class Qwen4ExpNGramEmbedding: Module {
     ///   - ids: the new token ids, `[B, S]`.
     ///   - cache: the layer cache; its ``Qwen4ExpPLECacheSlot/ngramContext`` slot carries the
     ///     context from one call to the next.
+    ///   - hidden: the input of the layer, whose graph holds every all-sum of the layers before
+    ///     it, or `nil` outside a model. The all-sum of a tensor-parallel lookup depends on it:
+    ///     the lookup depends on the token ids alone, so without it the all-sum could run before
+    ///     those of earlier layers on one process and after them on another, which pairs the
+    ///     wrong all-sums across the processes.
     /// - Returns: the concatenated head embeddings, `[B, S, embeddingDimensions]`, summed over
     ///   the processes of ``group`` when the tables keep the rows of one process.
     public func callAsFunction(
-        _ ids: MLXArray, cache: ArraysCache?, keepsSnapshots: Bool = false
+        _ ids: MLXArray, cache: ArraysCache?, keepsSnapshots: Bool = false,
+        after hidden: MLXArray? = nil
     ) -> MLXArray {
         let eos = MLXArray(Int32(hasher.configuration.eosTokenId)).asType(ids.dtype)
         let context = cache?[Qwen4ExpPLECacheSlot.ngramContext].map { $0 ^ eos }
@@ -324,7 +330,9 @@ public final class Qwen4ExpNGramEmbedding: Module {
             }
         }
         let embedding = lookup(rows: hasher.rows(history: history))
-        return group.map { MLXDistributed.allSum(embedding, group: $0) } ?? embedding
+        guard let group else { return embedding }
+        let ordered = hidden.map { depends(input: embedding, dependencies: [$0]) } ?? embedding
+        return MLXDistributed.allSum(ordered, group: group)
     }
 
     /// Gathers one row of each head table.
@@ -472,7 +480,8 @@ public final class Qwen4ExpPLELayer: Module {
     ) -> MLXArray {
         let eos = MLXArray(Int32(pleEmbedding.hasher.configuration.eosTokenId)).asType(ids.dtype)
         let maskedIds = mask.map { MLX.where($0, ids, eos) } ?? ids
-        let embedding = pleEmbedding(maskedIds, cache: cache, keepsSnapshots: keepsSnapshots)
+        let embedding = pleEmbedding(
+            maskedIds, cache: cache, keepsSnapshots: keepsSnapshots, after: hidden)
 
         let key = normKey(keyProj(embedding)).splitStreams(streamCount)
         let value = valueProj(embedding)

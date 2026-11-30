@@ -20,8 +20,14 @@
 #
 # With --tiny, no model directory is needed: for each model family that shards (or each family
 # named), ShardCheck writes a tiny checkpoint on random weights (a few MB) into the output
-# directory, and the script runs the teacher-forced check and the --announce check on it, with
-# the prompt ids the tiny vocabulary holds. Both load peaks of a tiny checkpoint read about
+# directory, and the script runs the teacher-forced check, the --announce check and the
+# eval-order check on it, with the prompt ids the tiny vocabulary holds. The eval-order check
+# is the teacher-forced check with ranks that schedule their lazy graphs in different orders
+# (rank 0 with MLX_BFS_MAX_WIDTH=1, rank 1 with the default width): the all-sums of a sharded
+# model must run in one order on every rank whatever the order of evaluation, so each must
+# depend on the one before it. An all-sum that hangs off another input, such as the token ids,
+# can run in a different place on each rank; the ranks then pair the wrong all-sums, which gives
+# wrong logits, or a hang on a transport that checks sizes. Both load peaks of a tiny checkpoint read about
 # 0.00 GiB, so the 75% load-peak gate says nothing there, and the tiny mode alone turns it off
 # (--no-load-peak-gate of shard_check_compare.py). The script prints one PASS or FAIL line per
 # family and check, and fails when any check fails, or when ShardCheck lists no family to check.
@@ -30,12 +36,17 @@
 # directory, and fails before any check when that output holds an `error:` line, even when
 # xcodebuild exits 0.
 #
+# A ring process that is still running after SHARD_CHECK_RING_TIMEOUT seconds is killed and its
+# check fails, so a hang fails instead of blocking.
+#
 # Usage: scripts/shard-check.sh [--free-running | --announce] <model-directory>
 #        scripts/shard-check.sh --tiny [<family>...]
 # Env: SHARD_CHECK_WORK (output directory), SHARD_CHECK_PORT (first ring port),
 #      SHARD_CHECK_TOKENS (comma-separated prompt ids; default: an English sentence
 #      pre-tokenized per model family; ignored by --tiny), SHARD_CHECK_DECODE_STEPS (decode
-#      steps after the prefill; default: ShardCheck's 8), SHARD_CHECK_SKIP_BUILD=1.
+#      steps after the prefill; default: ShardCheck's 8), SHARD_CHECK_SKIP_BUILD=1,
+#      SHARD_CHECK_RING_TIMEOUT (seconds the ring processes of one check may run; default 3600,
+#      and 300 for --tiny).
 
 set -euo pipefail
 
@@ -70,7 +81,16 @@ BINARY="$DERIVED/Build/Products/Release/ShardCheck"
 # The ports of one check: one per ring process.
 PORTS_PER_CHECK=2
 # The checks of each family in the tiny mode.
-TINY_MODES=(teacher-forced announce)
+TINY_MODES=(teacher-forced announce eval-order)
+# The MLX_BFS_MAX_WIDTH of each rank in the eval-order check; empty keeps MLX's default (20).
+# A width of 1 makes rank 0 walk its graph depth first.
+EVAL_ORDER_WIDTHS=(1 "")
+# The seconds the ring processes of one check may run before they are killed.
+if [[ "$MODE" == tiny ]]; then
+    RING_TIMEOUT="${SHARD_CHECK_RING_TIMEOUT:-300}"
+else
+    RING_TIMEOUT="${SHARD_CHECK_RING_TIMEOUT:-3600}"
+fi
 
 # The output of the ShardCheck build, kept for the failure report.
 BUILD_LOG="$WORK/build.log"
@@ -125,7 +145,7 @@ check_model() {
         common_args+=(--decode-steps "$SHARD_CHECK_DECODE_STEPS")
     fi
     local sharded_args=("${common_args[@]+"${common_args[@]}"}")
-    if [[ "$mode" == teacher-forced ]]; then
+    if [[ "$mode" == teacher-forced || "$mode" == eval-order ]]; then
         sharded_args+=(--teacher-forcing "$work/reference.json")
     fi
 
@@ -138,8 +158,13 @@ EOF
 
     echo "== sharded ($mode): 2 ring processes on localhost"
     launch_rank() {
-        local rank="$1" output="$2"
-        MLX_RANK="$rank" MLX_HOSTFILE="$work/hostfile.json" \
+        local rank="$1" output="$2" width=""
+        if [[ "$mode" == eval-order ]]; then
+            width="${EVAL_ORDER_WIDTHS[$rank]}"
+        fi
+        # env drops an empty MLX_BFS_MAX_WIDTH, so the rank keeps MLX's default width.
+        env ${width:+MLX_BFS_MAX_WIDTH="$width"} MLX_RANK="$rank" \
+            MLX_HOSTFILE="$work/hostfile.json" \
             "$BINARY" "$model" "$work/$output" "${sharded_args[@]+"${sharded_args[@]}"}" \
             > "$work/rank$rank.log" 2>&1 &
     }
@@ -148,9 +173,21 @@ EOF
     launch_rank 1 rank1.npy
     local rank1=$!
 
+    # Kills both ring processes after RING_TIMEOUT seconds, so a hang fails the check.
+    (
+        sleep "$RING_TIMEOUT"
+        if kill -9 "$rank0" "$rank1" 2> /dev/null; then
+            echo "the ring processes ran past ${RING_TIMEOUT}s and were killed (a hang)" >&2
+        fi
+    ) &
+    local watchdog=$!
+
     local status=0
     wait "$rank0" || status=$?
     wait "$rank1" || status=$?
+    kill "$watchdog" 2> /dev/null || true
+    # Reaps the watchdog without the shell's report of the job it killed.
+    wait "$watchdog" 2> /dev/null || true
     cat "$work/rank0.log"
     if [[ "$mode" == announce ]]; then
         cat "$work/rank1.log"
