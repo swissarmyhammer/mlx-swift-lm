@@ -42,13 +42,18 @@ public enum Qwen4ExpCheckpointError: Error, Equatable, LocalizedError {
     case ngramConstantMismatch(
         constant: Qwen4ExpNGramConstant, rebuilt: [Int64], checkpoint: [Int64])
 
-    /// A description that names the constant and both values.
+    /// An n-gram tensor names a decoder layer that has no PLE in the config.
+    case noPLELayer(key: String)
+
+    /// A description that names the constant and both values, or the tensor.
     public var errorDescription: String? {
         switch self {
         case .ngramConstantMismatch(let constant, let rebuilt, let checkpoint):
             "\(constant.rawValue): the n-gram hash constants rebuilt from the config do not "
                 + "match the checkpoint (\(rebuilt) vs \(checkpoint)); check `seed` and the "
                 + "hash parameters"
+        case .noPLELayer(let key):
+            "\(key): an n-gram tensor of a layer that `ple_layer_ids` does not name"
         }
     }
 }
