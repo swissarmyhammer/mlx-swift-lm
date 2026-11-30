@@ -21,36 +21,70 @@ package func normalizedMTPColumn(_ tokens: MLXArray) -> MLXArray {
     return tokens.dim(-1) == 1 ? tokens : tokens[0..., (-1)...]
 }
 
+/// The projection of an MTP predictor's hidden rows to vocabulary logits.
+///
+/// A Qwen NextN predictor projects its rows through the target's LM head, or its tied embedding.
+/// A predictor whose rows are not in the LM head's input space, such as the hyper-connection
+/// streams of the `qwen4_exp` predictor, first maps them there with its own module.
+package struct MTPVocabularyHead {
+
+    /// The vocabulary logits of hidden rows `[B, n, hidden]`, shape `[B, n, vocabulary]`.
+    private let project: (MLXArray) -> MLXArray
+
+    /// The head that projects through the target's LM head, or its tied embedding when the
+    /// target has none.
+    ///
+    /// - Parameters:
+    ///   - targetEmbedTokens: The target's token embedding, the LM head when `lmHead` is `nil`.
+    ///   - lmHead: The target's LM head, or `nil` for tied embeddings.
+    package init(targetEmbedTokens: Embedding, lmHead: Linear?) {
+        project = { hidden in lmHead.map { $0(hidden) } ?? targetEmbedTokens.asLinear(hidden) }
+    }
+
+    /// The head that projects hidden rows with `project`.
+    ///
+    /// - Parameter project: The vocabulary logits of hidden rows `[B, n, hidden]`, shape
+    ///   `[B, n, vocabulary]`.
+    package init(_ project: @escaping (MLXArray) -> MLXArray) {
+        self.project = project
+    }
+
+    /// The vocabulary logits of every position of `hidden`.
+    ///
+    /// - Parameter hidden: The predictor's hidden rows, shape `[B, n, hidden]`.
+    /// - Returns: The logits, shape `[B, n, vocabulary]`.
+    package func logits(_ hidden: MLXArray) -> MLXArray {
+        project(hidden)
+    }
+
+    /// The vocabulary logits of the last position of `hidden`, shape `[B, vocabulary]`.
+    ///
+    /// - Parameter hidden: The predictor's hidden rows, shape `[B, n, hidden]`.
+    /// - Returns: The logits of the last row.
+    package func lastLogits(_ hidden: MLXArray) -> MLXArray {
+        logits(hidden)[0..., -1, 0...]
+    }
+}
+
 extension MTPDraftBlockOutput {
 
     /// The smallest round a chain of MTP proposals serves: one proposal and the bonus.
     package static let minimumChainedMTPBlockSize = 2
-
-    /// The vocabulary logits of the last position of an MTP predictor's hidden rows, through the
-    /// target's LM head, or its tied embedding when it has none.
-    private static func mtpLastLogits(
-        hidden: MLXArray, targetEmbedTokens: Embedding, lmHead: Linear?
-    ) -> MLXArray {
-        let logits = lmHead.map { $0(hidden) } ?? targetEmbedTokens.asLinear(hidden)
-        return logits[0..., -1, 0...]
-    }
 
     /// The proposal a shifted MTP predictor seeds from the hidden row of its last committed
     /// entry, with the processed logits it was drawn from.
     ///
     /// - Parameters:
     ///   - seedHidden: The predictor's hidden row of its last committed entry, shape `[B, 1, hidden]`.
-    ///   - targetEmbedTokens: The target's token embedding, the LM head when `lmHead` is `nil`.
-    ///   - lmHead: The target's LM head, or `nil` for tied embeddings.
+    ///   - head: The projection of the predictor's hidden rows to vocabulary logits.
     ///   - processor: The processor that shapes the logits, or `nil`.
     ///   - sampler: The sampler that draws the proposal.
     /// - Returns: The proposal, shape `[B, 1]`, and its processed logits, shape `[B, 1, vocabulary]`.
     package static func seededMTPDraft(
-        seedHidden: MLXArray, targetEmbedTokens: Embedding, lmHead: Linear?,
+        seedHidden: MLXArray, head: MTPVocabularyHead,
         processor: (any LogitProcessor)?, sampler: any LogitSampler
     ) -> MTPDraftBlockOutput {
-        var logits = mtpLastLogits(
-            hidden: seedHidden, targetEmbedTokens: targetEmbedTokens, lmHead: lmHead)
+        var logits = head.lastLogits(seedHidden)
         logits = processor?.process(logits: logits) ?? logits
         return MTPDraftBlockOutput(
             tokens: normalizedMTPColumn(sampler.sample(logits: logits)),
@@ -85,8 +119,7 @@ extension MTPDraftBlockOutput {
     /// `--spec-draft-p-min` does; the entry that step appended stays tentative with the others.
     ///
     /// - Parameters:
-    ///   - targetEmbedTokens: The target's token embedding, the LM head when `lmHead` is `nil`.
-    ///   - lmHead: The target's LM head, or `nil` for tied embeddings.
+    ///   - head: The projection of the predictor's hidden rows to vocabulary logits.
     ///   - inputEmbedding: The embedding of the tokens the predictor reads.
     ///   - lastToken: The token the chain starts from, shape `[B]` or `[B, 1]`.
     ///   - lastHidden: The target hidden row of the position before `lastToken`.
@@ -102,8 +135,7 @@ extension MTPDraftBlockOutput {
     ///   `[B, n, vocabulary]`, with `n` up to `blockSize - 1`, or `nil` when the floor stopped
     ///   the chain before its first proposal.
     package static func chainedMTPDrafts(
-        targetEmbedTokens: Embedding,
-        lmHead: Linear?,
+        head: MTPVocabularyHead,
         inputEmbedding: Embedding,
         lastToken: MLXArray,
         lastHidden: MLXArray,
@@ -136,8 +168,7 @@ extension MTPDraftBlockOutput {
 
         for stepIndex in 0 ..< (blockSize - 1) {
             hidden = forward(inputEmbedding(token), hidden, cache, queryOffset + stepIndex)
-            var logits = mtpLastLogits(
-                hidden: hidden, targetEmbedTokens: targetEmbedTokens, lmHead: lmHead)
+            var logits = head.lastLogits(hidden)
             logits = processor?.process(logits: logits) ?? logits
             if minimumDraftProbability > 0, !readsAhead,
                 lowestTopProbability(of: logits).item(Float.self) < minimumDraftProbability
@@ -179,8 +210,8 @@ extension MTPDraftBlockOutput {
 }
 
 /// The parts of a shifted MTP predictor (Qwen NextN) that one round of drafts reads: the
-/// target's embedding and LM head, the embedding of the tokens the predictor reads, and one
-/// predictor forward.
+/// projection of its hidden rows to logits, the embedding of the tokens the predictor reads, and
+/// one predictor forward.
 ///
 /// A round after a commit starts from the seed proposal the commit left, and chains the
 /// predictor on its own hidden rows for the drafts after the seed, as llama.cpp chains its MTP
@@ -194,11 +225,8 @@ package struct ShiftedMTPDrafter {
         _ positionOffset: Int
     ) -> MLXArray
 
-    /// The target's token embedding, the LM head when ``lmHead`` is `nil`.
-    private let targetEmbedTokens: Embedding
-
-    /// The target's LM head, or `nil` for tied embeddings.
-    private let lmHead: Linear?
+    /// The projection of the predictor's hidden rows to vocabulary logits.
+    private let head: MTPVocabularyHead
 
     /// The embedding of the tokens the predictor reads.
     private let inputEmbedding: Embedding
@@ -292,16 +320,11 @@ package struct ShiftedMTPDrafter {
     }
 
     /// - Parameters:
-    ///   - targetEmbedTokens: The target's token embedding.
-    ///   - lmHead: The target's LM head, or `nil` for tied embeddings.
+    ///   - head: The projection of the predictor's hidden rows to vocabulary logits.
     ///   - inputEmbedding: The embedding of the tokens the predictor reads.
     ///   - forward: One predictor forward.
-    package init(
-        targetEmbedTokens: Embedding, lmHead: Linear?, inputEmbedding: Embedding,
-        forward: @escaping Forward
-    ) {
-        self.targetEmbedTokens = targetEmbedTokens
-        self.lmHead = lmHead
+    package init(head: MTPVocabularyHead, inputEmbedding: Embedding, forward: @escaping Forward) {
+        self.head = head
         self.inputEmbedding = inputEmbedding
         self.forward = forward
     }
@@ -362,8 +385,8 @@ package struct ShiftedMTPDrafter {
                 blockSize: blockSize, processor: processor, sampler: sampler, state: &state)
         }
         let first = MTPDraftBlockOutput.seededMTPDraft(
-            seedHidden: Self.hidden(of: seed), targetEmbedTokens: targetEmbedTokens,
-            lmHead: lmHead, processor: processor, sampler: sampler)
+            seedHidden: Self.hidden(of: seed), head: head, processor: processor,
+            sampler: sampler)
         var processor = processor
         processor?.didSample(token: first.tokens[0..., 0])
         guard
@@ -434,8 +457,8 @@ package struct ShiftedMTPDrafter {
     ) -> MTPDraftBlockOutput? {
         state.appendingTentativeProposal { cache in
             MTPDraftBlockOutput.chainedMTPDrafts(
-                targetEmbedTokens: targetEmbedTokens, lmHead: lmHead,
-                inputEmbedding: inputEmbedding, lastToken: token, lastHidden: hidden,
+                head: head, inputEmbedding: inputEmbedding, lastToken: token,
+                lastHidden: hidden,
                 queryOffset: queryOffset, blockSize: blockSize,
                 minimumDraftProbability: minimumDraftProbability, processor: processor,
                 sampler: sampler, cache: cache, forward: forward)
@@ -472,16 +495,13 @@ extension MTPDrafterState {
     ///
     /// - Parameters:
     ///   - hidden: The predictor's hidden row of the last committed entry, shape `[B, 1, hidden]`.
-    ///   - targetEmbedTokens: The target's token embedding, the LM head when `lmHead` is `nil`.
-    ///   - lmHead: The target's LM head, or `nil` for tied embeddings.
+    ///   - head: The projection of the predictor's hidden rows to vocabulary logits.
     ///   - sampler: The sampler that draws the seed.
     package mutating func drawSeed(
-        hidden: MLXArray, targetEmbedTokens: Embedding, lmHead: Linear?,
-        sampler: any LogitSampler
+        hidden: MLXArray, head: MTPVocabularyHead, sampler: any LogitSampler
     ) {
         let seed = MTPDraftBlockOutput.seededMTPDraft(
-            seedHidden: hidden, targetEmbedTokens: targetEmbedTokens, lmHead: lmHead,
-            processor: nil, sampler: sampler)
+            seedHidden: hidden, head: head, processor: nil, sampler: sampler)
         seedHidden = hidden
         seedToken = seed.tokens
         seedTopProbability = MTPDraftBlockOutput.lowestTopProbability(

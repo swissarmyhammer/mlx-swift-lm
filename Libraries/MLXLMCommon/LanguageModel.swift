@@ -54,6 +54,23 @@ public protocol AdditionalWeightFilesProviding {
     var additionalWeightFiles: [String] { get }
 }
 
+/// The only weight files a model loads, named by the model, in place of the files that
+/// `model.safetensors.index.json` or the naming conventions select.
+///
+/// A target checkpoint can ship an MTP head in its own file beside the target weights, and list
+/// that file in its index: `mlx-community/Qwen3.8-Flash-Next-4bit-mtp` maps the 54 `mtp.*`
+/// tensors of `model-mtp-00001-of-00001.safetensors` in the same index as its 22 target shards.
+/// A drafter that loads from such a directory must read its own file alone. Reading through the
+/// index opens every shard and raises the wired-memory limit for the whole checkpoint, and
+/// ``AdditionalWeightFilesProviding`` cannot help, because it adds to that selection.
+///
+/// A model that conforms loads with ``WeightFileSelection/named(_:)`` of these files, for every
+/// caller selection but ``WeightFileSelection/skipped``.
+public protocol ExclusiveWeightFilesProviding {
+    /// File names, relative to the model directory. Each must exist.
+    var exclusiveWeightFiles: [String] { get }
+}
+
 /// Optional metadata a model wants written into converted safetensors.
 ///
 /// Model-specific metadata lets future loaders distinguish transformed MLX-native

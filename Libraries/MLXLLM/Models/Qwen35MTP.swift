@@ -199,8 +199,9 @@ public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel,
             cache: state.cache, positionOffset: state.nextPosition)
         state.nextPosition += count
         state.drawSeed(
-            hidden: mtpHidden[0..., (-1)..., 0...], targetEmbedTokens: targetEmbedTokens,
-            lmHead: lmHead, sampler: sampler)
+            hidden: mtpHidden[0..., (-1)..., 0...],
+            head: MTPVocabularyHead(targetEmbedTokens: targetEmbedTokens, lmHead: lmHead),
+            sampler: sampler)
         return state.isAligned
     }
 
@@ -269,7 +270,7 @@ public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel,
     private func shiftedDrafter(_ target: any LanguageModel) -> ShiftedMTPDrafter {
         let (targetEmbedTokens, lmHead) = targetEmbeddingAndHead(target)
         return ShiftedMTPDrafter(
-            targetEmbedTokens: targetEmbedTokens, lmHead: lmHead,
+            head: MTPVocabularyHead(targetEmbedTokens: targetEmbedTokens, lmHead: lmHead),
             inputEmbedding: mtp.embedTokens ?? targetEmbedTokens
         ) { [mtp] inputsEmbeds, hiddenStates, cache, positionOffset in
             mtp(

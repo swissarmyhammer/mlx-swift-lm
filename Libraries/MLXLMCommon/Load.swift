@@ -257,6 +257,9 @@ package enum WeightLoadingError: LocalizedError, Equatable {
     /// directory.
     case weightFileOutsideModelDirectory(entry: String, modelDirectory: URL)
 
+    /// A file that ``WeightFileSelection/named(_:)`` names is not in the model directory.
+    case namedWeightFileMissing(name: String, modelDirectory: URL)
+
     /// The localized description of the error, which this type gives through
     /// its `LocalizedError` conformance.
     ///
@@ -270,6 +273,11 @@ package enum WeightLoadingError: LocalizedError, Equatable {
             return """
                 The safetensors index entry '\(entry)' does not name a file in the model \
                 directory '\(modelDirectory.path)'.
+                """
+        case .namedWeightFileMissing(let name, let modelDirectory):
+            return """
+                The weight file '\(name)' that the model names is not in the model directory \
+                '\(modelDirectory.path)'.
                 """
         }
     }
@@ -326,6 +334,12 @@ public enum WeightFileSelection: Sendable, Equatable {
     /// For a context whose forward pass runs elsewhere, such as a ``ClusterLanguageModel``:
     /// the load reads the configuration, the tokenizer and the processor, and no weight file.
     case skipped
+
+    /// Load exactly these files, relative to the model directory, and read neither
+    /// `model.safetensors.index.json` nor the naming conventions. Each file must exist.
+    ///
+    /// A model that conforms to ``ExclusiveWeightFilesProviding`` loads this way.
+    case named([String])
 }
 
 /// When the weights of a load evaluate.
@@ -398,6 +412,8 @@ package func safetensorWeightURLs(
         selected = present
     case .automatic:
         selected = try indexedWeightURLs(in: modelDirectory) ?? conventionalWeightURLs(in: present)
+    case .named(let names):
+        selected = try namedWeightURLs(names, in: modelDirectory)
     }
 
     var seen = Set(selected.map(\.standardizedFileURL.path))
@@ -441,6 +457,35 @@ private func indexedWeightURLs(in modelDirectory: URL) throws -> [URL]? {
         return nil
     }
     return urls
+}
+
+/// The files `names` names in `modelDirectory`, for ``WeightFileSelection/named(_:)``.
+///
+/// - Throws: ``WeightLoadingError/weightFileOutsideModelDirectory(entry:modelDirectory:)`` for a
+///   name that can leave the directory, and
+///   ``WeightLoadingError/namedWeightFileMissing(name:modelDirectory:)`` for a file that is not
+///   there.
+private func namedWeightURLs(_ names: [String], in modelDirectory: URL) throws -> [URL] {
+    try names.map { name in
+        let url = try weightFileURL(forIndexEntry: name, in: modelDirectory)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw WeightLoadingError.namedWeightFileMissing(
+                name: name, modelDirectory: modelDirectory)
+        }
+        return url
+    }
+}
+
+/// The selection `loadWeights` applies for `model`: ``WeightFileSelection/named(_:)`` of the
+/// files an ``ExclusiveWeightFilesProviding`` model names, unless the caller skips the weights;
+/// else the caller's selection.
+private func effectiveWeightFileSelection(
+    _ selection: WeightFileSelection, for model: BaseLanguageModel
+) -> WeightFileSelection {
+    guard selection != .skipped,
+        let exclusive = (model as? any ExclusiveWeightFilesProviding)?.exclusiveWeightFiles
+    else { return selection }
+    return .named(exclusive)
 }
 
 /// The conventionally named weight files among `present`, matching `mlx_lm.utils.load_model`'s
@@ -540,7 +585,8 @@ package func weightFileBytes(of weightURLs: [URL]) -> Int {
 ///
 /// The weight files are chosen from `model.safetensors.index.json` when it names files that
 /// exist, and otherwise by the conventional `model*.safetensors` names. A model can name extra
-/// files it needs by conforming to ``AdditionalWeightFilesProviding``, and a caller can override
+/// files it needs by conforming to ``AdditionalWeightFilesProviding``, or name the only files it
+/// reads by conforming to ``ExclusiveWeightFilesProviding``, and a caller can override
 /// the choice with ``ModelConfiguration/weightFileSelection``. With
 /// ``WeightFileSelection/skipped`` the function reads no file and returns at once. With
 /// ``WeightEvaluation/deferred`` the weights stay lazy, and the model is neither evaluated nor
@@ -568,7 +614,7 @@ public func loadWeights(
     let additionalFiles = (model as? any AdditionalWeightFilesProviding)?.additionalWeightFiles
     let weightURLs = try safetensorWeightURLs(
         in: modelDirectory,
-        selection: weightFileSelection,
+        selection: effectiveWeightFileSelection(weightFileSelection, for: model),
         additionalFiles: additionalFiles ?? [])
     await ModelWeightResidency.shared.raise(
         toCoverWeightBytes: weightFileBytes(of: weightURLs))

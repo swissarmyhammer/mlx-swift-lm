@@ -1,0 +1,414 @@
+//
+//  Qwen4ExpAttention.swift
+//  mlx-swift-lm
+//
+//  Port of the QSA attention of mlx-lm (bf0446b) mlx_lm/models/qwen4_exp/layers.py:
+//  `QSAIndexer` and `Attention`.
+//
+
+import Foundation
+import MLX
+import MLXLMCommon
+import MLXNN
+
+/// The sizes of a qwen4_exp full attention layer and of its QSA indexer.
+///
+/// The fields mirror the text configuration of the checkpoint; the model reads them from its
+/// own configuration.
+struct Qwen4ExpAttentionConfiguration: Sendable {
+    /// The width of the hidden states.
+    let hiddenSize: Int
+    /// The query heads of the attention.
+    let attentionHeads: Int
+    /// The key and value heads of the attention.
+    let kvHeads: Int
+    /// The width of one attention head.
+    let headDim: Int
+    /// The epsilon of every RMSNorm of the layer.
+    let rmsNormEps: Float
+    /// The RoPE base of the attention and of the indexer.
+    let ropeTheta: Float
+    /// The part of ``headDim`` that RoPE rotates, in the attention and in the indexer.
+    let partialRotaryFactor: Float
+    /// The query heads of the indexer.
+    let indexerHeads: Int
+    /// The key heads of the indexer. The reference reads one key head.
+    let indexerKVHeads: Int
+    /// The width of one indexer head.
+    let indexerHeadDim: Int
+    /// The most past tokens a query attends to once the context passes this many tokens.
+    let indexerBudget: Int
+    /// The tokens of one compressed key block.
+    let indexerCompressRatio: Int
+
+    /// The rotated dimensions of each head: the attention and the indexer both rotate
+    /// `headDim * partialRotaryFactor` dimensions, as the reference does.
+    var rotaryDimensions: Int { Int(Float(headDim) * partialRotaryFactor) }
+}
+
+/// The axis order that swaps the tokens and the heads of a `[batch, tokens, heads, dim]`
+/// tensor, and back.
+private let swappedTokensAndHeads = [0, 2, 1, 3]
+
+/// The places of the two children of the cache of a qwen4_exp full attention layer.
+enum Qwen4ExpAttentionCacheChild {
+    /// The attention keys and values.
+    static let attention = 0
+    /// The indexer keys, beside a one-wide placeholder for the values that nothing reads.
+    static let indexer = 1
+}
+
+/// The positions of the tokens of one call, per row of the batch.
+///
+/// A left-padded row starts its real tokens after its padding, so its positions are the buffer
+/// positions minus the padding, as the per-row offset of the batch cache of the reference.
+struct Qwen4ExpPositions {
+    /// The tokens that the cache held before the call, padding included.
+    let cacheOffset: Int
+    /// The left padding of each row, shape `[batch]`, or `nil` for no padding.
+    let leftPadding: MLXArray?
+
+    /// The RoPE offset of the first token of the call: one scalar without padding, one offset
+    /// per row with it.
+    var ropeOffset: RoPEOffset {
+        guard let leftPadding else { return .scalar(cacheOffset) }
+        return .batch(MLXArray(Int32(cacheOffset)) - leftPadding.asType(.int32))
+    }
+
+    /// The position of the first token of the call, shape `[batch, 1]`, or `[1, 1]` without
+    /// padding.
+    var firstPositions: MLXArray {
+        let start = MLXArray(Int32(cacheOffset))
+        guard let leftPadding else { return start.reshaped(1, 1) }
+        return (start - leftPadding.asType(.int32)).reshaped(-1, 1)
+    }
+
+    /// The left padding of each row, shape `[batch]`; zeros without padding.
+    func padding(rows: Int) -> MLXArray {
+        leftPadding?.asType(.int32) ?? MLXArray.zeros([rows], dtype: .int32)
+    }
+}
+
+/// The QSA indexer of qwen4_exp: it picks, for each query, a budget of compressed key blocks of
+/// the past, and gives the boolean mask of the picked tokens.
+///
+/// The indexer keeps its own keys in a cache beside the attention cache. Below the budget every
+/// past token fits and it returns `nil`, after only its projection and the key append, so the
+/// attention keeps its causal mask and its fast path.
+final class Qwen4ExpIndexer: Module {
+    @ModuleInfo(key: "index_qk_proj") var indexQKProj: Linear
+    @ModuleInfo(key: "q_layernorm") var qLayerNorm: RMSNorm
+    @ModuleInfo(key: "k_layernorm") var kLayerNorm: RMSNorm
+
+    /// The query heads.
+    let heads: Int
+    /// The width of one head.
+    let headDim: Int
+    /// The most past tokens a query attends to.
+    let budget: Int
+    /// The tokens of one compressed key block.
+    let compressRatio: Int
+    /// The most key blocks a query picks.
+    let blockTopK: Int
+
+    /// The RoPE of the queries.
+    let rope: RoPE
+    /// The RoPE of the key blocks: block `n` stands at position `n * compressRatio`.
+    let blockRope: RoPE
+
+    /// The axis of the key blocks in the score tensor `[batch, queries, blocks]`.
+    private static let blockAxis = -1
+
+    /// The axis of the tokens of one block in the pooled tensor `[batch, blocks, ratio, dim]`.
+    private static let tokensOfBlockAxis = 2
+
+    /// The width of the value placeholder of the indexer cache: nothing reads the values.
+    private static let placeholderValueWidth = 1
+
+    init(_ configuration: Qwen4ExpAttentionConfiguration) {
+        let c = configuration
+        heads = c.indexerHeads
+        headDim = c.indexerHeadDim
+        budget = c.indexerBudget
+        compressRatio = c.indexerCompressRatio
+        blockTopK = c.indexerBudget / c.indexerCompressRatio
+        rope = RoPE(dimensions: c.rotaryDimensions, traditional: false, base: c.ropeTheta)
+        blockRope = RoPE(
+            dimensions: c.rotaryDimensions, traditional: false, base: c.ropeTheta,
+            scale: Float(c.indexerCompressRatio))
+        _indexQKProj.wrappedValue = Linear(
+            c.hiddenSize, (c.indexerHeads + c.indexerKVHeads) * c.indexerHeadDim, bias: false)
+        _qLayerNorm.wrappedValue = RMSNorm(dimensions: c.indexerHeadDim, eps: c.rmsNormEps)
+        _kLayerNorm.wrappedValue = RMSNorm(dimensions: c.indexerHeadDim, eps: c.rmsNormEps)
+        super.init()
+    }
+
+    /// Appends the keys of `x` to `cache` and gives the sparse mask of the call.
+    ///
+    /// - Parameters:
+    ///   - x: The hidden states of the call, shape `[batch, tokens, hidden]`.
+    ///   - cache: The indexer cache, which this call extends, or `nil` for no past.
+    ///   - leftPadding: The left padding of each row, shape `[batch]`, or `nil`.
+    /// - Returns: The boolean mask of the kept keys, shape `[batch, 1, tokens, keys]`, causal and
+    ///   without padding, or `nil` when every past token fits in the budget.
+    func callAsFunction(_ x: MLXArray, cache: KVCache?, leftPadding: MLXArray? = nil) -> MLXArray? {
+        let batch = x.dim(0)
+        let tokens = x.dim(1)
+        let projected = indexQKProj(x)
+        let queryWidth = heads * headDim
+        let positions = Qwen4ExpPositions(cacheOffset: cache?.offset ?? 0, leftPadding: leftPadding)
+        let newKeys = projected[.ellipsis, queryWidth...].reshaped(batch, 1, tokens, headDim)
+        let keys = appendKeys(newKeys, to: cache)[0..., 0]
+
+        // Every visible token fits in the budget: the causal mask is enough.
+        guard keys.dim(1) > budget else { return nil }
+
+        let queries = projected[.ellipsis, ..<queryWidth].reshaped(batch, tokens, heads, headDim)
+        return sparseMask(queries: queries, keys: keys, positions: positions)
+    }
+
+    /// Appends `keys` to `cache` with a one-wide placeholder for the values.
+    ///
+    /// - Returns: Every key of the cache, shape `[batch, 1, keys, headDim]`, or `keys` without a
+    ///   cache.
+    private func appendKeys(_ keys: MLXArray, to cache: KVCache?) -> MLXArray {
+        guard let cache else { return keys }
+        var placeholderShape = keys.shape
+        placeholderShape[placeholderShape.count - 1] = Self.placeholderValueWidth
+        let placeholder = MLXArray.zeros(placeholderShape, dtype: keys.dtype)
+        return cache.update(keys: keys, values: placeholder).0
+    }
+
+    /// The mask of the blocks that each query picks, and of its own partial block.
+    ///
+    /// - Parameters:
+    ///   - queries: The queries of the call, shape `[batch, tokens, heads, headDim]`.
+    ///   - keys: Every key, shape `[batch, keys, headDim]`.
+    ///   - positions: The positions of the call.
+    /// - Returns: The boolean mask, shape `[batch, 1, tokens, keys]`.
+    private func sparseMask(queries: MLXArray, keys: MLXArray, positions: Qwen4ExpPositions)
+        -> MLXArray
+    {
+        let batch = queries.dim(0)
+        let tokens = queries.dim(1)
+        let keyCount = keys.dim(1)
+        let padding = positions.padding(rows: batch)
+        let blockCount = keyCount / compressRatio
+
+        let scores = blockScores(
+            queries: queries, pooled: pooledBlocks(keys, positions: positions),
+            ropeOffset: positions.ropeOffset)
+
+        // Only blocks fully in the query's past; positions exclude the padding.
+        let queryPositions = positions.firstPositions + MLXArray(Int32(0) ..< Int32(tokens))
+        let completeBlocks = floorDivide(
+            maximum(queryPositions + 1, 0), MLXArray(Int32(compressRatio)))
+        let visible = broadcast(
+            MLXArray(Int32(0) ..< Int32(blockCount))
+                .< completeBlocks.expandedDimensions(axis: Self.blockAxis),
+            to: [batch, tokens, blockCount])
+
+        let picked = pickedTokens(
+            scores: which(visible, scores, MLXArray(-Float.infinity)), visible: visible,
+            padding: padding, keyCount: keyCount)
+        let own = ownPartialBlock(
+            completeBlocks: completeBlocks, padding: padding, tokens: tokens, keyCount: keyCount)
+        return (picked .|| own).expandedDimensions(axis: 1)
+    }
+
+    /// The mean of each block of ``compressRatio`` keys after a row's padding, normalized and
+    /// rotated to the position of its first token.
+    ///
+    /// - Returns: The pooled blocks, shape `[batch, blocks, headDim]`.
+    private func pooledBlocks(_ keys: MLXArray, positions: Qwen4ExpPositions) -> MLXArray {
+        let batch = keys.dim(0)
+        let keyCount = keys.dim(1)
+        let blockCount = keyCount / compressRatio
+        let blockedCount = blockCount * compressRatio
+        let blocks: MLXArray
+        if let leftPadding = positions.leftPadding {
+            // With left padding, each row's blocks start at its first real token. A block that
+            // runs past the buffer is never visible.
+            let gathered = minimum(
+                leftPadding.asType(.int32).reshaped(-1, 1)
+                    + MLXArray(Int32(0) ..< Int32(blockedCount)),
+                MLXArray(Int32(keyCount - 1)))
+            blocks = takeAlong(keys, gathered.expandedDimensions(axis: -1), axis: 1)
+        } else {
+            blocks = keys[0..., ..<blockedCount]
+        }
+        let pooled = blocks.reshaped(batch, blockCount, compressRatio, headDim)
+            .asType(.float32).mean(axis: Self.tokensOfBlockAxis).asType(keys.dtype)
+        return blockRope(kLayerNorm(pooled), offset: 0)
+    }
+
+    /// The score of each block for each query: the sum over the heads of `relu(q · k)`, over
+    /// the square root of the head width.
+    ///
+    /// - Returns: The scores in float32, shape `[batch, tokens, blocks]`.
+    private func blockScores(queries: MLXArray, pooled: MLXArray, ropeOffset: RoPEOffset)
+        -> MLXArray
+    {
+        let rotated = applyRotaryPosition(
+            rope, to: qLayerNorm(queries).transposed(axes: swappedTokensAndHeads),
+            offset: ropeOffset)
+        let scores = einsum(
+            "bhsd,bnd->bsnh", rotated.asType(.float32), pooled.asType(.float32))
+        return maximum(scores, 0).sum(axis: -1) / sqrt(Float(headDim))
+    }
+
+    /// The mask of the tokens of the top ``blockTopK`` visible blocks of each query.
+    ///
+    /// - Parameters:
+    ///   - scores: The block scores, `-inf` where a block is not visible.
+    ///   - visible: Whether each block is in the query's past, shape `[batch, tokens, blocks]`.
+    ///   - padding: The left padding of each row, shape `[batch]`.
+    ///   - keyCount: The keys of the cache.
+    /// - Returns: The boolean mask, shape `[batch, tokens, keys]`.
+    private func pickedTokens(
+        scores: MLXArray, visible: MLXArray, padding: MLXArray, keyCount: Int
+    ) -> MLXArray {
+        let batch = scores.dim(0)
+        let tokens = scores.dim(1)
+        let topCount = min(blockTopK, scores.dim(Self.blockAxis))
+        let top = argPartition(-scores, kth: topCount - 1, axis: Self.blockAxis)[
+            .ellipsis, ..<topCount
+        ].asType(.int32)
+        let isPicked = takeAlong(visible, top, axis: Self.blockAxis)
+
+        // The tokens of the picked blocks; the others go to a dropped column.
+        let blockTokens =
+            padding.reshaped(-1, 1, 1, 1) + top.expandedDimensions(axis: -1)
+            * Int32(compressRatio) + MLXArray(Int32(0) ..< Int32(compressRatio))
+        let columns = which(
+            isPicked.expandedDimensions(axis: -1), blockTokens, MLXArray(Int32(keyCount))
+        ).reshaped(batch, tokens, -1)
+        let empty = MLXArray.zeros([batch, tokens, keyCount + 1], dtype: .bool)
+        return putAlong(empty, columns, values: MLXArray(true), axis: -1)[.ellipsis, ..<keyCount]
+    }
+
+    /// The mask of each query's own partial block: the tokens after its last complete block, up
+    /// to the query itself.
+    ///
+    /// - Parameters:
+    ///   - completeBlocks: The complete blocks before each query, shape `[batch, tokens]`.
+    ///   - padding: The left padding of each row, shape `[batch]`.
+    ///   - tokens: The queries of the call.
+    ///   - keyCount: The keys of the cache.
+    /// - Returns: The boolean mask, shape `[batch, tokens, keys]`.
+    private func ownPartialBlock(
+        completeBlocks: MLXArray, padding: MLXArray, tokens: Int, keyCount: Int
+    ) -> MLXArray {
+        let ownStart = completeBlocks * Int32(compressRatio) + padding.reshaped(-1, 1)
+        let columns = MLXArray(Int32(0) ..< Int32(keyCount))
+        let queryColumns = MLXArray(Int32(keyCount - tokens) ..< Int32(keyCount)).reshaped(-1, 1)
+        return (columns .>= ownStart.expandedDimensions(axis: -1)) .&& (columns .<= queryColumns)
+    }
+}
+
+/// The full attention layer of qwen4_exp: gated attention whose query projection also carries
+/// the output gate, with the QSA indexer picking the keys once the context passes its budget.
+///
+/// Its cache is ``makeCache()``: the attention keys and values, then the indexer keys. Both
+/// children take every token, so they trim, copy and serialize in step.
+final class Qwen4ExpAttention: Module {
+    @ModuleInfo(key: "q_proj") var qProj: Linear
+    @ModuleInfo(key: "k_proj") var kProj: Linear
+    @ModuleInfo(key: "v_proj") var vProj: Linear
+    @ModuleInfo(key: "o_proj") var oProj: Linear
+    @ModuleInfo(key: "q_norm") var qNorm: RMSNorm
+    @ModuleInfo(key: "k_norm") var kNorm: RMSNorm
+    @ModuleInfo(key: "indexer") var indexer: Qwen4ExpIndexer
+
+    /// The query heads: all of them, or the share of one tensor-parallel process.
+    private(set) var attentionHeads: Int
+    /// The key and value heads: all of them, or the share of one tensor-parallel process.
+    private(set) var kvHeads: Int
+    /// The factor of each score before the softmax.
+    let scale: Float
+    /// The partial RoPE of the queries and keys.
+    let rope: RoPE
+
+    /// The query projection holds the queries, then the output gate: two halves per head.
+    private static let queryProjectionParts = 2
+
+    init(_ configuration: Qwen4ExpAttentionConfiguration) {
+        let c = configuration
+        attentionHeads = c.attentionHeads
+        kvHeads = c.kvHeads
+        scale = Float(1 / Double(c.headDim).squareRoot())
+        rope = RoPE(dimensions: c.rotaryDimensions, traditional: false, base: c.ropeTheta)
+        _qProj.wrappedValue = Linear(
+            c.hiddenSize, c.attentionHeads * c.headDim * Self.queryProjectionParts, bias: false)
+        _kProj.wrappedValue = Linear(c.hiddenSize, c.kvHeads * c.headDim, bias: false)
+        _vProj.wrappedValue = Linear(c.hiddenSize, c.kvHeads * c.headDim, bias: false)
+        _oProj.wrappedValue = Linear(c.attentionHeads * c.headDim, c.hiddenSize, bias: false)
+        _qNorm.wrappedValue = RMSNorm(dimensions: c.headDim, eps: c.rmsNormEps)
+        _kNorm.wrappedValue = RMSNorm(dimensions: c.headDim, eps: c.rmsNormEps)
+        _indexer.wrappedValue = Qwen4ExpIndexer(configuration)
+        super.init()
+    }
+
+    /// Takes the head counts of one process of a tensor-parallel group, whose projections keep
+    /// the rows of its heads.
+    ///
+    /// - Parameter shares: The heads of the process.
+    func adoptShardedHeads(_ shares: Qwen4ExpAttentionShares) {
+        attentionHeads = shares.attentionHeads
+        kvHeads = shares.kvHeads
+    }
+
+    /// A new cache for one layer: the attention keys and values, then the indexer keys.
+    static func makeCache() -> CacheList {
+        CacheList(KVCacheSimple(), KVCacheSimple())
+    }
+
+    /// The attention of `x` over the past in `cache`.
+    ///
+    /// Below the indexer budget the attention keeps `mask` and takes the path of the Qwen3.5
+    /// attention through
+    /// ``PrefillAttentionKernel/attentionWithCacheUpdate(queries:keys:values:cache:scale:mask:)``.
+    /// Past the budget the sparse mask of the indexer, causal and without padding, replaces
+    /// `mask`.
+    ///
+    /// - Parameters:
+    ///   - x: The hidden states of the call, shape `[batch, tokens, hidden]`.
+    ///   - mask: The attention mask of the call below the budget.
+    ///   - cache: The cache of ``makeCache()``, which this call extends, or `nil`.
+    ///   - leftPadding: The left padding of each row, shape `[batch]`, or `nil`.
+    /// - Returns: The output, shape `[batch, tokens, hidden]`.
+    func callAsFunction(
+        _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: CacheList?,
+        leftPadding: MLXArray? = nil
+    ) -> MLXArray {
+        let batch = x.dim(0)
+        let tokens = x.dim(1)
+        let attentionCache = cache?[Qwen4ExpAttentionCacheChild.attention]
+        let positions = Qwen4ExpPositions(
+            cacheOffset: attentionCache?.offset ?? 0, leftPadding: leftPadding)
+
+        let split = qProj(x).reshaped(batch, tokens, attentionHeads, -1)
+            .split(parts: Self.queryProjectionParts, axis: -1)
+        let gate = split[1].reshaped(batch, tokens, -1)
+        let queries = applyRotaryPosition(
+            rope, to: qNorm(split[0]).transposed(axes: swappedTokensAndHeads),
+            offset: positions.ropeOffset)
+        let keys = applyRotaryPosition(
+            rope,
+            to: kNorm(kProj(x).reshaped(batch, tokens, kvHeads, -1)).transposed(
+                axes: swappedTokensAndHeads),
+            offset: positions.ropeOffset)
+        let values = vProj(x).reshaped(batch, tokens, kvHeads, -1).transposed(
+            axes: swappedTokensAndHeads)
+
+        let sparse = indexer(
+            x, cache: cache?[Qwen4ExpAttentionCacheChild.indexer], leftPadding: leftPadding)
+        let output = PrefillAttentionKernel.attentionWithCacheUpdate(
+            queries: queries, keys: keys, values: values, cache: attentionCache, scale: scale,
+            mask: sparse.map { .array($0) } ?? mask)
+
+        let merged = output.transposed(axes: swappedTokensAndHeads).reshaped(batch, tokens, -1)
+        return MultiRowQuantizedMatvec.projection(
+            Qwen3NextElementwise.sigmoidMultiply(merged, gate), by: oProj)
+    }
+}

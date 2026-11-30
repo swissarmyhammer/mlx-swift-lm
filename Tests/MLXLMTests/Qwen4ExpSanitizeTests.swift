@@ -1,0 +1,258 @@
+// Copyright © 2026 Apple Inc.
+
+import Foundation
+import MLX
+import MLXLMTestSupport
+import MLXNN
+import Testing
+
+@testable import MLXLLM
+@testable import MLXLMCommon
+
+/// The `qwen4_exp` checkpoint preparation on the tiny checkpoint of ``Qwen4ExpTinyFixture``,
+/// which has the naming of `mlx-community/Qwen3.8-Flash-Next-4bit-mtp`, and on small synthetic
+/// checkpoints for the rules that checkpoint does not reach.
+struct Qwen4ExpSanitizeTests {
+    /// The hyper connection of decoder layer 0 that the checks read.
+    private static let hyperConnection = "model.layers.0.attn_hyper_connection"
+
+    /// The n-gram tables of PLE layer 0.
+    private static let ngramTables = "model.layers.0.ple.ple_embedding.ngram_embedding"
+
+    /// The bits and the group size of a quantized layer.
+    private struct QuantizationSettings: Equatable {
+        let bits: Int
+        let groupSize: Int
+    }
+
+    /// The settings of the router and of the shared expert gate in `config.json`.
+    private static let routerSettings = QuantizationSettings(bits: 8, groupSize: 64)
+
+    /// The default settings of `config.json`.
+    private static let defaultSettings = QuantizationSettings(bits: 4, groupSize: 32)
+
+    /// The settings of `layer`.
+    private static func settings(of layer: QuantizedLinear) -> QuantizationSettings {
+        QuantizationSettings(bits: layer.bits, groupSize: layer.groupSize)
+    }
+
+    /// The prepared tiny checkpoint and the model it is for.
+    private static func prepared() throws -> (checkpoint: ModelCheckpoint, model: Qwen4ExpModel) {
+        let model = Qwen4ExpModel(try Qwen4ExpTinyFixture.configuration())
+        return (try model.prepareCheckpoint(Qwen4ExpTinyFixture.rawCheckpoint()), model)
+    }
+
+    @Test("the text model drops the mtp and vision tensors and the language_model prefix")
+    func dropsTheMTPAndVisionTensors() throws {
+        let keys = try Self.prepared().checkpoint.weights.keys
+
+        #expect(
+            !keys.contains {
+                $0.hasPrefix("mtp.") || $0.hasPrefix("vision_tower.")
+                    || $0.hasPrefix("language_model.")
+            })
+    }
+
+    @Test("every prepared tensor has a parameter of the model")
+    func everyTensorHasAParameter() async throws {
+        let model = try await Qwen4ExpTinyFixture.loadModel()
+        let parameters = Set(model.parameters().flattened().map(\.0))
+
+        let keys = Set(try Self.prepared().checkpoint.weights.keys)
+
+        #expect(keys == parameters)
+    }
+
+    @Test("the block inject rows follow the mix rows of input_mix_weight_down")
+    func mergesTheBlockInject() throws {
+        let (checkpoint, _) = try Self.prepared()
+        let text = try Qwen4ExpTinyFixture.configuration().textConfiguration
+        let raw = try Qwen4ExpTinyFixture.rawCheckpoint().weights
+        let prefix = "language_model.\(Self.hyperConnection)"
+
+        let merged = try #require(
+            checkpoint.weights["\(Self.hyperConnection).input_mix_weight_down.weight"])
+        let expected = concatenated(
+            [
+                try #require(raw["\(prefix).input_mix_weight_down.weight"]),
+                try #require(raw["\(prefix).block_inject_weight.weight"]),
+            ], axis: 0)
+
+        #expect(merged.dim(0) == text.hyperConnectionLowRank + text.hyperConnectionCount)
+        #expect(arrayEqual(merged, expected).item(Bool.self))
+        #expect(!checkpoint.weights.keys.contains { $0.contains("block_inject_weight") })
+    }
+
+    @Test("the n-gram shards become one table per head")
+    func splitsTheNGramShardsPerHead() throws {
+        let (checkpoint, model) = try Self.prepared()
+        let sizes = try #require(model.model.layers[0].ple).pleEmbedding.hasher
+            .headVocabularySizes
+
+        let rows = sizes.indices.map {
+            checkpoint.weights["\(Self.ngramTables).\($0).weight"]?.dim(0)
+        }
+
+        #expect(rows == sizes)
+        #expect(!checkpoint.weights.keys.contains { $0.contains(".shards.") })
+    }
+
+    /// A model of the tiny checkpoint whose config states `split_ngram_parts` as `parts`.
+    private static func model(ngramShardCount parts: Int) throws -> Qwen4ExpModel {
+        var configuration = try Qwen4ExpTinyFixture.configuration()
+        configuration.textConfiguration.ngramShardCount = parts
+        return Qwen4ExpModel(configuration)
+    }
+
+    /// The n-gram shards of the tiny checkpoint.
+    private static let tinyShardCount = 3
+
+    @Test("n-gram shards that split_ngram_parts states load")
+    func acceptsTheStatedShardCount() throws {
+        let model = try Self.model(ngramShardCount: Self.tinyShardCount)
+
+        let prepared = try model.prepareCheckpoint(Qwen4ExpTinyFixture.rawCheckpoint())
+
+        #expect(prepared.weights["\(Self.ngramTables).0.weight"] != nil)
+    }
+
+    @Test(
+        "n-gram shards that split_ngram_parts does not state throw, as a split would misplace them")
+    func rejectsAnotherShardCount() throws {
+        let model = try Self.model(ngramShardCount: Self.tinyShardCount + 1)
+
+        #expect(throws: Qwen4ExpCheckpointError.self) {
+            try model.prepareCheckpoint(Qwen4ExpTinyFixture.rawCheckpoint())
+        }
+    }
+
+    @Test("the per-head tables keep the quantization of the shards")
+    func perHeadTablesKeepTheShardQuantization() throws {
+        let plan = try #require(try Self.prepared().checkpoint.perLayerQuantization)
+
+        #expect(plan.perLayerQuantization.keys.allSatisfy { !$0.contains(".shards.") })
+        #expect(
+            plan.quantization(layer: "\(Self.ngramTables).0")?.bits == Self.defaultSettings.bits)
+    }
+
+    @Test("the hash constants are checked and dropped")
+    func dropsTheHashConstants() throws {
+        let keys = try Self.prepared().checkpoint.weights.keys
+
+        #expect(!keys.contains { Qwen4ExpNGramConstant(weightKey: $0) != nil })
+    }
+
+    @Test("a hash constant that the config does not rebuild throws")
+    func rejectsAForeignHashConstant() throws {
+        let model = Qwen4ExpModel(try Qwen4ExpTinyFixture.configuration())
+        var raw = try Qwen4ExpTinyFixture.rawCheckpoint()
+        let key = "language_model.model.layers.0.ple.ple_embedding.layer_multipliers"
+        raw.weights[key] = try #require(raw.weights[key]) + 2
+
+        #expect(throws: Qwen4ExpCheckpointError.self) {
+            try model.prepareCheckpoint(raw)
+        }
+    }
+
+    @Test("an mlx-vlm checkpoint with n-gram shards stores w for the 1 + w norms")
+    func foldsTheNormsOfAnMLXVLMCheckpoint() throws {
+        let (checkpoint, _) = try Self.prepared()
+        let raw = try Qwen4ExpTinyFixture.rawCheckpoint().weights
+        let key = "\(Self.hyperConnection).hc_norm.weight"
+
+        let stored = try #require(raw["language_model.\(key)"])
+        let folded = try #require(checkpoint.weights[key])
+
+        #expect(allClose(folded, stored + 1).item(Bool.self))
+    }
+
+    @Test("the gated delta norm is not a 1 + w norm")
+    func keepsTheGatedDeltaNorm() throws {
+        let (checkpoint, _) = try Self.prepared()
+        let raw = try Qwen4ExpTinyFixture.rawCheckpoint().weights
+        let key = "model.layers.0.linear_attn.norm.weight"
+
+        let kept = try #require(checkpoint.weights[key])
+
+        #expect(arrayEqual(kept, try #require(raw["language_model.\(key)"])).item(Bool.self))
+    }
+
+    @Test("a converted checkpoint without shards keeps its norms as stored")
+    func keepsTheNormsOfAConvertedCheckpoint() throws {
+        let model = Qwen4ExpModel(try Qwen4ExpTinyFixture.configuration())
+        let key = "\(Self.hyperConnection).hc_norm.weight"
+        let norm = MLXArray.ones([4])
+
+        let sanitized = try model.sanitize(weights: [key: norm])
+
+        #expect(arrayEqual(try #require(sanitized[key]), norm).item(Bool.self))
+    }
+
+    @Test("an HF checkpoint under model.language_model folds its norms")
+    func foldsTheNormsOfAnHFCheckpoint() throws {
+        let model = Qwen4ExpModel(try Qwen4ExpTinyFixture.configuration())
+        let key = "\(Self.hyperConnection).hc_norm.weight"
+        let norm = MLXArray.zeros([4])
+
+        let sanitized = try model.sanitize(
+            weights: ["model.language_model.layers.0.attn_hyper_connection.hc_norm.weight": norm])
+
+        #expect(arrayEqual(try #require(sanitized[key]), norm + 1).item(Bool.self))
+    }
+
+    @Test("a torch conv1d (C, 1, K) becomes the mlx layout (C, K, 1)")
+    func transposesATorchConv() throws {
+        let (checkpoint, model) = try Self.prepared()
+        let deltaNet = try #require(model.model.layers[0].linearAttn)
+
+        let conv = try #require(checkpoint.weights["model.layers.0.linear_attn.conv1d.weight"])
+
+        #expect(conv.shape == [deltaNet.convDim, deltaNet.convKernelSize, 1])
+    }
+
+    @Test("an HF expert gate_up_proj splits into the gate and up projections")
+    func splitsTheExpertGateUpProjection() throws {
+        let model = Qwen4ExpModel(try Qwen4ExpTinyFixture.configuration())
+        let gateUp = MLXArray(0 ..< 24, [2, 4, 3]).asType(.float32)
+        let prefix = "model.layers.0.mlp"
+
+        let sanitized = try model.sanitize(weights: ["\(prefix).experts.gate_up_proj": gateUp])
+
+        #expect(
+            arrayEqual(
+                try #require(sanitized["\(prefix).switch_mlp.gate_proj.weight"]),
+                gateUp[0..., ..<2, 0...]
+            ).item(Bool.self))
+        #expect(
+            arrayEqual(
+                try #require(sanitized["\(prefix).switch_mlp.up_proj.weight"]),
+                gateUp[0..., 2..., 0...]
+            ).item(Bool.self))
+    }
+
+    @Test("the router and the shared expert gate load at 8 bits, group size 64")
+    func loadsTheMixedQuantization() async throws {
+        let model = try await Qwen4ExpTinyFixture.loadModel()
+        let block = model.model.layers[0].mlp
+
+        let gate = try #require(block.gate as? QuantizedLinear)
+        let sharedGate = try #require(block.sharedExpertGate as? QuantizedLinear)
+        let expert = try #require(block.sharedExpert.upProj as? QuantizedLinear)
+
+        #expect(Self.settings(of: gate) == Self.routerSettings)
+        #expect(Self.settings(of: sharedGate) == Self.routerSettings)
+        #expect(Self.settings(of: expert) == Self.defaultSettings)
+    }
+
+    @Test("loadModelContainer resolves qwen4_exp to the text model")
+    func loadModelContainerResolvesTheTextModel() async throws {
+        let container = try await loadModelContainer(
+            from: Qwen4ExpTinyFixture.directory(), using: PseudoWordTokenizerLoader())
+
+        let isTextModel = await container.perform { context in
+            context.model is Qwen4ExpModel
+        }
+
+        #expect(isTextModel)
+    }
+}

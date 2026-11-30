@@ -285,6 +285,10 @@ let package = Package(
             resources: [
                 .process("Resources/1080p_30.mov"), .process("Resources/audio_only.mov"),
                 .process("Resources/DeepSeek-V4-Flash-4bit-config.json"),
+                // The tiny qwen4_exp checkpoint in the real naming, and the goldens of the
+                // mlx-lm reference; tools/qwen4exp_model_goldens.py writes both.
+                .copy("Resources/Qwen4ExpTiny"),
+                .copy("Resources/Qwen4ExpTinyGoldens.safetensors"),
             ]
         ),
         .macro(

@@ -1,0 +1,345 @@
+// Copyright © 2026 Apple Inc.
+//
+// The layer-level tensor-parallel split of qwen4_exp, run in one process: the shares of two
+// processes of each split layer must sum to the output of the whole layer, which the all-sum of
+// a group of two computes. The QSA attention splits its heads, and the n-gram embedding of the
+// PLE keeps the rows of the checkpoint shards of each process.
+
+import Foundation
+import IntegrationTestHelpers
+import MLX
+import MLXLMTestSupport
+import MLXNN
+import Testing
+
+@testable import MLXLLM
+@testable import MLXLMCommon
+
+/// The processes the shares of this file stand for.
+private let groupSize = 2
+
+/// The QSA attention head split: the query projection (queries and gate of each head), the key
+/// and value projections and the inputs of the output projection split; the indexer stays
+/// whole.
+struct Qwen4ExpAttentionTensorParallelTests {
+    private typealias Reference = Qwen4ExpAttentionReferenceValues
+
+    /// The seed of the weights of the whole attention.
+    private static let weightSeed: UInt64 = 41
+
+    /// The seed of the hidden states.
+    private static let inputSeed: UInt64 = 42
+
+    /// The tokens of the prefill: past the indexer budget, so the sparse mask decides the keys.
+    private static let prefillTokens = 12
+
+    /// The decode steps after the prefill.
+    private static let decodeSteps = 3
+
+    /// The largest difference float32 sums in another order leave.
+    private static let tolerance: Float = 1e-4
+
+    /// The attention of the reference configuration on seeded random weights.
+    private static func makeAttention() -> Qwen4ExpAttention {
+        let attention = withRandomState(MLXRandom.RandomState(seed: weightSeed)) {
+            Qwen4ExpAttention(Reference.configuration)
+        }
+        eval(attention)
+        return attention
+    }
+
+    /// The hidden states of the prefill and of every decode step.
+    private static func inputs() -> MLXArray {
+        MLXRandom.normal(
+            [1, prefillTokens + decodeSteps, Reference.configuration.hiddenSize],
+            key: MLXRandom.key(inputSeed))
+    }
+
+    /// The output of each call of `attention` on ``inputs()``: one prefill, then one call per
+    /// decode token, through one cache.
+    private static func run(_ attention: Qwen4ExpAttention) -> [MLXArray] {
+        let x = inputs()
+        let cache = Qwen4ExpAttention.makeCache()
+        let prefill = attention(x[0..., ..<prefillTokens], mask: .causal, cache: cache)
+        let decode = (prefillTokens ..< prefillTokens + decodeSteps).map { token in
+            attention(x[0..., token ..< token + 1], mask: .none, cache: cache)
+        }
+        let outputs = [prefill] + decode
+        eval(outputs)
+        return outputs
+    }
+
+    /// The share of process `rank` of the attention `whole`, made in one process.
+    private static func share(
+        of whole: Qwen4ExpAttention, rank: Int, _ shares: Qwen4ExpAttentionShares
+    ) throws -> Qwen4ExpAttention {
+        let attention = Qwen4ExpAttention(Reference.configuration)
+        try attention.update(parameters: whole.parameters(), verify: .all)
+        TensorParallelShares.keep(
+            rank: rank, of: groupSize, in: attention, Qwen4ExpAttention.headSplits)
+        attention.adoptShardedHeads(shares)
+        let output = try TensorParallel.makeInputShard(
+            whole.oProj, at: "self_attn.o_proj", rank: rank, groupSize: groupSize)
+        attention.update(modules: ModuleChildren(values: ["o_proj": .value(output)]))
+        return attention
+    }
+
+    @Test("each process keeps half of the query heads and one key-value head")
+    func sharesSplitTheHeads() throws {
+        let shares = try Qwen4ExpAttentionShares(
+            configuration: Reference.configuration, groupSize: groupSize)
+
+        #expect(
+            shares
+                == Qwen4ExpAttentionShares(
+                    attentionHeads: Reference.configuration.attentionHeads / groupSize,
+                    kvHeads: Reference.configuration.kvHeads / groupSize))
+    }
+
+    @Test("key-value heads that the group does not divide throw")
+    func indivisibleKVHeadsThrow() {
+        let processes = 4
+        #expect(
+            throws: TensorParallelShardingError.indivisible(
+                quantity: "kvHeads", count: Reference.configuration.kvHeads,
+                groupSize: processes)
+        ) {
+            try Qwen4ExpAttentionShares(
+                configuration: Reference.configuration, groupSize: processes)
+        }
+    }
+
+    @Test("the head shares sum to the whole attention through a sparse prefill and a decode")
+    func headSharesSumToTheWholeAttention() throws {
+        let whole = Self.makeAttention()
+        let shares = try Qwen4ExpAttentionShares(
+            configuration: Reference.configuration, groupSize: groupSize)
+        let expected = Self.run(whole)
+
+        let rankOutputs = try (0 ..< groupSize).map { rank in
+            Self.run(try Self.share(of: whole, rank: rank, shares))
+        }
+        let sums = expected.indices.map { step in
+            rankOutputs.dropFirst().reduce(rankOutputs[0][step]) { $0 + $1[step] }
+        }
+
+        let largest = zip(sums, expected).map { maxAbsoluteDifference($0, $1) }.max() ?? 0
+        #expect(largest < Self.tolerance)
+    }
+}
+
+/// The n-gram hash parameters of the real Qwen3.8-Flash-Next text config.
+private let realNGramConfiguration = Qwen4ExpNGramConfiguration(
+    vocabularySize: 248_320, eosTokenId: 248_044, ngramSize: 3, headsPerNgram: 8,
+    embeddingDimensions: 2560, vocabularySizeBase: 20_000_000, seed: 1234)
+
+/// The rows of the n-gram embedding of the real checkpoint that each process keeps:
+/// `split_ngram_parts` 128 shards of 2,500,012 rows, 64 on each process.
+struct Qwen4ExpRealNGramShardTests {
+
+    /// The `split_ngram_parts` of the real config.
+    private static let shardCount = 128
+
+    /// The head whose table holds the first row of process 1.
+    private static let straddlingHead = 8
+
+    /// The first row of process 1: 64 shards of 2,500,012 rows.
+    private static let boundary = 160_000_768
+
+    /// The first row of the straddling head.
+    private static let straddlingHeadStart = 160_000_374
+
+    private static let hasher = Qwen4ExpNGramHasher(
+        configuration: realNGramConfiguration, pleLayerIndex: 0)
+
+    private static func makePlan() throws -> Qwen4ExpNGramShardPlan {
+        try Qwen4ExpNGramShardPlan(
+            hasher: hasher, shardCount: shardCount, groupSize: groupSize)
+    }
+
+    /// The heads of which process `rank` holds rows.
+    private static func headsHoldingRows(rank: Int) throws -> [Int] {
+        let windows = try makePlan().windows(rank: rank)
+        return windows.indices.filter { windows[$0].count > 0 }
+    }
+
+    @Test("each shard of the real checkpoint holds 2,500,012 rows")
+    func shardRows() throws {
+        #expect(try Self.makePlan().shardRows == 2_500_012)
+    }
+
+    @Test("process 0 holds rows of heads 0 to 8")
+    func firstProcessHeads() throws {
+        #expect(try Self.headsHoldingRows(rank: 0) == Array(0 ... Self.straddlingHead))
+    }
+
+    @Test("process 1 holds rows of heads 8 to 15")
+    func secondProcessHeads() throws {
+        #expect(
+            try Self.headsHoldingRows(rank: 1)
+                == Array(Self.straddlingHead ..< realNGramConfiguration.headCount))
+    }
+
+    @Test("process 0 holds the straddling head from its start to the boundary")
+    func firstProcessStraddlingWindow() throws {
+        let window = try Self.makePlan().windows(rank: 0)[Self.straddlingHead]
+
+        #expect(
+            window
+                == Qwen4ExpNGramRowWindow(
+                    start: Self.straddlingHeadStart,
+                    count: Self.boundary - Self.straddlingHeadStart))
+    }
+
+    @Test("process 1 holds the straddling head from the boundary to its end")
+    func secondProcessStraddlingWindow() throws {
+        let window = try Self.makePlan().windows(rank: 1)[Self.straddlingHead]
+        let end =
+            Self.hasher.headOffsets[Self.straddlingHead]
+            + Self.hasher.headVocabularySizes[Self.straddlingHead]
+
+        #expect(window == Qwen4ExpNGramRowWindow(start: Self.boundary, count: end - Self.boundary))
+    }
+
+    @Test("shards that the group does not divide throw")
+    func indivisibleShardsThrow() {
+        let processes = 3
+        #expect(
+            throws: TensorParallelShardingError.indivisible(
+                quantity: "split_ngram_parts", count: Self.shardCount, groupSize: processes)
+        ) {
+            try Qwen4ExpNGramShardPlan(
+                hasher: Self.hasher, shardCount: Self.shardCount, groupSize: processes)
+        }
+    }
+}
+
+/// The n-gram embedding of a tiny config, split as the real one: four head tables of 11, 13,
+/// 17 and 19 rows in 8 shards of 8 rows, the last 4 of them padding. Process 1 starts at row 32,
+/// inside head 2 (rows 24 to 40).
+struct Qwen4ExpNGramEmbeddingTensorParallelTests {
+
+    /// The shards of the tiny checkpoint.
+    private static let shardCount = 8
+
+    /// The width of the concatenated head embeddings: 4 heads of 64, whole 4-bit groups of 32.
+    private static let embeddingDimensions = 256
+
+    /// The quantization of the real n-gram tables.
+    private static let quantizationGroupSize = 32
+
+    /// The bits of the real n-gram tables.
+    private static let quantizationBits = 4
+
+    /// The seed of the table weights.
+    private static let weightSeed: UInt64 = 43
+
+    /// The prompt token ids.
+    private static let prompt: [Int32] = [3, 9, 7, 21, 44, 2, 7, 7, 30]
+
+    /// The decode token ids after the prompt.
+    private static let decodeTokens: [Int32] = [12, 7, 48]
+
+    private static let configuration = Qwen4ExpNGramConfiguration(
+        vocabularySize: 50, eosTokenId: 7, ngramSize: 3, headsPerNgram: 2,
+        embeddingDimensions: embeddingDimensions, vocabularySizeBase: 11, seed: 1234)
+
+    private static func makePlan(_ embedding: Qwen4ExpNGramEmbedding) throws
+        -> Qwen4ExpNGramShardPlan
+    {
+        try Qwen4ExpNGramShardPlan(
+            hasher: embedding.hasher, shardCount: shardCount, groupSize: groupSize)
+    }
+
+    /// The embedding on seeded random weights, quantized as the real tables are.
+    private static func makeEmbedding() -> Qwen4ExpNGramEmbedding {
+        let embedding = withRandomState(MLXRandom.RandomState(seed: weightSeed)) {
+            Qwen4ExpNGramEmbedding(configuration, pleLayerIndex: 0)
+        }
+        quantize(model: embedding, groupSize: quantizationGroupSize, bits: quantizationBits)
+        eval(embedding)
+        return embedding
+    }
+
+    /// A copy of `whole` that keeps the rows of process `rank`.
+    private static func share(of whole: Qwen4ExpNGramEmbedding, rank: Int) throws
+        -> Qwen4ExpNGramEmbedding
+    {
+        let embedding = Qwen4ExpNGramEmbedding(configuration, pleLayerIndex: 0)
+        quantize(model: embedding, groupSize: quantizationGroupSize, bits: quantizationBits)
+        try embedding.update(parameters: whole.parameters(), verify: .all)
+        embedding.keepRows(try makePlan(whole).windows(rank: rank))
+        return embedding
+    }
+
+    /// The embedding of the prompt, then of each decode token, through one cache.
+    private static func run(_ embedding: Qwen4ExpNGramEmbedding) -> [MLXArray] {
+        let cache = ArraysCache(size: Qwen4ExpPLECacheSlot.count)
+        let prefill = embedding(MLXArray(prompt).reshaped(1, -1), cache: cache)
+        let decode = decodeTokens.map { embedding(MLXArray([$0]).reshaped(1, 1), cache: cache) }
+        let outputs = [prefill] + decode
+        eval(outputs)
+        return outputs
+    }
+
+    /// The packed weights of the head tables that the checkpoint helper splits from the shards
+    /// of process `rank` alone, with the window sizes of the process.
+    private static func tablesOfShards(of whole: Qwen4ExpNGramEmbedding, rank: Int) throws
+        -> [MLXArray]
+    {
+        let plan = try makePlan(whole)
+        let rows = plan.shardRows
+        let concatenation = concatenated(whole.tables.map(\.weight))
+        let padding = rows * shardCount - concatenation.dim(0)
+        let padded = concatenated([
+            concatenation,
+            MLXArray.zeros(
+                [padding] + concatenation.shape.dropFirst(),
+                dtype: concatenation.dtype),
+        ])
+        let shards = (0 ..< shardCount).map { padded[($0 * rows) ..< (($0 + 1) * rows)] }
+        let perProcess = shardCount / groupSize
+        let rankShards = Array(shards[(rank * perProcess) ..< ((rank + 1) * perProcess)])
+        return Qwen4ExpCheckpoint.splitRows(
+            rankShards, sizes: plan.windows(rank: rank).map(\.count))
+    }
+
+    @Test("a head of the tiny tables straddles the boundary of the two processes")
+    func aHeadStraddles() throws {
+        let plan = try Self.makePlan(Self.makeEmbedding())
+        let first = plan.windows(rank: 0)
+        let second = plan.windows(rank: 1)
+
+        #expect(zip(first, second).contains { $0.count > 0 && $1.count > 0 })
+    }
+
+    @Test(
+        "the kept rows of each process are the tables the checkpoint helper splits from its own shards",
+        arguments: [0, 1])
+    func keptRowsAreTheTablesOfTheShards(rank: Int) throws {
+        let whole = Self.makeEmbedding()
+        let expected = try Self.tablesOfShards(of: whole, rank: rank)
+
+        let kept = try Self.share(of: whole, rank: rank).tables.map(\.weight)
+
+        #expect(kept.map(\.shape) == expected.map(\.shape))
+        #expect(zip(kept, expected).allSatisfy { arrayEqual($0, $1).item(Bool.self) })
+    }
+
+    @Test(
+        "the lookups of the two processes sum to the whole embedding through a prefill and a decode"
+    )
+    func lookupsSumToTheWholeEmbedding() throws {
+        let whole = Self.makeEmbedding()
+        let expected = Self.run(whole)
+
+        let rankOutputs = try (0 ..< groupSize).map {
+            Self.run(try Self.share(of: whole, rank: $0))
+        }
+        let sums = expected.indices.map { step in
+            rankOutputs.dropFirst().reduce(rankOutputs[0][step]) { $0 + $1[step] }
+        }
+
+        #expect(zip(sums, expected).allSatisfy { arrayEqual($0, $1).item(Bool.self) })
+    }
+}
