@@ -148,8 +148,12 @@ final class Qwen4ExpGatedDeltaNet: Module {
     ///   - x: the block input, `[B, S, hiddenSize]`.
     ///   - mask: `[B, S]`, true at real tokens, or `nil` when no row is padded.
     ///   - cache: the layer cache, which this call advances by `S`, or `nil`.
+    ///   - keepsSnapshots: whether the call is a speculative verify that keeps the state after
+    ///     each token, so that a rollback rewinds `cache` (a `MambaCache`) in place.
     /// - Returns: `[B, S, hiddenSize]`.
-    func callAsFunction(_ x: MLXArray, mask: MLXArray?, cache: ArraysCache?) -> MLXArray {
+    func callAsFunction(
+        _ x: MLXArray, mask: MLXArray?, cache: ArraysCache?, keepsSnapshots: Bool = false
+    ) -> MLXArray {
         let batch = x.dim(0)
         let tokens = x.dim(1)
         var qkv = inProjQKV(x)
@@ -176,14 +180,39 @@ final class Qwen4ExpGatedDeltaNet: Module {
             key: parts[1].reshaped(batch, tokens, keyHeads, keyHeadDim), dtype: x.dtype)
         let v = parts[2].reshaped(batch, tokens, valueHeads, valueHeadDim)
 
-        let (out, state) = gatedDeltaUpdate(
-            q: q, k: k, v: v, a: a, b: b, aLog: aLog, dtBias: dtBias,
-            state: cache?[Self.recurrentStateSlot], mask: mask, useKernel: !training)
+        let (out, state, snapshots) = deltaRule(
+            q: q, k: k, v: v, a: a, b: b, state: cache?[Self.recurrentStateSlot], mask: mask,
+            convWindow: keepsSnapshots ? convInput : nil)
         if let cache {
             cache[Self.recurrentStateSlot] = state
+            if let snapshots {
+                guard let cache = cache as? MambaCache else {
+                    preconditionFailure("a verify that keeps snapshots runs over a MambaCache")
+                }
+                cache.saveSpeculativeSnapshots(snapshots)
+            }
             cache.advance(tokens)
         }
         return outProj(norm(out, gate: z).reshaped(batch, tokens, -1))
+    }
+
+    /// The gated delta rule over the tokens of a call: with a conv window, one token at a time
+    /// with the snapshot slots of a speculative verify (the state after each token), else in
+    /// one update.
+    private func deltaRule(
+        q: MLXArray, k: MLXArray, v: MLXArray, a: MLXArray, b: MLXArray, state: MLXArray?,
+        mask: MLXArray?, convWindow: MLXArray?
+    ) -> (output: MLXArray, state: MLXArray, snapshots: GatedDeltaDecodeKernel.Snapshots?) {
+        guard let convWindow else {
+            let (output, state) = gatedDeltaUpdate(
+                q: q, k: k, v: v, a: a, b: b, aLog: aLog, dtBias: dtBias, state: state,
+                mask: mask, useKernel: !training)
+            return (output, state, nil)
+        }
+        let verify = GatedDeltaDecodeKernel.Snapshots.gatedDeltaUpdate(
+            q: q, k: k, v: v, a: a, b: b, aLog: aLog, dtBias: dtBias, state: state, mask: mask,
+            useKernel: !training, convWindow: convWindow)
+        return (verify.output, verify.state, verify.snapshots)
     }
 }
 
@@ -295,8 +324,8 @@ final class Qwen4ExpDecoderLayer: Module {
     func makeCache() -> KVCache {
         switch kind {
         case .linearAttention:
-            ArraysCache(
-                size: ple == nil
+            MambaCache(
+                slotCount: ple == nil
                     ? Qwen4ExpGatedDeltaNet.cacheSlotCount : Qwen4ExpPLECacheSlot.count)
         case .fullAttention:
             Qwen4ExpAttention.makeCache()
@@ -312,21 +341,33 @@ final class Qwen4ExpDecoderLayer: Module {
     ///     `nil` when no row is padded.
     ///   - cache: the layer cache, or `nil`.
     ///   - ids: the token ids, `[B, S]`, for the PLE.
+    ///   - keepsSnapshots: whether the call is a speculative verify whose rejected tokens a
+    ///     rollback rewinds in place: a linear layer then keeps the state of its gated delta net
+    ///     and of its PLE slots after each token.
     /// - Returns: the streams, of the shape of `hyper`.
     func callAsFunction(
         _ hyper: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, convMask: MLXArray?,
-        cache: KVCache?, ids: MLXArray
+        cache: KVCache?, ids: MLXArray, keepsSnapshots: Bool = false
     ) -> MLXArray {
         var h = hyper
+        // One verify token keeps no slot: no rollback rejects the bonus token of a round.
+        let keepsSnapshots =
+            keepsSnapshots && cache != nil && hyper.dim(1) > GatedDeltaDecodeKernel.decodeTokens
         // The PLE reads the cache lengths before the gated delta net advances the cache.
         if let ple {
-            h = h + ple(h, ids: ids, cache: cache as? ArraysCache, mask: convMask)
+            h =
+                h
+                + ple(
+                    h, ids: ids, cache: cache as? ArraysCache, mask: convMask,
+                    keepsSnapshots: keepsSnapshots)
         }
 
         let (attentionInput, attentionInject) = attnHyperConnection.mixedWithInject(h)
         let mixed: MLXArray
         if let linearAttn {
-            mixed = linearAttn(attentionInput, mask: convMask, cache: cache as? ArraysCache)
+            mixed = linearAttn(
+                attentionInput, mask: convMask, cache: cache as? ArraysCache,
+                keepsSnapshots: keepsSnapshots)
         } else if let selfAttn {
             mixed = selfAttn(attentionInput, mask: mask, cache: cache as? CacheList)
         } else {
@@ -380,8 +421,12 @@ public final class Qwen4ExpModelInner: Module {
     /// - Parameters:
     ///   - ids: the token ids, `[B, S]`.
     ///   - cache: the cache of each layer, or `nil`.
+    ///   - keepsSnapshots: whether the call is a speculative verify whose rejected tokens a
+    ///     rollback rewinds in place.
     /// - Returns: `[B, S, streamCount * hiddenSize]`.
-    func hyperStreams(_ ids: MLXArray, cache: [KVCache]?) -> MLXArray {
+    func hyperStreams(_ ids: MLXArray, cache: [KVCache]?, keepsSnapshots: Bool = false)
+        -> MLXArray
+    {
         let embedded = embedTokens(ids)
         let attentionCache = firstAttentionLayer.flatMap {
             (cache?[$0] as? CacheList)?[Qwen4ExpAttentionCacheChild.attention]
@@ -392,7 +437,9 @@ public final class Qwen4ExpModelInner: Module {
         }
         var hyper = tiled(embedded, repetitions: [1, 1, streamCount])
         for (index, layer) in layers.enumerated() {
-            hyper = layer(hyper, mask: mask, convMask: convMask, cache: cache?[index], ids: ids)
+            hyper = layer(
+                hyper, mask: mask, convMask: convMask, cache: cache?[index], ids: ids,
+                keepsSnapshots: keepsSnapshots)
         }
         return hyper
     }
@@ -451,15 +498,22 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
     }
 
     /// The logits of `input` and, when `state` asks for the drafter state, the pre-mixer
-    /// hyper streams under `mtpLastHiddenStatesKey`.
+    /// hyper streams under `mtpLastHiddenStatesKey`. A verify that asks for the snapshot slots
+    /// (`mtpVerifyKeepsSnapshotsKey`) keeps the state of each linear layer after each token, so
+    /// that `rewindSpeculativePromptCache(_:numTokens:)` rewinds its rejected drafts in place.
     public func callAsFunction(
         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
     ) -> LMOutput {
-        let streams = model.hyperStreams(input.tokens, cache: cache)
+        let emitsDrafterState = state?[mtpEmitFlagKey] ?? false
+        let streams = model.hyperStreams(
+            input.tokens, cache: cache,
+            keepsSnapshots: emitsDrafterState && (state?[mtpVerifyKeepsSnapshotsKey] ?? false))
         let logits = logits(ofStreams: streams)
-        guard state?[mtpEmitFlagKey] ?? false else { return LMOutput(logits: logits) }
+        guard emitsDrafterState else { return LMOutput(logits: logits) }
         var emitted = state ?? LMOutput.State()
         emitted[mtpLastHiddenStatesKey] = streams
+        // The MTP head keeps a cache of its own and reads no target K/V: the target shares none.
+        emitted[mtpSharedKVSourceIndicesKey] = [:]
         return LMOutput(logits: logits, state: emitted)
     }
 
@@ -505,6 +559,12 @@ extension Qwen4ExpModel: Qwen4ExpMTPTarget {
             hiddenSize: text.hiddenSize, streamCount: text.hyperConnectionCount,
             vocabularySize: text.vocabularySize)
     }
+}
+
+extension Qwen4ExpModel: SpeculativeCacheRewindModel {
+    /// The drafts of the longest verify whose rejected tokens the model rewinds in place: the
+    /// rewind depth of the Qwen 3.5 hybrid targets, which the MTP drafter's block size follows.
+    public var maximumNativeTargetCacheRewind: Int { GatedDeltaDecodeKernel.mostRewoundTokens }
 }
 
 extension Qwen4ExpModel: LoRAModel {
