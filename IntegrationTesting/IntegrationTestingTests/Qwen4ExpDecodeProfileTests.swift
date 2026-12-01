@@ -113,6 +113,8 @@ struct Qwen4ExpDecodeProfileTests {
         }
         eval(model)
         try model.prepare()
+        // Inference mode, as the model factory leaves a loaded model.
+        model.train(false)
         return model
     }
 

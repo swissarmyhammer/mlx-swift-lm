@@ -315,24 +315,43 @@ public final class Qwen4ExpNGramEmbedding: Module {
         _ ids: MLXArray, cache: ArraysCache?, keepsSnapshots: Bool = false,
         after hidden: MLXArray? = nil
     ) -> MLXArray {
-        let eos = MLXArray(Int32(hasher.configuration.eosTokenId)).asType(ids.dtype)
-        let context = cache?[Qwen4ExpPLECacheSlot.ngramContext].map { $0 ^ eos }
-        let history = hasher.history(ids: ids, context: context)
+        let step = embedding(
+            ids, storedContext: cache?[Qwen4ExpPLECacheSlot.ngramContext],
+            lengths: cache?.currentLengths, after: hidden)
         if let cache {
-            let contextLength = hasher.configuration.contextLength
-            cache[Qwen4ExpPLECacheSlot.ngramContext] =
-                Qwen4ExpPLELayer.keepLast(
-                    history, count: contextLength, lengths: cache.currentLengths) ^ eos
+            cache[Qwen4ExpPLECacheSlot.ngramContext] = step.storedContext
             if keepsSnapshots {
                 Qwen4ExpPLELayer.saveVerifyWindow(
-                    history ^ eos, of: cache, slot: Qwen4ExpPLECacheSlot.ngramContext,
-                    stateRows: contextLength)
+                    step.storedHistory, of: cache, slot: Qwen4ExpPLECacheSlot.ngramContext,
+                    stateRows: hasher.configuration.contextLength)
             }
         }
+        return step.embedding
+    }
+
+    /// The embedding of the n-grams that end at each token of `ids`, with the n-gram context
+    /// passed in and out, so that a compiled trace can run it.
+    ///
+    /// - Parameters:
+    ///   - ids: the new token ids, `[B, S]`.
+    ///   - storedContext: the ``Qwen4ExpPLECacheSlot/ngramContext`` slot before the call, each
+    ///     token XOR the EOS id, or `nil` for no context yet.
+    ///   - lengths: the real new tokens of each row of a right-padded batch, or `nil`.
+    ///   - hidden: the input of the layer, which orders the all-sum of a tensor-parallel
+    ///     lookup; see ``callAsFunction(_:cache:keepsSnapshots:after:)``.
+    /// - Returns: the embedding `[B, S, embeddingDimensions]`, the slot after the call, and the
+    ///   whole history in the form of the slot, the window of a verify.
+    func embedding(
+        _ ids: MLXArray, storedContext: MLXArray?, lengths: MLXArray?, after hidden: MLXArray?
+    ) -> (embedding: MLXArray, storedContext: MLXArray, storedHistory: MLXArray) {
+        let eos = MLXArray(Int32(hasher.configuration.eosTokenId)).asType(ids.dtype)
+        let history = hasher.history(ids: ids, context: storedContext.map { $0 ^ eos })
+        let context = Qwen4ExpPLELayer.keepLast(
+            history, count: hasher.configuration.contextLength, lengths: lengths)
         let embedding = lookup(rows: hasher.rows(history: history))
-        guard let group else { return embedding }
+        guard let group else { return (embedding, context ^ eos, history ^ eos) }
         let ordered = hidden.map { depends(input: embedding, dependencies: [$0]) } ?? embedding
-        return MLXDistributed.allSum(ordered, group: group)
+        return (MLXDistributed.allSum(ordered, group: group), context ^ eos, history ^ eos)
     }
 
     /// Gathers one row of each head table.
@@ -478,10 +497,45 @@ public final class Qwen4ExpPLELayer: Module {
         _ hidden: MLXArray, ids: MLXArray, cache: ArraysCache?, mask: MLXArray?,
         keepsSnapshots: Bool = false
     ) -> MLXArray {
+        let step = forward(
+            hidden, ids: ids, convState: cache?[Qwen4ExpPLECacheSlot.convState],
+            ngramContext: cache?[Qwen4ExpPLECacheSlot.ngramContext], mask: mask,
+            lengths: cache?.currentLengths)
+        if let cache {
+            cache[Qwen4ExpPLECacheSlot.convState] = step.convState
+            cache[Qwen4ExpPLECacheSlot.ngramContext] = step.ngramContext
+            if keepsSnapshots {
+                Self.saveVerifyWindow(
+                    step.ngramWindow, of: cache, slot: Qwen4ExpPLECacheSlot.ngramContext,
+                    stateRows: pleEmbedding.hasher.configuration.contextLength)
+                Self.saveVerifyWindow(
+                    step.convWindow, of: cache, slot: Qwen4ExpPLECacheSlot.convState,
+                    stateRows: convStateLength)
+            }
+        }
+        return step.update
+    }
+
+    /// The PLE update with its two slots passed in and out, so that a compiled trace can run
+    /// it.
+    ///
+    /// - Parameters:
+    ///   - hidden: the hyper-connection streams, `[B, S, streamCount * hiddenSize]`.
+    ///   - ids: the token ids, `[B, S]`.
+    ///   - convState: the ``Qwen4ExpPLECacheSlot/convState`` slot, or `nil` for zeros.
+    ///   - ngramContext: the ``Qwen4ExpPLECacheSlot/ngramContext`` slot, or `nil` for none.
+    ///   - mask: `[B, S]`, true at real tokens; padding reads as EOS and adds nothing.
+    ///   - lengths: the real new tokens of each row of a right-padded batch, or `nil`.
+    /// - Returns: the update and the slots after the call.
+    func forward(
+        _ hidden: MLXArray, ids: MLXArray, convState: MLXArray?, ngramContext: MLXArray?,
+        mask: MLXArray?, lengths: MLXArray?
+    ) -> Qwen4ExpPLEStep {
         let eos = MLXArray(Int32(pleEmbedding.hasher.configuration.eosTokenId)).asType(ids.dtype)
         let maskedIds = mask.map { MLX.where($0, ids, eos) } ?? ids
-        let embedding = pleEmbedding(
-            maskedIds, cache: cache, keepsSnapshots: keepsSnapshots, after: hidden)
+        let lookup = pleEmbedding.embedding(
+            maskedIds, storedContext: ngramContext, lengths: lengths, after: hidden)
+        let embedding = lookup.embedding
 
         let key = normKey(keyProj(embedding)).splitStreams(streamCount)
         let value = valueProj(embedding)
@@ -494,25 +548,19 @@ public final class Qwen4ExpPLELayer: Module {
         if let mask {
             gated = MLX.where(mask[.ellipsis, .newAxis], gated, MLXArray.zeros(like: gated))
         }
-        return gated + shortConv(normConv(gated), cache: cache, keepsSnapshots: keepsSnapshots)
-    }
-
-    /// The dilated depthwise conv of `x` after the cached state, through SiLU.
-    private func shortConv(_ x: MLXArray, cache: ArraysCache?, keepsSnapshots: Bool) -> MLXArray {
-        let state =
-            cache?[Qwen4ExpPLECacheSlot.convState]
-            ?? MLXArray.zeros([x.dim(0), convStateLength, x.dim(-1)], dtype: x.dtype)
-        let full = concatenated([state, x], axis: 1)
-        if let cache {
-            cache[Qwen4ExpPLECacheSlot.convState] = Self.keepLast(
-                full, count: convStateLength, lengths: cache.currentLengths)
-            if keepsSnapshots {
-                Self.saveVerifyWindow(
-                    full, of: cache, slot: Qwen4ExpPLECacheSlot.convState,
-                    stateRows: convStateLength)
-            }
-        }
-        return silu(conv1d(full))
+        let normed = normConv(gated)
+        let window = concatenated(
+            [
+                convState
+                    ?? MLXArray.zeros(
+                        [normed.dim(0), convStateLength, normed.dim(-1)], dtype: normed.dtype),
+                normed,
+            ], axis: 1)
+        return Qwen4ExpPLEStep(
+            update: gated + silu(conv1d(window)),
+            convState: Self.keepLast(window, count: convStateLength, lengths: lengths),
+            ngramContext: lookup.storedContext, convWindow: window,
+            ngramWindow: lookup.storedHistory)
     }
 
     /// Records the input window of a PLE slot over a speculative verify pass, so that a rollback
@@ -553,6 +601,21 @@ public final class Qwen4ExpPLELayer: Module {
         }
         return takeAlong(x, positions, axis: 1)
     }
+}
+
+/// What one call of a `qwen4_exp` PLE layer gives: the update of the streams, its two cache
+/// slots after the call, and the input windows of the slots that a verify keeps for a rollback.
+struct Qwen4ExpPLEStep {
+    /// The update the caller adds to the streams, `[B, S, streamCount * hiddenSize]`.
+    let update: MLXArray
+    /// The ``Qwen4ExpPLECacheSlot/convState`` slot after the call.
+    let convState: MLXArray
+    /// The ``Qwen4ExpPLECacheSlot/ngramContext`` slot after the call.
+    let ngramContext: MLXArray
+    /// The conv state before the call, then the conv input of each token.
+    let convWindow: MLXArray
+    /// The n-gram context before the call, then each token, in the form of the slot.
+    let ngramWindow: MLXArray
 }
 
 /// The integer math of the `qwen4_exp` n-gram hash constants.
