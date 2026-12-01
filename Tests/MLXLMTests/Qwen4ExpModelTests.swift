@@ -3,6 +3,7 @@
 import Foundation
 import MLX
 import MLXLMTestSupport
+import MLXNN
 import Testing
 
 @testable import MLXLLM
@@ -150,5 +151,138 @@ struct Qwen4ExpModelTests {
         #expect(
             caches.compactMap { ($0 as? ArraysCache)?.slotCount }
                 == [Qwen4ExpPLECacheSlot.count, Qwen4ExpGatedDeltaNet.cacheSlotCount])
+    }
+}
+
+/// `nextTokenLogits` of the `qwen4_exp` model: it projects only the last 64-row-aligned tile of
+/// a prompt tail through the LM head, which keeps the bits of the last row of the full
+/// projection, and every row when the call emits the drafter state.
+extension Qwen4ExpModelTests {
+    /// The tokens of the prompt the cache holds before each tail.
+    private static let promptLength = 8
+
+    /// The tail lengths: one token, the 33 rows that no trim drops, one tile past them, and a
+    /// tail of many tiles.
+    private static let tailLengths = [1, 33, 97, 600]
+
+    /// The tail of many tiles, whose projection the trim shortens.
+    private static let longTailLength = 600
+
+    /// The seed of the weights of the quantized bfloat16 build.
+    private static let weightSeed: UInt64 = 20_261_204
+
+    /// The seed of the prompt and of each tail.
+    private static let tokenSeed: UInt64 = 20_261_205
+
+    /// The bits of the quantized bfloat16 build.
+    private static let quantizedBits = 4
+
+    /// The group size of the quantized bfloat16 build.
+    private static let quantizedGroupSize = 32
+
+    /// The two builds whose last row the trim must keep bit for bit: the tiny checkpoint, which
+    /// computes in float32, and the tiny configuration on seeded bfloat16 weights quantized to
+    /// 4 bits.
+    enum Build: String, CaseIterable, Sendable {
+        case tinyCheckpoint
+        case quantizedBFloat16
+    }
+
+    /// The model of `build`, in inference mode.
+    private static func model(_ build: Build) async throws -> Qwen4ExpModel {
+        switch build {
+        case .tinyCheckpoint: try await Qwen4ExpTinyFixture.loadModel()
+        case .quantizedBFloat16: try quantizedBFloat16Model()
+        }
+    }
+
+    /// The tiny configuration on seeded bfloat16 weights, each projection whose input fills
+    /// groups of ``quantizedGroupSize`` quantized to ``quantizedBits`` bits, prepared as the
+    /// loader prepares a model.
+    private static func quantizedBFloat16Model() throws -> Qwen4ExpModel {
+        let configuration = try Qwen4ExpTinyFixture.configuration()
+        let model = withRandomState(MLXRandom.RandomState(seed: weightSeed)) {
+            Qwen4ExpModel(configuration)
+        }
+        model.update(parameters: model.parameters().mapValues { $0.asType(.bfloat16) })
+        quantize(model: model, groupSize: quantizedGroupSize, bits: quantizedBits) { _, module in
+            let weight = module.parameters().flattened().first { $0.0 == "weight" }?.1
+            return weight.map { $0.dim(-1) % quantizedGroupSize == 0 } ?? false
+        }
+        try model.prepare()
+        model.train(false)
+        eval(model)
+        return model
+    }
+
+    /// The seeded tokens of a call, `[1, count]`, drawn with the key `tokenSeed + salt`.
+    private static func tokens(_ count: Int, of model: Qwen4ExpModel, salt: Int) -> MLXArray {
+        MLXRandom.randInt(
+            low: 0, high: model.vocabularySize, [1, count],
+            key: MLXRandom.key(tokenSeed + UInt64(salt)))
+    }
+
+    /// The output of `call` over a tail of `tailLength` tokens after the prompt, in a new cache.
+    private static func tailOutput(
+        _ model: Qwen4ExpModel, tailLength: Int, state: LMOutput.State?,
+        call: (LMInput.Text, [KVCache], LMOutput.State?) -> LMOutput
+    ) throws -> LMOutput {
+        let cache = try model.newCache(parameters: nil)
+        let prompt = LMInput.Text(tokens: tokens(promptLength, of: model, salt: 0))
+        eval(model(prompt, cache: cache, state: nil).logits)
+        let output = call(
+            LMInput.Text(tokens: tokens(tailLength, of: model, salt: tailLength)), cache, state)
+        eval(output.logits)
+        return output
+    }
+
+    /// The last logits row, `[1, 1, vocabulary]`.
+    private static func lastRow(_ logits: MLXArray) -> MLXArray {
+        logits[0..., (-1)..., 0...]
+    }
+
+    @Test(
+        "nextTokenLogits keeps the bits of the full projection's last row",
+        arguments: Build.allCases, tailLengths)
+    func nextTokenLogitsKeepsTheLastRowOfTheFullProjection(build: Build, tailLength: Int)
+        async throws
+    {
+        let model = try await Self.model(build)
+
+        let trimmed = try Self.tailOutput(model, tailLength: tailLength, state: nil) {
+            model.nextTokenLogits($0, cache: $1, state: $2)
+        }
+        let full = try Self.tailOutput(model, tailLength: tailLength, state: nil) {
+            model($0, cache: $1, state: $2)
+        }
+
+        #expect(
+            BitwiseComparison.mismatchCount(Self.lastRow(trimmed.logits), Self.lastRow(full.logits))
+                == 0)
+    }
+
+    @Test("nextTokenLogits trims the rows it projects")
+    func nextTokenLogitsTrimsTheRowsItProjects() throws {
+        let model = try Self.quantizedBFloat16Model()
+        let merged = MLXArray.zeros(
+            [1, Self.longTailLength, model.configuration.textConfiguration.hiddenSize],
+            dtype: .bfloat16)
+
+        #expect(model.lastTokenProjectionInput(merged).dim(1) < Self.longTailLength)
+    }
+
+    @Test("with drafter state every row projects")
+    func withDrafterStateEveryRowProjects() throws {
+        let model = try Self.quantizedBFloat16Model()
+        var state = LMOutput.State()
+        state[mtpEmitFlagKey] = true
+
+        let output = try Self.tailOutput(model, tailLength: Self.longTailLength, state: state) {
+            model.nextTokenLogits($0, cache: $1, state: $2)
+        }
+
+        let streams = try #require(output.state?[mtpLastHiddenStatesKey])
+        #expect(output.logits.dim(1) == Self.longTailLength)
+        #expect(streams.dim(1) == Self.longTailLength)
     }
 }
