@@ -128,6 +128,17 @@ package struct MTPSpeculation {
                     of: speculation.drafter, on: model)
             }
         }
+        if fallback == nil,
+            let iterator = try ClusterDecodeTokenIterator.make(
+                input: input, model: model,
+                cacheStorage: {
+                    KVCacheStorage(
+                        try cache ?? model.newCache(parameters: parameters),
+                        plan: try parameters.kvCachePlan())
+                }, parameters: parameters, components: components)
+        {
+            return iterator
+        }
         var iterator = try TokenIterator(
             input: input, model: model, cache: cache, state: state, parameters: parameters,
             components: components)

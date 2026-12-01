@@ -72,10 +72,7 @@ struct ClusterLanguageModelTests {
             prompt, context: fixture.makeClusteredModelContext(worker: worker),
             parameters: parameters)
 
-        let forwardLengths = worker.requests.compactMap { request -> Int? in
-            guard case .forward(let tokens, _, _) = request.op else { return nil }
-            return tokens.count
-        }
+        let forwardLengths = worker.requests.compactMap { $0.op.fedTokens?.count }
         #expect(forwardLengths.allSatisfy { $0 <= RemoteModelProtocol.maximumChunkTokenCount })
         #expect(forwardLengths.prefix(4).reduce(0, +) == prompt.count)
         #expect(clustered.tokens == local.tokens)
@@ -100,10 +97,7 @@ struct ClusterLanguageModelTests {
                 input: input, cache: nil, parameters: parameters,
                 context: fixture.makeClusteredModelContext(worker: worker)))
 
-        let forwards = worker.requests.compactMap { request -> [Int]? in
-            guard case .forward(let tokens, _, _) = request.op else { return nil }
-            return tokens.map(Int.init)
-        }
+        let forwards = worker.requests.compactMap { $0.op.fedTokens?.map(Int.init) }
         #expect(forwards.allSatisfy { !$0.isEmpty })
         #expect(Array(forwards.joined().prefix(prompt.count)) == prompt)
         #expect(clustered.tokens == local.tokens)
@@ -230,8 +224,7 @@ struct ClusterLanguageModelTests {
         _ = try await Self.decode(Self.prompt, context: context)
 
         let ops = worker.requests.map(\.op)
-        let firstForward = try #require(
-            ops.firstIndex { if case .forward = $0 { true } else { false } })
+        let firstForward = try #require(ops.firstIndex { $0.fedTokens != nil })
         #expect(ops.filter { $0 == .begin }.count == 2)
         #expect(ops.filter { $0 == .end }.count == 1)
         #expect(ops[..<firstForward].contains(.begin))
@@ -629,5 +622,20 @@ private final class SlidingWindowCacheModel: Module, LanguageModel {
 
     func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
         [RotatingKVCache(maxSize: Self.window)]
+    }
+}
+
+extension RemoteModelOp {
+
+    /// The tokens the op feeds first: those of a forward, or of the first step of a decode;
+    /// nil for an op that feeds none.
+    fileprivate var fedTokens: [Int32]? {
+        switch self {
+        case .forward(let tokens, _, _): tokens
+        case .decode(let step): step.tokens
+        case .describe, .begin, .end, .newCache, .trim, .copy, .reset, .release, .speculate,
+            .quantize:
+            nil
+        }
     }
 }

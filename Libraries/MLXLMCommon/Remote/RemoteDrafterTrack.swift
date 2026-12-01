@@ -60,6 +60,14 @@ struct RemoteDrafting {
 /// positions are known, and a longer trim starts it cold at the next forward, as a local
 /// generation cold-starts a drafter whose continuation the cache left behind.
 ///
+/// A plain forward feeds the drafter on demand: the track keeps the tokens of the forward and
+/// their target hidden rows, and runs no drafter. The first round that drafts catches the
+/// drafter up over the kept tokens in one append, which builds the state the appends of each
+/// forward would have built, so a session that never speculates runs no drafter on its decode,
+/// and one that speculates after a plain stretch drafts as if the drafter had followed it. The
+/// track keeps at most ``feedDeferralLimit`` tokens, and catches the drafter up at that limit,
+/// so a long plain stretch holds the hidden rows of a bounded number of positions.
+///
 /// Each entry of the drafter pairs a token with the target hidden row of the position before
 /// it, as ``ResumableMTPDrafterModel/appendDrafterState(target:tokens:targetHidden:positionDeltas:state:sampler:)``
 /// takes them.
@@ -75,6 +83,11 @@ struct RemoteDrafterTrack {
         /// The drafter holds an entry for each token of the cache from the first it holds, and
         /// `boundary` is the target hidden row of the last position of the cache.
         case aligned(boundary: MLXArray)
+
+        /// The cache holds tokens of plain forwards the drafter has yet to take: the drafter
+        /// stands as ``aligned(boundary:)`` stood before them, or starts cold, as the feed
+        /// records.
+        case deferred(DeferredDrafterFeed)
 
         /// The drafter holds one entry more than ``aligned(boundary:)``: the entry of the
         /// token of a round, which the cache does not hold yet, and the tentative entries of
@@ -95,24 +108,45 @@ struct RemoteDrafterTrack {
     /// Where the state stands.
     private var phase = Phase.cold
 
+    /// The most tokens of plain forwards the track keeps for the drafter before it catches the
+    /// drafter up.
+    let feedDeferralLimit: Int
+
+    /// The chunks of ``RemoteModelProtocol/maximumChunkTokenCount`` tokens whose hidden rows a
+    /// track keeps for the drafter by default.
+    private static let defaultDeferredChunkCount = 4
+
+    /// The tokens of plain forwards a track keeps for the drafter by default: four chunks, whose
+    /// hidden rows hold 80 MiB for a qwen4_exp row of 10240 bfloat16 values.
+    static let defaultFeedDeferralLimit =
+        defaultDeferredChunkCount * RemoteModelProtocol.maximumChunkTokenCount
+
     /// Makes the track of an empty cache.
     ///
-    /// - Parameter drafting: The drafting of the executor.
-    init(drafting: RemoteDrafting) {
+    /// - Parameters:
+    ///   - drafting: The drafting of the executor.
+    ///   - feedDeferralLimit: The most tokens of plain forwards the track keeps for the drafter
+    ///     before it catches the drafter up.
+    init(drafting: RemoteDrafting, feedDeferralLimit: Int = defaultFeedDeferralLimit) {
         self.drafting = drafting
+        self.feedDeferralLimit = feedDeferralLimit
         self.state = drafting.drafter.makeState(parameters: nil)
     }
 
     /// The cache position of the first entry of the drafter state: zero while the drafter has
     /// followed the cache since its first position, and the position of the last cold start
-    /// otherwise.
+    /// otherwise, a cold start the drafter has yet to take included.
     var startPosition: Int {
-        state.cacheStartPosition
+        guard case .deferred(let feed) = phase, let position = feed.coldStartPosition else {
+            return state.cacheStartPosition
+        }
+        return position
     }
 
-    /// The bytes the drafter state holds.
+    /// The bytes the drafter state holds, and the hidden rows the track keeps for it.
     var residentByteCount: Int {
         state.cache.reduce(0) { $0 + $1.residentByteCount }
+            + phaseArrays.reduce(0) { $0 + $1.nbytes }
     }
 
     /// Every array the track holds, which the op that changed them evaluates: the drafter
@@ -126,6 +160,7 @@ struct RemoteDrafterTrack {
         switch phase {
         case .cold: []
         case .aligned(let boundary), .primed(let boundary): [boundary]
+        case .deferred(let feed): feed.rows
         case .verifying(let verify): [verify.previousBoundary, verify.hidden, verify.drafts]
         }
     }
@@ -152,7 +187,9 @@ struct RemoteDrafterTrack {
 
     // MARK: - The ops of the handle
 
-    /// Takes a forward of `tokens` at `position` that is no verify, with its hidden rows.
+    /// Takes a forward of `tokens` at `position` that is no verify, with its hidden rows, and
+    /// keeps them for the drafter: the drafter takes them at the next round that drafts, or
+    /// once the track keeps ``feedDeferralLimit`` tokens.
     ///
     /// - Parameters:
     ///   - tokens: The tokens of the forward.
@@ -163,15 +200,22 @@ struct RemoteDrafterTrack {
         guard let hidden, hidden.dim(1) >= tokens.count, !tokens.isEmpty else {
             return becomeCold("the target emitted no hidden row for each token of a forward")
         }
-        let last = hidden[0..., (tokens.count - 1) ..< tokens.count, 0...]
-        guard case .aligned(let boundary) = phase else {
+        let rows = hidden[0..., ..<tokens.count, 0...]
+        let feed: DeferredDrafterFeed
+        switch phase {
+        case .aligned(let boundary):
+            feed = DeferredDrafterFeed(following: boundary, tokens: tokens, rows: rows)
+        case .deferred(var kept):
+            kept.append(tokens, rows: rows)
+            feed = kept
+        case .cold, .primed, .verifying:
             // The first token's entry needs the hidden row before it, which no forward left.
-            state = coldState(at: position)
-            phase = .aligned(boundary: last)
-            return append(Array(tokens.dropFirst()), hidden: hidden)
+            feed = DeferredDrafterFeed(coldAt: position, tokens: tokens, rows: rows)
         }
-        phase = .aligned(boundary: last)
-        append(tokens, hidden: concatenated([boundary, hidden], axis: 1))
+        phase = .deferred(feed)
+        if feed.tokens.count >= feedDeferralLimit {
+            catchUp()
+        }
     }
 
     /// Takes a trim of `count` positions of the cache.
@@ -180,6 +224,10 @@ struct RemoteDrafterTrack {
     mutating func didTrim(_ count: Int) {
         guard count > 0 else { return }
         unprime()
+        if case .deferred(var feed) = phase {
+            phase = feed.removeLast(count) ? .deferred(feed) : .cold
+            return
+        }
         guard case .verifying(let verify) = phase else {
             phase = .cold
             return
@@ -258,7 +306,9 @@ struct RemoteDrafterTrack {
             return commit(verify, accepted: verify.drafts.dim(1) - rejectedCount, final: column)
         }
         didTrim(rejectedCount)
-        guard drafts, case .aligned(let boundary) = phase else { return }
+        guard drafts else { return }
+        catchUp()
+        guard case .aligned(let boundary) = phase else { return }
         guard
             drafting.drafter.appendDrafterState(
                 target: drafting.target, tokens: column, targetHidden: boundary,
@@ -320,6 +370,19 @@ struct RemoteDrafterTrack {
         append(keptDrafts, hidden: verify.hidden)
     }
 
+    /// Adds an entry for each token the track kept for the drafter, after a cold start when the
+    /// kept feed starts cold: the state then stands ``Phase/aligned(boundary:)``. Changes nothing
+    /// in another phase.
+    private mutating func catchUp() {
+        guard case .deferred(let feed) = phase else { return }
+        if let position = feed.coldStartPosition {
+            state = coldState(at: position)
+        }
+        let rows = feed.joinedRows
+        phase = .aligned(boundary: rows[0..., (-1)..., 0...])
+        append(feed.tokens, hidden: rows)
+    }
+
     /// Adds an entry for each of `tokens`, the entry of `tokens[i]` from the hidden row `i` of
     /// `hidden`. Adds nothing for no tokens.
     private mutating func append(_ tokens: [Int32], hidden: MLXArray) {
@@ -365,4 +428,80 @@ private struct RemoteVerify {
 
     /// The positions the verify fed: the round's token and the drafts.
     var positions: Int { drafts.dim(1) + 1 }
+}
+
+/// The tokens of plain forwards the drafter has yet to take, each with the target hidden row of
+/// the position before it, and the row of the last position of the cache.
+///
+/// The rows hold one row more than the tokens: row `i` pairs with token `i`, and the last row is
+/// the boundary. A feed that follows an aligned drafter begins with the drafter's boundary and
+/// the tokens of the forward. A feed that starts cold has no row before the first token of its
+/// forward, so it begins with the second token, and the drafter restarts at
+/// ``coldStartPosition``.
+private struct DeferredDrafterFeed {
+
+    /// The cache position at which the drafter restarts before it takes the feed, or nil for a
+    /// feed that follows the entries the drafter holds.
+    let coldStartPosition: Int?
+
+    /// The tokens the drafter has yet to take.
+    private(set) var tokens: [Int32]
+
+    /// The hidden rows, in the order of their positions, as the forwards emitted them: one
+    /// array per forward, joined only when the drafter takes them.
+    private(set) var rows: [MLXArray]
+
+    /// A feed of the tokens of a forward after an aligned drafter.
+    ///
+    /// - Parameters:
+    ///   - boundary: The target hidden row of the position before the forward.
+    ///   - tokens: The tokens of the forward.
+    ///   - rows: The target hidden row of each token of the forward.
+    init(following boundary: MLXArray, tokens: [Int32], rows: MLXArray) {
+        self.coldStartPosition = nil
+        self.tokens = tokens
+        self.rows = [boundary, rows]
+    }
+
+    /// A feed of the tokens of a forward at `position`, which the drafter takes from a cold
+    /// start there.
+    ///
+    /// - Parameters:
+    ///   - position: The cache position of the first token of the forward.
+    ///   - tokens: The tokens of the forward.
+    ///   - rows: The target hidden row of each token of the forward.
+    init(coldAt position: Int, tokens: [Int32], rows: MLXArray) {
+        self.coldStartPosition = position
+        self.tokens = Array(tokens.dropFirst())
+        self.rows = [rows]
+    }
+
+    /// The rows joined into one array, shape `[1, tokens + 1, hidden]`.
+    var joinedRows: MLXArray {
+        rows.count == 1 ? rows[0] : concatenated(rows, axis: 1)
+    }
+
+    /// Adds the tokens of a forward after the last position of the feed.
+    ///
+    /// - Parameters:
+    ///   - newTokens: The tokens of the forward.
+    ///   - newRows: The target hidden row of each token of the forward.
+    mutating func append(_ newTokens: [Int32], rows newRows: MLXArray) {
+        tokens += newTokens
+        rows.append(newRows)
+    }
+
+    /// Drops the last `count` tokens, whose positions the cache dropped. The row of the new last
+    /// position is the row the first dropped token paired with.
+    ///
+    /// - Parameter count: The positions the cache dropped.
+    /// - Returns: `false`, leaving the feed unchanged, when the cache dropped a position the feed
+    ///   does not reach back to.
+    mutating func removeLast(_ count: Int) -> Bool {
+        guard count <= tokens.count else { return false }
+        let keptRowCount = tokens.count - count + 1
+        rows = [joinedRows[0..., ..<keptRowCount, 0...]]
+        tokens.removeLast(count)
+        return true
+    }
 }

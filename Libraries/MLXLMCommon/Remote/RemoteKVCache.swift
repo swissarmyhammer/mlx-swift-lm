@@ -226,6 +226,46 @@ public final class RemoteKVCache: KVCache {
         return (drafts, try logits.array())
     }
 
+    /// Runs `round`, which carries a sampler, on the worker: see
+    /// ``RemoteModelReply/verified(_:drafts:targetTokens:)``.
+    ///
+    /// - Parameter round: The round, of this cache, with a ``RemoteDraftRound/sampling``.
+    /// - Returns: The drafts of rank 0, and the target token rank 0 drew for each verified
+    ///   position: one more than the drafts.
+    /// - Throws: The ``ClusterModelError`` of the op, or
+    ///   ``ClusterModelError/unexpectedReply(op:reply:)`` for a reply of another op or of
+    ///   another count of target tokens.
+    func verify(_ round: RemoteDraftRound) throws -> (drafts: [Int32], targetTokens: [Int32]) {
+        let reply = try session.perform(.speculate(round))
+        guard case .verified(let status, let drafts, let targetTokens) = reply,
+            targetTokens.count == drafts.count + 1
+        else {
+            throw ClusterModelError.unexpectedReply(
+                op: "speculate", reply: String(describing: reply))
+        }
+        self.status = status
+        return (drafts, targetTokens)
+    }
+
+    /// Runs `step` on the worker: see ``RemoteModelOp/decode(_:)``.
+    ///
+    /// - Parameter step: The decode steps, of this cache.
+    /// - Returns: The token rank 0 sampled at each step. The caches hold each of them but the
+    ///   last.
+    /// - Throws: The ``ClusterModelError`` of the op, or
+    ///   ``ClusterModelError/unexpectedReply(op:reply:)`` for a reply of another op or of
+    ///   another count of tokens than ``RemoteDecodeStep/stepCount``.
+    func decode(_ step: RemoteDecodeStep) throws -> [Int32] {
+        let reply = try session.perform(.decode(step))
+        guard case .decoded(let status, let tokens) = reply, tokens.count == step.stepCount
+        else {
+            throw ClusterModelError.unexpectedReply(
+                op: "decode", reply: String(describing: reply))
+        }
+        self.status = status
+        return tokens
+    }
+
     // MARK: - What a layer would read
 
     /// Never called: the worker runs the attention.

@@ -14,14 +14,19 @@ import MLX
 ///
 /// | Word | Holds |
 /// |---|---|
-/// | 0 | The opcode: 1 describe, 2 begin, 3 end, 4 newCache, 5 forward, 6 trim, 7 copy, 8 reset, 9 release, 10 park, 11 speculate, 12 quantize. |
+/// | 0 | The opcode: 1 describe, 2 begin, 3 end, 4 newCache, 5 forward, 6 trim, 7 copy, 8 reset, 9 release, 10 park, 11 speculate, 12 quantize, 13 decode. |
 /// | 1 | The flags: bit 0 is the stop flag, which only ``RemoteModelOp/end`` raises; bits 1 and 2 hold the ``RemoteLogitsScope`` of a forward. |
-/// | 2 | The count: the tokens of a forward, the positions of a trim, the draft limit of a round, the bits of the quantization of a new cache (0 for none), else 0. |
+/// | 2 | The count: the tokens of a forward or of the first step of a decode, the positions of a trim, the draft limit of a round, the bits of the quantization of a new cache (0 for none), else 0. |
 /// | 3, 4 | ``RemoteModelRequest/sequence``, low half then high half. |
 /// | 5, 6 | ``RemoteModelRequest/requestID``, low half then high half. |
 /// | 7, 8 | The cache handle of the op, low half then high half, else 0. |
-/// | 9, 10 | The target handle of a copy, low half then high half, else 0. |
-/// | 11 ... | The tokens of a forward, then zeros, ``RemoteModelProtocol/maximumChunkTokenCount`` words. A round puts its token, its rejected drafts and the bits of its confidence floor in the first three. A new cache puts the group size, the compression start and the compatibility of its quantization in the first three. |
+/// | 9, 10 | The target handle of a copy, low half then high half; the step count of a decode in word 9; else 0. |
+/// | 11 ... | The tokens of a forward, then zeros, ``RemoteModelProtocol/maximumChunkTokenCount`` words. A round puts its token, its rejected drafts and the bits of its confidence floor in the first three, then 1 when it carries a sampler, and the sampler. A new cache puts the group size, the compression start and the compatibility of its quantization in the first three. A decode puts its sampler first, then its tokens. |
+///
+/// A sampler (``RemoteSampling``) takes ``samplingHeaderWordCount`` words: the bits of its
+/// temperature, of its nucleus, its top-k, the bits of its min-p, 1 when it has a seed, the seed
+/// low half then high half, the draw index low half then high half, and the count of its
+/// suppressed tokens; then the suppressed tokens.
 ///
 /// No opcode is 0, thus a buffer of zeros never decodes to an op.
 ///
@@ -46,15 +51,33 @@ public enum RemoteOpAnnouncement {
     private enum Opcode: Int32 {
         case describe = 1
         case begin, end, newCache, forward, trim, copy, reset, release, park, speculate, quantize
+        case decode
     }
 
     /// A word of an op payload, which stands at its raw value after the header.
     fileprivate protocol PayloadWord: RawRepresentable where RawValue == Int {}
 
-    /// The payload words of a ``RemoteDraftRound``, after the header.
-    private enum RoundWord: Int, PayloadWord {
-        case token, rejectedCount, minimumDraftProbability
+    /// The payload words of a ``RemoteDraftRound``, after the header. The sampler of a round
+    /// that carries one follows them.
+    private enum RoundWord: Int, PayloadWord, CaseIterable {
+        case token, rejectedCount, minimumDraftProbability, carriesSampling
     }
+
+    /// The words of a ``RemoteSampling``, from the first word of the sampler. The suppressed
+    /// tokens follow them.
+    private enum SamplingWord: Int, CaseIterable {
+        case temperature, topP, topK, minP, hasSeed, seedLow, seedHigh, drawLow, drawHigh
+        case suppressedCount
+    }
+
+    /// The words of a sampler before its suppressed tokens.
+    static let samplingHeaderWordCount = SamplingWord.allCases.count
+
+    /// The payload words of a round before its sampler.
+    static let roundWordCount = RoundWord.allCases.count
+
+    /// The header word that holds the step count of a decode.
+    private static let decodeStepCountWord = Word.targetLow
 
     /// The payload words of a ``RemoteKVCacheQuantization``, after the header. Its bits stand
     /// in the count word.
@@ -142,6 +165,9 @@ public enum RemoteOpAnnouncement {
         case .quantize(let cache):
             opcode = .quantize
             set(.cacheLow, .cacheHigh, cache.rawValue)
+        case .decode(let step):
+            opcode = .decode
+            try write(step, into: &words)
         }
         set(.opcode, opcode.rawValue)
         return words
@@ -150,7 +176,7 @@ public enum RemoteOpAnnouncement {
     /// Writes the count, the cache and the payload words of `round` into `words`.
     ///
     /// - Throws: ``RemoteModelProtocolError/invalidCount(_:)`` for a round that fails
-    ///   ``RemoteDraftRound/validate()``.
+    ///   ``RemoteDraftRound/validate()``, or a top-k outside `Int32`.
     private static func write(_ round: RemoteDraftRound, into words: inout [Int32]) throws {
         try round.validate()
         words[Word.count.rawValue] = Int32(round.draftLimit)
@@ -159,22 +185,119 @@ public enum RemoteOpAnnouncement {
         words[RoundWord.rejectedCount.index] = Int32(round.rejectedCount)
         words[RoundWord.minimumDraftProbability.index] = Int32(
             bitPattern: round.minimumDraftProbability.bitPattern)
+        guard let sampling = round.sampling else { return }
+        words[RoundWord.carriesSampling.index] = 1
+        _ = try write(sampling, into: &words, at: roundWordCount)
     }
 
     /// The round of the count, the cache and the payload words of `words`.
     ///
     /// - Throws: ``RemoteModelProtocolError/invalidCount(_:)`` for a round that fails
-    ///   ``RemoteDraftRound/validate()``.
+    ///   ``RemoteDraftRound/validate()``, or for a sampler whose suppressed tokens do not fit.
     private static func round(of words: [Int32]) throws -> RemoteDraftRound {
+        let sampling =
+            try words[RoundWord.carriesSampling.index] == 0
+            ? nil : Self.sampling(of: words, at: roundWordCount)
         let round = RemoteDraftRound(
             cache: RemoteCacheID(rawValue: read(words, low: .cacheLow, high: .cacheHigh)),
             token: words[RoundWord.token.index],
             rejectedCount: Int(words[RoundWord.rejectedCount.index]),
             draftLimit: Int(words[Word.count.rawValue]),
             minimumDraftProbability: Float(
-                bitPattern: UInt32(bitPattern: words[RoundWord.minimumDraftProbability.index])))
+                bitPattern: UInt32(bitPattern: words[RoundWord.minimumDraftProbability.index])),
+            sampling: sampling)
         try round.validate()
         return round
+    }
+
+    /// Writes the count, the cache, the step count and the payload words of `step` into
+    /// `words`: its sampler, then its tokens.
+    ///
+    /// - Throws: The error of ``RemoteDecodeStep/validate()``, or
+    ///   ``RemoteModelProtocolError/invalidCount(_:)`` for a top-k outside `Int32`.
+    private static func write(_ step: RemoteDecodeStep, into words: inout [Int32]) throws {
+        try step.validate()
+        words[Word.count.rawValue] = Int32(step.tokens.count)
+        write(step.cache.rawValue, into: &words, low: .cacheLow, high: .cacheHigh)
+        words[decodeStepCountWord.rawValue] = Int32(step.stepCount)
+        let tokenStart = headerWordCount + (try write(step.sampling, into: &words, at: 0))
+        words.replaceSubrange(tokenStart ..< tokenStart + step.tokens.count, with: step.tokens)
+    }
+
+    /// The decode of the count, the cache, the step count and the payload words of `words`.
+    ///
+    /// - Throws: ``RemoteModelProtocolError/invalidCount(_:)`` for a count whose tokens do not
+    ///   fit after the sampler, or the error of ``RemoteDecodeStep/validate()``.
+    private static func decodeStep(of words: [Int32]) throws -> RemoteDecodeStep {
+        let sampling = try Self.sampling(of: words, at: 0)
+        let count = words[Word.count.rawValue]
+        let tokenStart = headerWordCount + sampling.announcedWordCount
+        guard count >= 0, tokenStart + Int(count) <= words.count else {
+            throw RemoteModelProtocolError.invalidCount(count)
+        }
+        let step = RemoteDecodeStep(
+            cache: RemoteCacheID(rawValue: read(words, low: .cacheLow, high: .cacheHigh)),
+            tokens: Array(words[tokenStart ..< tokenStart + Int(count)]),
+            stepCount: Int(words[decodeStepCountWord.rawValue]), sampling: sampling)
+        try step.validate()
+        return step
+    }
+
+    /// Writes `sampling` into `words` from the payload word `offset`: its fields, then its
+    /// suppressed tokens.
+    ///
+    /// - Returns: The payload word after the sampler.
+    /// - Throws: ``RemoteModelProtocolError/invalidCount(_:)`` for a top-k outside `Int32`, or
+    ///   for suppressed tokens that do not fit the payload.
+    private static func write(
+        _ sampling: RemoteSampling, into words: inout [Int32], at offset: Int
+    ) throws -> Int {
+        let start = headerWordCount + offset
+        let end = start + sampling.announcedWordCount
+        guard let topK = Int32(exactly: sampling.topK) else {
+            throw RemoteModelProtocolError.invalidCount(Int32(clamping: sampling.topK))
+        }
+        guard end <= words.count else {
+            throw RemoteModelProtocolError.invalidCount(Int32(clamping: end))
+        }
+        let seed = halves(of: sampling.seed ?? 0)
+        let draw = halves(of: sampling.drawIndex)
+        let fields: [SamplingWord: Int32] = [
+            .temperature: Int32(bitPattern: sampling.temperature.bitPattern),
+            .topP: Int32(bitPattern: sampling.topP.bitPattern), .topK: topK,
+            .minP: Int32(bitPattern: sampling.minP.bitPattern),
+            .hasSeed: sampling.seed == nil ? 0 : 1, .seedLow: seed.low, .seedHigh: seed.high,
+            .drawLow: draw.low, .drawHigh: draw.high,
+            .suppressedCount: Int32(sampling.suppressedTokens.count),
+        ]
+        for (word, value) in fields {
+            words[start + word.rawValue] = value
+        }
+        words.replaceSubrange(
+            (start + samplingHeaderWordCount) ..< end, with: sampling.suppressedTokens)
+        return offset + sampling.announcedWordCount
+    }
+
+    /// The sampler of `words` from the payload word `offset`.
+    ///
+    /// - Throws: ``RemoteModelProtocolError/invalidCount(_:)`` for a suppressed count that is
+    ///   negative or does not fit the payload.
+    private static func sampling(of words: [Int32], at offset: Int) throws -> RemoteSampling {
+        let start = headerWordCount + offset
+        let word = { (word: SamplingWord) in words[start + word.rawValue] }
+        let float = { (field: SamplingWord) in Float(bitPattern: UInt32(bitPattern: word(field))) }
+        let suppressedCount = word(.suppressedCount)
+        let suppressedStart = start + samplingHeaderWordCount
+        guard suppressedCount >= 0, suppressedStart + Int(suppressedCount) <= words.count else {
+            throw RemoteModelProtocolError.invalidCount(suppressedCount)
+        }
+        return RemoteSampling(
+            temperature: float(.temperature), topP: float(.topP), topK: Int(word(.topK)),
+            minP: float(.minP),
+            seed: word(.hasSeed) == 0 ? nil : value(low: word(.seedLow), high: word(.seedHigh)),
+            suppressedTokens: Array(
+                words[suppressedStart ..< suppressedStart + Int(suppressedCount)]),
+            drawIndex: value(low: word(.drawLow), high: word(.drawHigh)))
     }
 
     /// Writes the bits and the payload words of `quantization` into `words`.
@@ -266,6 +389,7 @@ public enum RemoteOpAnnouncement {
         case .release: op = .release(cache)
         case .speculate: op = .speculate(try round(of: words))
         case .quantize: op = .quantize(cache)
+        case .decode: op = .decode(try decodeStep(of: words))
         case .park: throw RemoteModelProtocolError.parkHasNoRequest
         }
         return RemoteModelRequest(
@@ -286,8 +410,22 @@ public enum RemoteOpAnnouncement {
 
     /// Writes the halves of `value` into the words `low` and `high`.
     private static func write(_ value: UInt64, into words: inout [Int32], low: Word, high: Word) {
-        words[low.rawValue] = Int32(bitPattern: UInt32(truncatingIfNeeded: value))
-        words[high.rawValue] = Int32(bitPattern: UInt32(truncatingIfNeeded: value >> halfWidth))
+        let split = halves(of: value)
+        words[low.rawValue] = split.low
+        words[high.rawValue] = split.high
+    }
+
+    /// The low and the high half of `value`, each as the bits of a word.
+    private static func halves(of value: UInt64) -> (low: Int32, high: Int32) {
+        (
+            Int32(bitPattern: UInt32(truncatingIfNeeded: value)),
+            Int32(bitPattern: UInt32(truncatingIfNeeded: value >> halfWidth))
+        )
+    }
+
+    /// The 64-bit value whose low and high halves are the bits of `low` and `high`.
+    private static func value(low: Int32, high: Int32) -> UInt64 {
+        UInt64(UInt32(bitPattern: low)) | UInt64(UInt32(bitPattern: high)) << halfWidth
     }
 
     /// The request a park names, or nil when `words` are no park.
@@ -301,8 +439,7 @@ public enum RemoteOpAnnouncement {
 
     /// The 64-bit value whose halves the words `low` and `high` hold.
     private static func read(_ words: [Int32], low: Word, high: Word) -> UInt64 {
-        UInt64(UInt32(bitPattern: words[low.rawValue]))
-            | UInt64(UInt32(bitPattern: words[high.rawValue])) << halfWidth
+        value(low: words[low.rawValue], high: words[high.rawValue])
     }
 
     /// Whether announce `words` are a park, which tells each rank other than rank 0 to leave

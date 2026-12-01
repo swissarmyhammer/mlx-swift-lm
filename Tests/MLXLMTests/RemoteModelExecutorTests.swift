@@ -109,7 +109,7 @@ struct RemoteModelExecutorTests {
     private static func status(of reply: RemoteModelReply) -> RemoteCacheStatus? {
         switch reply {
         case .cache(let status), .trimmed(_, let status), .forwarded(let status, _),
-            .drafted(let status, _, _):
+            .drafted(let status, _, _), .decoded(let status, _), .verified(let status, _, _):
             status
         case .capabilities, .done, .failed: nil
         }

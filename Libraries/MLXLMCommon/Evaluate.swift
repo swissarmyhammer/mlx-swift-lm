@@ -271,9 +271,10 @@ public func generate(
         return stream
     }
 
-    let iterator = try TokenIterator(
-        input: input, model: context.model, cache: cache, state: state,
-        parameters: parameters, components: components)
+    // A cluster stream whose rank 0 can sample decodes there; any other decodes here.
+    let iterator = try MTPSpeculation.makeTokenIterator(
+        speculation: nil, input: input, cache: cache, state: state, parameters: parameters,
+        model: context.model, components: components)
     let (stream, _) = generateTask(
         promptTokenCount: input.text.tokens.size,
         modelConfiguration: context.configuration,

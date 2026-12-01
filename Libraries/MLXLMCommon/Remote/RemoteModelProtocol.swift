@@ -6,7 +6,8 @@ import Foundation
 ///
 /// A distributed model runs in worker processes, one for each Mac. The app process keeps
 /// sampling, logit processors, grammar, stop strings, tool and reasoning parsing, and the
-/// prompt-cache policy. Only the forward pass and the cache state live in the worker. The app
+/// prompt-cache policy. Only the forward pass and the cache state live in the worker, and the
+/// sampling of a stream that can sample on rank 0 (see "Decode steps sampled on rank 0"). The app
 /// drives each step with one ``RemoteModelRequest``, and the worker answers with one
 /// ``RemoteModelReply``.
 ///
@@ -25,6 +26,7 @@ import Foundation
 /// | ``RemoteModelOp/release(_:)`` | ``RemoteModelReply/done`` | Frees a cache and forgets its handle. |
 /// | ``RemoteModelOp/speculate(_:)`` | ``RemoteModelReply/drafted(_:drafts:logits:)`` | Rewinds the drafts the last round rejected, drafts on rank 0, and verifies the round's token and drafts. |
 /// | ``RemoteModelOp/quantize(_:)`` | ``RemoteModelReply/cache(_:)`` | Quantizes the layers of a cache that reached the compression start of its quantization. |
+/// | ``RemoteModelOp/decode(_:)`` | ``RemoteModelReply/decoded(_:tokens:)`` | Runs decode steps whose tokens rank 0 samples, and answers with the token ids. |
 ///
 /// Any op can get ``RemoteModelReply/failed(_:)`` instead.
 ///
@@ -74,6 +76,18 @@ import Foundation
 /// the next round, or trims them with ``RemoteModelOp/trim(_:count:)`` when the generation
 /// ends. A round of no drafts is one decode step.
 ///
+/// ## Decode steps sampled on rank 0
+///
+/// The app samples each token itself from the logits a forward returns, unless its stream can
+/// sample on rank 0: a sampler that ``RemoteSampling`` describes, and no logit processor but the
+/// suppressed tokens. Such a stream sends ``RemoteModelOp/decode(_:)`` to a worker of
+/// ``RemoteModelProtocol/decodeVersion`` or later. One op runs up to
+/// ``RemoteModelProtocol/maximumDecodeStepCount`` steps: every rank feeds the tokens of the op,
+/// rank 0 samples the next token from the logits of the last position, hands it to every rank
+/// through the ``RemoteDraftExchange`` of the executor, and every rank feeds it, until rank 0
+/// has sampled one token for each step. The reply carries the token ids and no logits, and the
+/// cache holds every sampled token but the last, which the next op feeds.
+///
 /// ## Between turns
 ///
 /// ``ClusterLanguageModel`` sends ``RemoteModelOp/end`` only when the next
@@ -84,18 +98,31 @@ import Foundation
 /// worker that announces no park keeps the other ranks in the loop until the next turn.
 public enum RemoteModelProtocol {
 
-    /// The version of the op set. A worker that names another version is refused.
+    /// The version of the op set. A worker that names a version outside
+    /// ``oldestSupportedVersion`` ... ``version`` is refused.
     ///
     /// Version 2 adds the `model_type` and the quantization of the loaded model to
     /// ``RemoteModelCapabilities``. Version 3 adds
     /// ``RemoteModelCapabilities/preparesEveryPrompt``. Version 4 adds the drafter of rank 0
     /// (``RemoteModelCapabilities/drafter``) and ``RemoteModelOp/speculate(_:)``. Version 5
     /// adds the quantization of ``RemoteModelOp/newCache(_:quantization:)``,
-    /// ``RemoteModelOp/quantize(_:)`` and ``RemoteCacheStatus/awaitsQuantization``.
-    public static let version: Int32 = 5
+    /// ``RemoteModelOp/quantize(_:)`` and ``RemoteCacheStatus/awaitsQuantization``. Version 6
+    /// adds ``RemoteModelOp/decode(_:)``, whose rank 0 samples and answers with token ids.
+    public static let version: Int32 = 6
+
+    /// The oldest version an app of this version still drives. An app sends a worker of an
+    /// older version than ``decodeVersion`` no ``RemoteModelOp/decode(_:)``, and reads the
+    /// logits of each step as before.
+    public static let oldestSupportedVersion: Int32 = 5
+
+    /// The first version whose worker runs ``RemoteModelOp/decode(_:)``.
+    public static let decodeVersion: Int32 = 6
 
     /// The most tokens one forward carries. A prefill longer than this goes in several forwards.
     public static let maximumChunkTokenCount = 1024
+
+    /// The most steps one ``RemoteModelOp/decode(_:)`` runs.
+    public static let maximumDecodeStepCount = 64
 }
 
 /// The handle of the caches of every layer of one sequence, which the app allocates.
@@ -182,6 +209,9 @@ public enum RemoteModelOp: Codable, Sendable, Hashable {
     /// Runs one speculative round on the cache: see ``RemoteDraftRound``.
     case speculate(RemoteDraftRound)
 
+    /// Runs decode steps on the cache whose tokens rank 0 samples: see ``RemoteDecodeStep``.
+    case decode(RemoteDecodeStep)
+
     /// Quantizes each layer of the cache whose quantization's compression start it passed, as
     /// a local ``KVCachePlan`` converts its caches.
     case quantize(RemoteCacheID)
@@ -206,6 +236,12 @@ public struct RemoteDraftRound: Codable, Sendable, Hashable {
     /// The drafter top-1 probability below which a chaining drafter stops the round's chain.
     public let minimumDraftProbability: Float
 
+    /// The sampler of the target token of each verified position, which rank 0 draws with one
+    /// draw over every position and answers with ``RemoteModelReply/verified(_:drafts:targetTokens:)``,
+    /// or nil for a round that answers with the logits. A worker of an older version than
+    /// ``RemoteModelProtocol/decodeVersion`` takes no sampler.
+    public let sampling: RemoteSampling?
+
     /// Makes a round.
     ///
     /// - Parameters:
@@ -214,15 +250,17 @@ public struct RemoteDraftRound: Codable, Sendable, Hashable {
     ///   - rejectedCount: The drafts of the round before that the target rejected.
     ///   - draftLimit: The most drafts rank 0 proposes.
     ///   - minimumDraftProbability: The confidence floor of a chaining drafter.
+    ///   - sampling: The sampler of the target tokens on rank 0, or nil for logits.
     public init(
         cache: RemoteCacheID, token: Int32, rejectedCount: Int, draftLimit: Int,
-        minimumDraftProbability: Float
+        minimumDraftProbability: Float, sampling: RemoteSampling? = nil
     ) {
         self.cache = cache
         self.token = token
         self.rejectedCount = rejectedCount
         self.draftLimit = draftLimit
         self.minimumDraftProbability = minimumDraftProbability
+        self.sampling = sampling
     }
 
     /// The tokens the verify of a round of `drafts` drafts feeds: the token and the drafts.
@@ -252,6 +290,16 @@ public struct RemoteDraftRound: Codable, Sendable, Hashable {
         guard (0 ... Int(Int32.max)).contains(rejectedCount) else {
             throw RemoteModelProtocolError.invalidCount(Int32(clamping: rejectedCount))
         }
+        if let sampling, sampling.announcedWordCount > Self.maximumSamplingWordCount {
+            throw RemoteModelProtocolError.invalidCount(
+                Int32(clamping: sampling.suppressedTokens.count))
+        }
+    }
+
+    /// The most words the announce of a round spends on its sampler: the payload a chunk
+    /// leaves after the words of the round.
+    static var maximumSamplingWordCount: Int {
+        RemoteModelProtocol.maximumChunkTokenCount - RemoteOpAnnouncement.roundWordCount
     }
 }
 
@@ -376,6 +424,12 @@ public struct RemoteModelCapabilities: Codable, Sendable, Hashable {
     /// The MTP drafter rank 0 holds, or nil when it holds none and the model does not speculate.
     public let drafter: RemoteDrafterCapabilities?
 
+    /// Whether the worker runs ``RemoteModelOp/decode(_:)``: it speaks
+    /// ``RemoteModelProtocol/decodeVersion`` or later.
+    public var runsDecode: Bool {
+        protocolVersion >= RemoteModelProtocol.decodeVersion
+    }
+
     /// Makes the capabilities of a worker.
     ///
     /// - Parameters:
@@ -432,6 +486,15 @@ public enum RemoteModelReply: Codable, Sendable, Hashable {
     /// The status of the cache after a speculative round, the drafts of rank 0, and the logits
     /// of each verified position: shape `[1, drafts + 1, vocabulary]`.
     case drafted(RemoteCacheStatus, drafts: [Int32], logits: RemoteLogits)
+
+    /// The status of the cache after a ``RemoteModelOp/decode(_:)``, and the token rank 0
+    /// sampled at each step. The cache holds each of them but the last.
+    case decoded(RemoteCacheStatus, tokens: [Int32])
+
+    /// The status of the cache after a speculative round that carried a sampler, the drafts of
+    /// rank 0, and the target token rank 0 drew for each verified position: `drafts + 1`
+    /// tokens.
+    case verified(RemoteCacheStatus, drafts: [Int32], targetTokens: [Int32])
 
     /// The worker could not run the op. The text says why.
     case failed(String)

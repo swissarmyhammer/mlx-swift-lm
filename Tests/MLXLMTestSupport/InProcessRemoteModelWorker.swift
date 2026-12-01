@@ -58,6 +58,9 @@ public final class InProcessRemoteModelWorker: RemoteModelTransport, @unchecked 
     /// The executors of the other ranks, which apply the announce words of each op.
     private let followers: [RemoteModelExecutor]
 
+    /// The words rank 0 exchanged in the op that runs, which each follower takes in order.
+    private let draftWords: DraftWordsRelay
+
     /// The cache status each follower last reported for each handle, one map per follower.
     private var followerStatuses: [[RemoteCacheID: RemoteCacheStatus]]
 
@@ -116,19 +119,20 @@ public final class InProcessRemoteModelWorker: RemoteModelTransport, @unchecked 
     ) {
         let configuration = RemoteModelExecutor.Configuration(
             vocabularySize: vocabularySize, rankCount: followerCount + 1, modelType: modelType)
-        // The draft words rank 0 exchanged in the op that runs, which each follower takes.
-        let draftWords = DraftWordsRelay()
+        // The words rank 0 exchanged in the op that runs, which each follower takes in order.
+        let draftWords = DraftWordsRelay(followerCount: followerCount)
+        self.draftWords = draftWords
         self.executor = RemoteModelExecutor(
             model: model, configuration: configuration, drafter: drafter,
             draftExchange: RemoteDraftExchange { words, _ in
                 let words = words ?? []
-                draftWords.words = words
+                draftWords.record(words)
                 return words
             })
-        self.followers = (0 ..< followerCount).map { _ in
+        self.followers = (0 ..< followerCount).map { follower in
             RemoteModelExecutor(
                 model: model, configuration: configuration,
-                draftExchange: RemoteDraftExchange { _, _ in draftWords.words })
+                draftExchange: RemoteDraftExchange { _, _ in draftWords.next(for: follower) })
         }
         self.followerStatuses = Array(repeating: [:], count: followerCount)
         self.protocolVersion = protocolVersion
@@ -302,11 +306,12 @@ public final class InProcessRemoteModelWorker: RemoteModelTransport, @unchecked 
             received.append(announced)
             try spend(&remainingSuccesses)
             switch announced.op {
-            case .forward: try spend(&remainingForwards)
+            case .forward, .decode: try spend(&remainingForwards)
             case .speculate: try spend(&remainingRounds)
             case .copy: try spend(&remainingCopies)
             default: break
             }
+            draftWords.beginOp()
             let reply = try executor.handle(announced)
             if let status = reply.reportedStatus {
                 leaderStatuses[announced.op.cache] = status
@@ -365,13 +370,48 @@ public final class InProcessRemoteModelWorker: RemoteModelTransport, @unchecked 
     }
 }
 
-/// The draft words rank 0 exchanged in the op that runs, which each follower of an
-/// ``InProcessRemoteModelWorker`` takes as its exchange gives them to a rank other than 0.
+/// The words rank 0 exchanged in the op that runs, in order, which each follower of an
+/// ``InProcessRemoteModelWorker`` takes in the same order as its exchange gives them to a rank
+/// other than 0: the drafts of a round, or each token of a decode.
 // swiftlint:disable:next no_unchecked_sendable the worker's lock guards every op, thus every access
 private final class DraftWordsRelay: @unchecked Sendable {
 
-    /// The words of the last exchange.
-    var words: [Int32] = []
+    /// The words of each exchange of the op that runs, in order.
+    private var exchanges: [[Int32]] = []
+
+    /// The exchanges each follower took in the op that runs.
+    private var taken: [Int]
+
+    /// Makes the relay of `followerCount` followers.
+    ///
+    /// - Parameter followerCount: The ranks other than 0.
+    init(followerCount: Int) {
+        taken = Array(repeating: 0, count: followerCount)
+    }
+
+    /// Forgets the exchanges of the op before.
+    func beginOp() {
+        exchanges.removeAll()
+        taken = taken.map { _ in 0 }
+    }
+
+    /// Records the words of an exchange of rank 0.
+    ///
+    /// - Parameter words: The words.
+    func record(_ words: [Int32]) {
+        exchanges.append(words)
+    }
+
+    /// The words of the next exchange that `follower` takes, or none when rank 0 exchanged no
+    /// more.
+    ///
+    /// - Parameter follower: The index of the follower.
+    /// - Returns: The words.
+    func next(for follower: Int) -> [Int32] {
+        guard taken[follower] < exchanges.count else { return [] }
+        defer { taken[follower] += 1 }
+        return exchanges[taken[follower]]
+    }
 }
 
 extension RemoteModelReply {
@@ -380,7 +420,7 @@ extension RemoteModelReply {
     fileprivate var reportedStatus: RemoteCacheStatus? {
         switch self {
         case .cache(let status), .trimmed(_, let status), .forwarded(let status, _),
-            .drafted(let status, _, _):
+            .drafted(let status, _, _), .decoded(let status, _), .verified(let status, _, _):
             status
         case .capabilities, .done, .failed: nil
         }
@@ -397,6 +437,7 @@ extension RemoteModelOp {
             .quantize(let cache):
             cache
         case .speculate(let round): round.cache
+        case .decode(let step): step.cache
         case .describe, .begin, .end: RemoteCacheID(rawValue: 0)
         }
     }
