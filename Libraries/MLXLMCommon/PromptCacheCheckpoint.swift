@@ -155,9 +155,15 @@ package struct PromptCacheCheckpoint {
     /// Whether a model has a layer that cannot rewind, thus whether a
     /// checkpoint can serve it.
     ///
-    /// - Parameter model: the model whose fresh caches are read.
+    /// A ``CacheRewindLossDescribing`` model answers itself. Any other model
+    /// makes fresh caches, which this function reads.
+    ///
+    /// - Parameter model: the model to ask.
     /// - Returns: `true` for a hybrid or sliding-window model.
     package static func applies(to model: any LanguageModel) -> Bool {
+        if let describing = model as? CacheRewindLossDescribing {
+            return describing.cachesCanLoseRewind
+        }
         guard let caches = try? model.newCache(parameters: nil) else { return false }
         return applies(to: caches)
     }
@@ -729,4 +735,16 @@ package struct PromptCacheCheckpoints {
             .filter { $0.serves(promptTokens) }
             .max { $0.tokens.count < $1.tokens.count }
     }
+}
+
+/// A model that knows whether its caches can lose their rewind without making
+/// fresh caches, which ``PromptCacheCheckpoint/applies(to:)`` would otherwise
+/// make for it. A model whose caches live in a worker conforms, because
+/// fresh caches cost it a round trip to every rank.
+package protocol CacheRewindLossDescribing {
+
+    /// Whether some cache of the model cannot rewind, or can stop being able to:
+    /// what ``PromptCacheCheckpoint/applies(to:)`` answers for the fresh caches
+    /// of the model, or `false` when the model cannot make them.
+    var cachesCanLoseRewind: Bool { get }
 }
