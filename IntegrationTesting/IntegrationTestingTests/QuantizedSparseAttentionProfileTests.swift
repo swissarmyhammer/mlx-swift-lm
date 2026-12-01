@@ -12,6 +12,10 @@
 //    route before the kernel read a mask array,
 //  - the kernel with no mask, one read of the whole cache, for scale,
 //
+// The kernel and the quantized path run interleaved, one pass of each in turn, and the profile
+// prints the median of the ratio of each pair beside the median time of each. A ratio of
+// interleaved passes holds when other work shares the GPU.
+//
 // and it prints the largest absolute gap of the kernel output from the quantized path and
 // from the SDPA of MLX over the dequantized keys and values in float32.
 //
@@ -61,7 +65,8 @@ struct QuantizedSparseAttentionProfileTests {
     /// The untimed passes before the timed ones.
     private static let warmUpPasses = 3
 
-    /// The timed passes of one measurement; the median counts.
+    /// The timed passes of one measurement; the median counts. The kernel and the quantized
+    /// path each take this many, interleaved.
     private static let timedPasses = 15
 
     /// The bit width of the cache.
@@ -100,18 +105,55 @@ struct QuantizedSparseAttentionProfileTests {
         let values: QuantizedKVAttentionKernel.QuantizedRows
     }
 
+    /// The medians of interleaved passes of two routes over every layer.
+    private struct InterleavedTimes {
+        /// The median time of one pass of the first route, in milliseconds.
+        let first: Double
+        /// The median time of one pass of the second route, in milliseconds.
+        let second: Double
+        /// The median of the ratio of the second time to the first time of each pair.
+        let ratio: Double
+    }
+
+    /// The time of one evaluation of the outputs of a pass, in milliseconds.
+    private static func time(_ pass: () -> [MLXArray]) -> Double {
+        let outputs = pass()
+        let start = DispatchTime.now().uptimeNanoseconds
+        eval(outputs)
+        return Double(DispatchTime.now().uptimeNanoseconds - start) / nanosecondsPerMillisecond
+    }
+
+    /// The median of some numbers.
+    private static func median(_ numbers: [Double]) -> Double {
+        numbers.sorted()[numbers.count / 2]
+    }
+
+    /// Times two routes in turn, one pass of each for each pair, after untimed passes of each.
+    ///
+    /// - Parameters:
+    ///   - first: Builds the outputs of every layer through the first route.
+    ///   - second: Builds the outputs of every layer through the second route.
+    /// - Returns: The medians of the times and of the ratios of the pairs.
+    private static func interleaved(
+        _ first: () -> [MLXArray], _ second: () -> [MLXArray]
+    ) -> InterleavedTimes {
+        for _ in 0 ..< warmUpPasses {
+            eval(first())
+            eval(second())
+        }
+        let pairs = (0 ..< timedPasses).map { _ in (time(first), time(second)) }
+        return InterleavedTimes(
+            first: median(pairs.map(\.0)), second: median(pairs.map(\.1)),
+            ratio: median(pairs.map { $0.1 / $0.0 }))
+    }
+
     /// The median time of one pass over every layer, in milliseconds.
     ///
     /// - Parameter pass: Builds the outputs of every layer.
     /// - Returns: The median time of the evaluation of those outputs.
     private static func milliseconds(_ pass: () -> [MLXArray]) -> Double {
         for _ in 0 ..< warmUpPasses { eval(pass()) }
-        let times = (0 ..< timedPasses).map { _ in
-            let start = DispatchTime.now().uptimeNanoseconds
-            eval(pass())
-            return Double(DispatchTime.now().uptimeNanoseconds - start) / nanosecondsPerMillisecond
-        }
-        return times.sorted()[times.count / 2]
+        return median((0 ..< timedPasses).map { _ in time(pass) })
     }
 
     /// The 8-bit caches of every layer over `keys` keys of `kvHeads` heads.
@@ -210,8 +252,7 @@ struct QuantizedSparseAttentionProfileTests {
                                 groupSize: Self.groupSize, bits: Self.bits, mode: .affine)
                         }
                     }
-                    let kernelTime = Self.milliseconds { kernel(masked) }
-                    let pathTime = Self.milliseconds { quantizedPath() }
+                    let times = Self.interleaved({ kernel(masked) }, { quantizedPath() })
                     let wholeCacheTime = Self.milliseconds { kernel(unmasked) }
 
                     let output = kernel(masked)[0]
@@ -226,9 +267,9 @@ struct QuantizedSparseAttentionProfileTests {
                         Self.prefix,
                         "keys \(keyCount) rows \(rows) heads \(queryHeads)/\(caches[0].keys.0.dim(1))",
                         "kept \(kept):",
-                        "kernel \(String(format: "%.3f", kernelTime / Double(Self.layers))) ms,",
-                        "quantized SDPA \(String(format: "%.3f", pathTime / Double(Self.layers))) ms,",
-                        "speedup \(String(format: "%.2f", pathTime / kernelTime))x,",
+                        "kernel \(String(format: "%.3f", times.first / Double(Self.layers))) ms,",
+                        "quantized SDPA \(String(format: "%.3f", times.second / Double(Self.layers))) ms,",
+                        "median pair speedup \(String(format: "%.2f", times.ratio))x,",
                         "kernel unmasked \(String(format: "%.3f", wholeCacheTime / Double(Self.layers))) ms",
                         "per layer; max abs gap vs quantized SDPA \(pathGap), vs dequantized \(referenceGap)"
                     )
