@@ -59,7 +59,15 @@ enum Qwen4ExpAttentionCacheChild {
 }
 
 /// The cache of the indexer keys of a qwen4_exp full attention layer: the keys, beside a
-/// one-wide placeholder for the values that nothing reads.
+/// one-wide placeholder for the values that nothing reads, and the pooled key blocks of the
+/// indexer.
+///
+/// The cache keeps each complete block of keys pooled, normed and rotated, as the indexer scores
+/// it: block `n` pools keys `n * ratio ..< (n + 1) * ratio` from the first token. A decode step
+/// past the budget then pools only the block it completes, instead of every block. The blocks
+/// are a function of the keys, so a trim drops the blocks it leaves incomplete, and a prompt
+/// cache file does not save them: a loaded cache pools them again at its first call past the
+/// budget, which also restores a file that an earlier version saved.
 ///
 /// It is an `AuxiliaryKVCache`. The indexer picks blocks with these keys and never attends over
 /// them, so KV quantization (affine, TurboQuant, variance-normalized), the capacity of a window
@@ -102,11 +110,24 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache, PromptCacheR
     /// The axis of the tokens in a `[batch, heads, tokens, dim]` key array.
     private static let tokenAxis = 2
 
+    /// The axis of the one key head in a `[batch, 1, tokens, dim]` key array.
+    private static let headAxis = 1
+
+    /// The width of the value placeholder: nothing reads the values.
+    private static let placeholderValueWidth = 1
+
     /// Whether the cache keeps the keys: `false` beside a rotating attention window.
     let storesKeys: Bool
 
     /// The keys and the value placeholder, while ``storesKeys``.
     private var storage = KVCacheSimple()
+
+    /// The pooled key blocks, shape `[batch, 1, blocks, headDim]`, beside a placeholder for the
+    /// values.
+    private var blockStorage = KVCacheSimple()
+
+    /// The keys of one pooled block, from the first append of blocks on.
+    private var tokensPerBlock: Int?
 
     /// A cache that keeps the keys, or beside a window one that counts the tokens only.
     ///
@@ -130,6 +151,43 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache, PromptCacheR
         return all
     }
 
+    /// The one-wide placeholder values beside `keys`, which nothing reads.
+    ///
+    /// - Parameter keys: The keys, shape `[batch, heads, tokens, dim]`.
+    /// - Returns: Zeros of shape `[batch, heads, tokens, 1]`.
+    static func placeholderValues(for keys: MLXArray) -> MLXArray {
+        var shape = keys.shape
+        shape[shape.count - 1] = placeholderValueWidth
+        return MLXArray.zeros(shape, dtype: keys.dtype)
+    }
+
+    /// The number of pooled blocks the cache keeps.
+    var blockCount: Int { blockStorage.offset }
+
+    /// The pooled blocks the cache keeps, shape `[batch, blocks, headDim]`, or `nil` for none.
+    var blocks: MLXArray? {
+        guard blockCount > 0, let stored = blockStorage.currentKeyValues() else { return nil }
+        return stored.keys.squeezed(axis: Self.headAxis)
+    }
+
+    /// Appends the pooled blocks that follow the cached ones.
+    ///
+    /// - Parameters:
+    ///   - blocks: The next pooled blocks, shape `[batch, blocks, headDim]`.
+    ///   - tokensPerBlock: The keys of one block, which a trim reads to drop the blocks it
+    ///     leaves incomplete.
+    /// - Returns: Every pooled block of the cache, shape `[batch, blocks, headDim]`.
+    func appendBlocks(_ blocks: MLXArray, tokensPerBlock: Int) -> MLXArray {
+        precondition(storesKeys, "a windowed indexer cache keeps no blocks")
+        precondition(
+            (blockCount + blocks.dim(1)) * tokensPerBlock <= offset,
+            "an indexer cache keeps only complete blocks")
+        self.tokensPerBlock = tokensPerBlock
+        let rows = blocks.expandedDimensions(axis: Self.headAxis)
+        return blockStorage.update(keys: rows, values: Self.placeholderValues(for: rows)).0
+            .squeezed(axis: Self.headAxis)
+    }
+
     /// Counts the tokens of one call, whose keys a windowed cache does not keep.
     ///
     /// - Parameter count: The tokens of the call.
@@ -139,9 +197,11 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache, PromptCacheR
     }
 
     override func innerState() -> [MLXArray] {
-        storage.innerState()
+        storage.innerState() + blockStorage.innerState()
     }
 
+    /// The keys and the value placeholder; the pooled blocks are not part of it (see
+    /// ``Qwen4ExpIndexerKeyCache``). Setting it drops the pooled blocks.
     override var state: [MLXArray] {
         get { storage.state }
         set {
@@ -149,6 +209,8 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache, PromptCacheR
             if !newValue.isEmpty {
                 storage.state = newValue
             }
+            blockStorage = KVCacheSimple()
+            tokensPerBlock = nil
             offset = storage.offset
         }
     }
@@ -174,13 +236,28 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache, PromptCacheR
             storage.trim(trimmed)
         }
         offset -= trimmed
+        if let tokensPerBlock {
+            blockStorage.trim(max(0, blockCount - offset / tokensPerBlock))
+        }
         return trimmed
     }
 
     override func copy() -> any KVCache {
         let copy = Qwen4ExpIndexerKeyCache(storesKeys: storesKeys)
-        copy.storage = storage.copy() as! KVCacheSimple
+        copy.storage = Self.copied(storage)
+        copy.blockStorage = Self.copied(blockStorage)
+        copy.tokensPerBlock = tokensPerBlock
         copy.offset = offset
+        return copy
+    }
+
+    /// A copy of the live rows of `storage`.
+    private static func copied(_ storage: KVCacheSimple) -> KVCacheSimple {
+        let copy = KVCacheSimple()
+        let state = storage.state
+        if !state.isEmpty {
+            copy.state = state.map { $0[.ellipsis] }
+        }
         return copy
     }
 
@@ -261,7 +338,7 @@ struct Qwen4ExpPositions {
 /// the past, and gives the boolean mask of the picked tokens.
 ///
 /// The indexer keeps its own keys in a cache beside the attention cache. Below the budget every
-/// past token fits and it returns `nil`, after only its projection and the key append, so the
+/// past token fits and it picks nothing, after only its projection and the key append, so the
 /// attention keeps its causal mask and its fast path.
 final class Qwen4ExpIndexer: Module {
     @ModuleInfo(key: "index_qk_proj") var indexQKProj: Linear
@@ -290,9 +367,6 @@ final class Qwen4ExpIndexer: Module {
     /// The axis of the tokens of one block in the pooled tensor `[batch, blocks, ratio, dim]`.
     private static let tokensOfBlockAxis = 2
 
-    /// The width of the value placeholder of the indexer cache: nothing reads the values.
-    private static let placeholderValueWidth = 1
-
     init(_ configuration: Qwen4ExpAttentionConfiguration) {
         let c = configuration
         heads = c.indexerHeads
@@ -311,7 +385,8 @@ final class Qwen4ExpIndexer: Module {
         super.init()
     }
 
-    /// Appends the keys of `x` to `cache` and gives the sparse mask of the call.
+    /// Appends the keys of `x` to `cache` and gives the sparse mask of the call, as the
+    /// reference computes it: every block pooled again from the keys.
     ///
     /// - Parameters:
     ///   - x: The hidden states of the call, shape `[batch, tokens, hidden]`.
@@ -321,10 +396,12 @@ final class Qwen4ExpIndexer: Module {
     ///   without padding, or `nil` when every past token fits in the budget or a window bounds
     ///   the past (a ``Qwen4ExpIndexerKeyCache`` that keeps no keys).
     func callAsFunction(_ x: MLXArray, cache: KVCache?, leftPadding: MLXArray? = nil) -> MLXArray? {
-        sparseMask(projected: indexQKProj(x), cache: cache, leftPadding: leftPadding)
+        select(
+            projected: indexQKProj(x), cache: cache, leftPadding: leftPadding,
+            cachesBlocks: false)?.mask
     }
 
-    /// Appends the keys of a call to `cache` and gives the sparse mask of the call, from the
+    /// Appends the keys of a call to `cache` and picks the key blocks of each query, from the
     /// output of ``indexQKProj``.
     ///
     /// - Parameters:
@@ -332,8 +409,15 @@ final class Qwen4ExpIndexer: Module {
     ///     headDim]`: the queries, then the key.
     ///   - cache: The indexer cache, which this call extends, or `nil` for no past.
     ///   - leftPadding: The left padding of each row, shape `[batch]`, or `nil`.
-    /// - Returns: The mask of ``callAsFunction(_:cache:leftPadding:)``.
-    func sparseMask(projected: MLXArray, cache: KVCache?, leftPadding: MLXArray?) -> MLXArray? {
+    ///   - cachesBlocks: Whether the call scores the pooled blocks that a
+    ///     ``Qwen4ExpIndexerKeyCache`` keeps, and pools only the blocks it lacks, instead of
+    ///     pooling every block again as the reference does. A left-padded call pools every block
+    ///     either way: its blocks start at the padding of each row.
+    /// - Returns: The picked blocks, or `nil` when every past token fits in the budget or a
+    ///   window bounds the past (a ``Qwen4ExpIndexerKeyCache`` that keeps no keys).
+    func select(
+        projected: MLXArray, cache: KVCache?, leftPadding: MLXArray?, cachesBlocks: Bool
+    ) -> Qwen4ExpBlockSelection? {
         let batch = projected.dim(0)
         let tokens = projected.dim(1)
         // Beside a window the window bounds the past: the window mask is enough.
@@ -349,8 +433,13 @@ final class Qwen4ExpIndexer: Module {
         // Every visible token fits in the budget: the causal mask is enough.
         guard keys.dim(1) > budget else { return nil }
 
+        let indexerCache = cachesBlocks ? cache as? Qwen4ExpIndexerKeyCache : nil
+        let pooled =
+            indexerCache.map { cachedBlocks(keys, cache: $0, positions: positions) }
+            ?? pooledBlocks(keys, positions: positions)
         let queries = projected[.ellipsis, ..<queryWidth].reshaped(batch, tokens, heads, headDim)
-        return sparseMask(queries: queries, keys: keys, positions: positions)
+        return selection(
+            queries: queries, pooled: pooled, keyCount: keys.dim(1), positions: positions)
     }
 
     /// Appends `keys` to `cache` with a one-wide placeholder for the values.
@@ -359,31 +448,28 @@ final class Qwen4ExpIndexer: Module {
     ///   cache.
     private func appendKeys(_ keys: MLXArray, to cache: KVCache?) -> MLXArray {
         guard let cache else { return keys }
-        var placeholderShape = keys.shape
-        placeholderShape[placeholderShape.count - 1] = Self.placeholderValueWidth
-        let placeholder = MLXArray.zeros(placeholderShape, dtype: keys.dtype)
-        return cache.update(keys: keys, values: placeholder).0
+        return cache.update(
+            keys: keys, values: Qwen4ExpIndexerKeyCache.placeholderValues(for: keys)
+        ).0
     }
 
-    /// The mask of the blocks that each query picks, and of its own partial block.
+    /// The blocks that each query of a call picks, with what the mask and the gather of their
+    /// tokens read.
     ///
     /// - Parameters:
     ///   - queries: The queries of the call, shape `[batch, tokens, heads, headDim]`.
-    ///   - keys: Every key, shape `[batch, keys, headDim]`.
+    ///   - pooled: Every pooled block, shape `[batch, blocks, headDim]`.
+    ///   - keyCount: The keys of the cache.
     ///   - positions: The positions of the call.
-    /// - Returns: The boolean mask, shape `[batch, 1, tokens, keys]`.
-    private func sparseMask(queries: MLXArray, keys: MLXArray, positions: Qwen4ExpPositions)
-        -> MLXArray
-    {
+    /// - Returns: The selection of the call.
+    private func selection(
+        queries: MLXArray, pooled: MLXArray, keyCount: Int, positions: Qwen4ExpPositions
+    ) -> Qwen4ExpBlockSelection {
         let batch = queries.dim(0)
         let tokens = queries.dim(1)
-        let keyCount = keys.dim(1)
-        let padding = positions.padding(rows: batch)
-        let blockCount = keyCount / compressRatio
-
+        let blockCount = pooled.dim(1)
         let scores = blockScores(
-            queries: queries, pooled: pooledBlocks(keys, positions: positions),
-            ropeOffset: positions.ropeOffset)
+            queries: queries, pooled: pooled, ropeOffset: positions.ropeOffset)
 
         // Only blocks fully in the query's past; positions exclude the padding.
         let queryPositions = positions.firstPositions + MLXArray(Int32(0) ..< Int32(tokens))
@@ -394,38 +480,91 @@ final class Qwen4ExpIndexer: Module {
                 .< completeBlocks.expandedDimensions(axis: Self.blockAxis),
             to: [batch, tokens, blockCount])
 
-        let picked = pickedTokens(
-            scores: which(visible, scores, MLXArray(-Float.infinity)), visible: visible,
-            padding: padding, keyCount: keyCount)
-        let own = ownPartialBlock(
-            completeBlocks: completeBlocks, padding: padding, tokens: tokens, keyCount: keyCount)
-        return (picked .|| own).expandedDimensions(axis: 1)
+        let topCount = min(blockTopK, blockCount)
+        let top = argPartition(
+            -which(visible, scores, MLXArray(-Float.infinity)), kth: topCount - 1,
+            axis: Self.blockAxis
+        )[.ellipsis, ..<topCount].asType(.int32)
+        return Qwen4ExpBlockSelection(
+            top: top, picked: takeAlong(visible, top, axis: Self.blockAxis),
+            completeBlocks: completeBlocks, padding: positions.padding(rows: batch),
+            isPadded: positions.leftPadding != nil, keyCount: keyCount,
+            compressRatio: compressRatio)
+    }
+
+    /// Every pooled block of `keys`, from the blocks `cache` keeps: the call pools only the
+    /// blocks that the cache lacks, and the cache keeps them. A left-padded call pools every
+    /// block of its rows instead (see ``select(projected:cache:leftPadding:cachesBlocks:)``).
+    ///
+    /// - Parameters:
+    ///   - keys: Every key of the cache, shape `[batch, keys, headDim]`.
+    ///   - cache: The indexer cache, which holds `keys`.
+    ///   - positions: The positions of the call.
+    /// - Returns: The pooled blocks, shape `[batch, blocks, headDim]`.
+    private func cachedBlocks(
+        _ keys: MLXArray, cache: Qwen4ExpIndexerKeyCache, positions: Qwen4ExpPositions
+    ) -> MLXArray {
+        guard positions.leftPadding == nil else { return pooledBlocks(keys, positions: positions) }
+        let blockCount = keys.dim(1) / compressRatio
+        let cachedCount = cache.blockCount
+        precondition(cachedCount <= blockCount, "the indexer cache keeps only complete blocks")
+        if cachedCount == blockCount, let blocks = cache.blocks {
+            return blocks
+        }
+        return cache.appendBlocks(
+            pooledBlocks(keys, blocks: cachedCount ..< blockCount), tokensPerBlock: compressRatio)
     }
 
     /// The mean of each block of ``compressRatio`` keys after a row's padding, normalized and
-    /// rotated to the position of its first token.
+    /// rotated to the position of its first token: every block of `keys`, as the reference
+    /// pools them at each call.
     ///
+    /// - Parameters:
+    ///   - keys: Every key of the cache, shape `[batch, keys, headDim]`.
+    ///   - positions: The positions of the call, whose left padding starts the blocks of each
+    ///     row.
     /// - Returns: The pooled blocks, shape `[batch, blocks, headDim]`.
-    private func pooledBlocks(_ keys: MLXArray, positions: Qwen4ExpPositions) -> MLXArray {
-        let batch = keys.dim(0)
+    func pooledBlocks(_ keys: MLXArray, positions: Qwen4ExpPositions) -> MLXArray {
         let keyCount = keys.dim(1)
         let blockCount = keyCount / compressRatio
-        let blockedCount = blockCount * compressRatio
-        let blocks: MLXArray
-        if let leftPadding = positions.leftPadding {
-            // With left padding, each row's blocks start at its first real token. A block that
-            // runs past the buffer is never visible.
-            let gathered = minimum(
-                leftPadding.asType(.int32).reshaped(-1, 1)
-                    + MLXArray(Int32(0) ..< Int32(blockedCount)),
-                MLXArray(Int32(keyCount - 1)))
-            blocks = takeAlong(keys, gathered.expandedDimensions(axis: -1), axis: 1)
-        } else {
-            blocks = keys[0..., ..<blockedCount]
+        guard let leftPadding = positions.leftPadding else {
+            return pooledBlocks(keys, blocks: 0 ..< blockCount)
         }
-        let pooled = blocks.reshaped(batch, blockCount, compressRatio, headDim)
-            .asType(.float32).mean(axis: Self.tokensOfBlockAxis).asType(keys.dtype)
-        return blockRope(kLayerNorm(pooled), offset: 0)
+        // With left padding, each row's blocks start at its first real token. A block that runs
+        // past the buffer is never visible.
+        let gathered = minimum(
+            leftPadding.asType(.int32).reshaped(-1, 1)
+                + MLXArray(Int32(0) ..< Int32(blockCount * compressRatio)),
+            MLXArray(Int32(keyCount - 1)))
+        return normalizedBlocks(
+            takeAlong(keys, gathered.expandedDimensions(axis: -1), axis: 1), firstBlock: 0)
+    }
+
+    /// The pooled blocks `blocks` of `keys` without padding: block `n` pools keys
+    /// `n * compressRatio ..< (n + 1) * compressRatio`.
+    ///
+    /// - Parameters:
+    ///   - keys: Every key of the cache, shape `[batch, keys, headDim]`.
+    ///   - blocks: The blocks to pool.
+    /// - Returns: The pooled blocks, shape `[batch, blocks.count, headDim]`.
+    private func pooledBlocks(_ keys: MLXArray, blocks: Range<Int>) -> MLXArray {
+        normalizedBlocks(
+            keys[0..., (blocks.lowerBound * compressRatio) ..< (blocks.upperBound * compressRatio)],
+            firstBlock: blocks.lowerBound)
+    }
+
+    /// The mean of each run of ``compressRatio`` keys, normalized and rotated to the position of
+    /// its first token. Each block is pooled, normed and rotated on its own, so a block pooled
+    /// alone equals the same block pooled among all of them.
+    ///
+    /// - Parameters:
+    ///   - tokens: The keys of whole blocks, shape `[batch, blocks * compressRatio, headDim]`.
+    ///   - firstBlock: The index of the first block, whose position RoPE takes.
+    /// - Returns: The pooled blocks, shape `[batch, blocks, headDim]`.
+    private func normalizedBlocks(_ tokens: MLXArray, firstBlock: Int) -> MLXArray {
+        let pooled = tokens.reshaped(tokens.dim(0), -1, compressRatio, headDim)
+            .asType(.float32).mean(axis: Self.tokensOfBlockAxis).asType(tokens.dtype)
+        return blockRope(kLayerNorm(pooled), offset: firstBlock)
     }
 
     /// The score of each block for each query: the sum over the heads of `relu(q · k)`, over
@@ -441,54 +580,6 @@ final class Qwen4ExpIndexer: Module {
         let scores = einsum(
             "bhsd,bnd->bsnh", rotated.asType(.float32), pooled.asType(.float32))
         return maximum(scores, 0).sum(axis: -1) / sqrt(Float(headDim))
-    }
-
-    /// The mask of the tokens of the top ``blockTopK`` visible blocks of each query.
-    ///
-    /// - Parameters:
-    ///   - scores: The block scores, `-inf` where a block is not visible.
-    ///   - visible: Whether each block is in the query's past, shape `[batch, tokens, blocks]`.
-    ///   - padding: The left padding of each row, shape `[batch]`.
-    ///   - keyCount: The keys of the cache.
-    /// - Returns: The boolean mask, shape `[batch, tokens, keys]`.
-    private func pickedTokens(
-        scores: MLXArray, visible: MLXArray, padding: MLXArray, keyCount: Int
-    ) -> MLXArray {
-        let batch = scores.dim(0)
-        let tokens = scores.dim(1)
-        let topCount = min(blockTopK, scores.dim(Self.blockAxis))
-        let top = argPartition(-scores, kth: topCount - 1, axis: Self.blockAxis)[
-            .ellipsis, ..<topCount
-        ].asType(.int32)
-        let isPicked = takeAlong(visible, top, axis: Self.blockAxis)
-
-        // The tokens of the picked blocks; the others go to a dropped column.
-        let blockTokens =
-            padding.reshaped(-1, 1, 1, 1) + top.expandedDimensions(axis: -1)
-            * Int32(compressRatio) + MLXArray(Int32(0) ..< Int32(compressRatio))
-        let columns = which(
-            isPicked.expandedDimensions(axis: -1), blockTokens, MLXArray(Int32(keyCount))
-        ).reshaped(batch, tokens, -1)
-        let empty = MLXArray.zeros([batch, tokens, keyCount + 1], dtype: .bool)
-        return putAlong(empty, columns, values: MLXArray(true), axis: -1)[.ellipsis, ..<keyCount]
-    }
-
-    /// The mask of each query's own partial block: the tokens after its last complete block, up
-    /// to the query itself.
-    ///
-    /// - Parameters:
-    ///   - completeBlocks: The complete blocks before each query, shape `[batch, tokens]`.
-    ///   - padding: The left padding of each row, shape `[batch]`.
-    ///   - tokens: The queries of the call.
-    ///   - keyCount: The keys of the cache.
-    /// - Returns: The boolean mask, shape `[batch, tokens, keys]`.
-    private func ownPartialBlock(
-        completeBlocks: MLXArray, padding: MLXArray, tokens: Int, keyCount: Int
-    ) -> MLXArray {
-        let ownStart = completeBlocks * Int32(compressRatio) + padding.reshaped(-1, 1)
-        let columns = MLXArray(Int32(0) ..< Int32(keyCount))
-        let queryColumns = MLXArray(Int32(keyCount - tokens) ..< Int32(keyCount)).reshaped(-1, 1)
-        return (columns .>= ownStart.expandedDimensions(axis: -1)) .&& (columns .<= queryColumns)
     }
 }
 
@@ -514,6 +605,14 @@ final class Qwen4ExpAttention: Module {
     let scale: Float
     /// The partial RoPE of the queries and keys.
     let rope: RoPE
+
+    /// Whether a call past the indexer budget keeps the pooled key blocks in the indexer cache
+    /// and, for a decode step or a speculative verify, attends over the gathered keys of the
+    /// blocks each query picks (see ``attend(_:mask:cache:leftPadding:)``). `false` takes the
+    /// path of the mlx-lm reference at every call: every block pooled again, and every key
+    /// masked. The two give the same output up to the order of the sums; the profile and the
+    /// parity tests compare them.
+    var gathersSparseAttention = true
 
     /// The query projection holds the queries, then the output gate: two halves per head.
     private static let queryProjectionParts = 2
@@ -588,8 +687,8 @@ final class Qwen4ExpAttention: Module {
     /// Below the indexer budget the attention keeps `mask` and takes the path of the Qwen3.5
     /// attention through
     /// ``PrefillAttentionKernel/attentionWithCacheUpdate(queries:keys:values:cache:scale:mask:)``.
-    /// Past the budget the sparse mask of the indexer, causal and without padding, replaces
-    /// `mask`.
+    /// Past the budget the blocks of the indexer, causal and without padding, replace `mask`:
+    /// see ``attend(_:mask:cache:leftPadding:)``.
     ///
     /// - Parameters:
     ///   - x: The hidden states of the call, shape `[batch, tokens, hidden]`.
@@ -628,8 +727,13 @@ final class Qwen4ExpAttention: Module {
     }
 
     /// The attention of the projections over the past in `cache`: RoPE at the positions of the
-    /// call, the indexer keys and mask, and the attention with the KV write, the part of the
-    /// attention that no compiled trace holds, because the cache grows at each token.
+    /// call, the indexer keys and selection, and the attention with the KV write, the part of
+    /// the attention that no compiled trace holds, because the cache grows at each token.
+    ///
+    /// Past the budget, a call of at most ``Qwen4ExpGatheredAttention/queryLimit`` tokens (a
+    /// decode step, a speculative verify) attends over the gathered keys of the blocks each
+    /// query picks, see ``Qwen4ExpGatheredAttention``, while ``gathersSparseAttention`` holds
+    /// and the attention cache allows it. Any other call takes the sparse mask of the indexer.
     ///
     /// - Parameters:
     ///   - projections: The projections of ``project(_:)``.
@@ -648,12 +752,19 @@ final class Qwen4ExpAttention: Module {
         let queries = applyRotaryPosition(
             rope, to: projections.queries, offset: positions.ropeOffset)
         let keys = applyRotaryPosition(rope, to: projections.keys, offset: positions.ropeOffset)
-        let sparse = indexer.sparseMask(
+        let selection = indexer.select(
             projected: projections.indexer, cache: cache?[Qwen4ExpAttentionCacheChild.indexer],
-            leftPadding: leftPadding)
+            leftPadding: leftPadding, cachesBlocks: gathersSparseAttention)
+        if gathersSparseAttention, let selection, let attentionCache,
+            Qwen4ExpGatheredAttention.canRun(tokens: queries.dim(2), cache: attentionCache)
+        {
+            return Qwen4ExpGatheredAttention.attention(
+                queries: queries, keys: keys, values: projections.values, cache: attentionCache,
+                selection: selection, scale: scale)
+        }
         return PrefillAttentionKernel.attentionWithCacheUpdate(
             queries: queries, keys: keys, values: projections.values, cache: attentionCache,
-            scale: scale, mask: sparse.map { .array($0) } ?? mask)
+            scale: scale, mask: selection.map { .array($0.mask) } ?? mask)
     }
 
     /// The merged heads, gated by the sigmoid of `gate`, through the output projection.

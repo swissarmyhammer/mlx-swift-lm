@@ -20,6 +20,13 @@
 //
 // Each measurement line starts with `QWEN4EXP DECODE PROFILE:`.
 //
+// The context sweep times the same step after a context of 2k, 8k, 32k and 64k tokens, on the
+// gathered QSA path and on the reference path of mlx-lm (`gathersSparseAttention`), and prints
+// one `QWEN4EXP CONTEXT PROFILE:` line for each context and path. The two paths alternate run
+// by run in one process, so a shared GPU loads both alike. Random keys and values fill
+// the context of each full-attention layer: the cost of a step depends on the count of cached
+// keys, not on their values, and a 64k prefill at the real widths would take minutes.
+//
 // `swift test` is BLIND to this file. No SwiftPM target holds `IntegrationTesting/`.
 
 import Foundation
@@ -139,11 +146,23 @@ struct Qwen4ExpDecodeProfileTests {
 
     /// The milliseconds of `timedSteps` greedy decode steps, each one evaluated before the
     /// next, as a generation runs them, after a prompt and `warmUpSteps` steps.
-    private static func decodeMilliseconds(_ model: Qwen4ExpModel) throws -> Double {
+    ///
+    /// - Parameters:
+    ///   - model: The model.
+    ///   - timedSteps: The timed steps.
+    ///   - context: The random keys and values ``fillContext(_:cache:tokens:)`` appends after
+    ///     the prompt.
+    /// - Returns: The milliseconds of all the timed steps.
+    private static func decodeMilliseconds(
+        _ model: Qwen4ExpModel, timedSteps: Int = Self.timedSteps, context: Int = 0
+    ) throws -> Double {
         let cache = try model.newCache(parameters: nil)
         let prompt = MLXRandom.randInt(
             low: 0, high: model.vocabularySize, [1, promptTokens], key: MLXRandom.key(seed))
         var token = step(model, prompt, cache: cache)
+        if context > 0 {
+            fillContext(model, cache: cache, tokens: context)
+        }
         for _ in 0 ..< warmUpSteps {
             token = step(model, token, cache: cache)
         }
@@ -165,6 +184,77 @@ struct Qwen4ExpDecodeProfileTests {
         let next = argMax(logits[0..., -1, 0...], axis: -1).reshaped(1, 1)
         eval(next)
         return next
+    }
+
+    /// The contexts of the sweep, in tokens past the prompt.
+    private static let sweepContexts = [2048, 8192, 32768, 65536]
+
+    /// The timed decode steps of one measurement of the sweep.
+    private static let sweepTimedSteps = 32
+
+    /// The measurements of each context and path of the sweep; the median counts.
+    private static let sweepMeasurements = 3
+
+    /// The prefix of each line of the sweep.
+    private static let sweepPrefix = "QWEN4EXP CONTEXT PROFILE:"
+
+    /// The paths of the sweep: the name of each, and whether it gathers its keys.
+    private static let sweepPaths = [("gathered", true), ("reference", false)]
+
+    /// Appends `tokens` random keys and values to each full-attention cache of `cache`, in both
+    /// children, as a prefill of `tokens` tokens would leave them.
+    private static func fillContext(_ model: Qwen4ExpModel, cache: [KVCache], tokens: Int) {
+        let sizes = model.configuration.textConfiguration.attentionConfiguration
+        for case let list as CacheList in cache {
+            let keys = MLXRandom.normal([1, sizes.kvHeads, tokens, sizes.headDim])
+                .asType(.bfloat16)
+            _ = list[Qwen4ExpAttentionCacheChild.attention].update(keys: keys, values: keys)
+            let indexerKeys = MLXRandom.normal([1, 1, tokens, sizes.indexerHeadDim])
+                .asType(.bfloat16)
+            _ = list[Qwen4ExpAttentionCacheChild.indexer].update(
+                keys: indexerKeys,
+                values: Qwen4ExpIndexerKeyCache.placeholderValues(for: indexerKeys))
+            eval(list.innerState())
+        }
+    }
+
+    /// The milliseconds of one decode step after a context of `context` tokens on each path of
+    /// `attentions`: the median of ``sweepMeasurements`` runs of ``sweepTimedSteps`` steps,
+    /// each run after ``warmUpSteps`` steps. The paths alternate run by run, so a load that
+    /// another process puts on the GPU falls on both paths alike.
+    ///
+    /// - Returns: The median milliseconds of each path, in the order of ``sweepPaths``.
+    private static func interleavedSweepMilliseconds(
+        _ model: Qwen4ExpModel, attentions: [Qwen4ExpAttention], context: Int
+    ) throws -> [Double] {
+        var times = Array(repeating: [Double](), count: sweepPaths.count)
+        for _ in 0 ..< sweepMeasurements {
+            for (index, path) in sweepPaths.enumerated() {
+                attentions.forEach { $0.gathersSparseAttention = path.1 }
+                times[index].append(
+                    try decodeMilliseconds(model, timedSteps: sweepTimedSteps, context: context)
+                        / Double(sweepTimedSteps))
+            }
+        }
+        return times.map { $0.sorted()[$0.count / 2] }
+    }
+
+    @Test func decodeStepAgainstContext() throws {
+        let model = try Self.makeModel()
+        let attentions = model.model.layers.compactMap(\.selfAttn)
+        #expect(!attentions.isEmpty)
+        for context in Self.sweepContexts {
+            let medians = try Self.interleavedSweepMilliseconds(
+                model, attentions: attentions, context: context)
+            for (path, median) in zip(Self.sweepPaths, medians) {
+                print(
+                    "\(Self.sweepPrefix) context \(context) \(path.0): "
+                        + "\(String(format: "%.3f", median)) ms/token median, "
+                        + "\(String(format: "%.1f", Self.millisecondsPerSecond / median)) tok/s")
+                #expect(median > 0)
+            }
+        }
+        attentions.forEach { $0.gathersSparseAttention = true }
     }
 
     @Test func greedyDecodeStep() throws {
