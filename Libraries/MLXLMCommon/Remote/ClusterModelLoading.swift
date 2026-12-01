@@ -59,12 +59,14 @@ extension ClusterLanguageModel {
 extension ModelContext {
 
     /// This context with `model` in the place of its model. `model` takes the suppressed tokens
-    /// and the reasoning guard of the model it replaces.
+    /// and the reasoning guard of the model it replaces, and learns from it whether its caches
+    /// can lose their rewind, which every turn asks.
     ///
     /// - Parameter model: The cluster model.
     /// - Returns: The context.
-    func serving(through model: ClusterLanguageModel) -> ModelContext {
+    package func serving(through model: ClusterLanguageModel) -> ModelContext {
         model.suppressedTokenIds = suppressedTokenIds(for: self.model)
+        model.learnCachesCanLoseRewind(from: self.model)
         registerClosedReasoningEndGuard(
             model: model, reasoning: configuration.reasoningConfig, tokenizer: tokenizer)
         return ModelContext(

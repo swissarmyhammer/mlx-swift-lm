@@ -61,6 +61,10 @@ extension Qwen35MTPFixture {
     /// `ClusterLanguageModel`, with the tokenizer and the configuration of
     /// ``makeLanguageModel(weights:target:capabilities:resolver:eosTokenIds:tokenizer:toolCallFormat:speculativeDecoding:kvCache:)``.
     ///
+    /// The cluster model takes the place of the local target as `loadClusterModelContext`
+    /// puts it there (`ModelContext.serving(through:)`), thus it carries what the load gives
+    /// it from the local model.
+    ///
     /// - Parameters:
     ///   - weights: The directory that makes the model available.
     ///   - capabilities: The capabilities the model declares.
@@ -78,9 +82,9 @@ extension Qwen35MTPFixture {
         drafting: Bool = false, followerCount: Int = 0, kvCache: KVCacheConfiguration? = nil
     ) throws -> (model: MLXLanguageModel, worker: InProcessRemoteModelWorker) {
         let worker = makeWorker(drafting: drafting, followerCount: followerCount)
-        var context = makeLanguageContext(
-            eosTokenIds: [], tokenizer: tokenizer, toolCallFormat: nil)
-        context.model = try ClusterLanguageModel.connect(over: worker)
+        let context = makeLanguageContext(
+            eosTokenIds: [], tokenizer: tokenizer, toolCallFormat: nil
+        ).serving(through: try ClusterLanguageModel.connect(over: worker))
         let model = Self.makeLanguageModel(
             serving: context, weights: weights, capabilities: capabilities,
             resolver: DefaultConfigurationResolver(), speculativeDecoding: speculativeDecoding,

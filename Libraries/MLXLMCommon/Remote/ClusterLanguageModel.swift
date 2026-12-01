@@ -55,6 +55,14 @@ public final class ClusterLanguageModel: Module, LanguageModel, SuppressedTokens
     /// cannot draft for a model whose forward runs in a worker.
     public let mtpDrafter: RemoteMTPDrafter?
 
+    /// Guards ``learnedCachesCanLoseRewind``.
+    private let rewindLossLock = NSLock()
+
+    /// Whether some cache of the worker's model can lose its rewind, once the model learned
+    /// it: from the local model of its checkpoint (``learnCachesCanLoseRewind(from:)``), or
+    /// from the status of a cache of no quantization it made. Nil before.
+    private var learnedCachesCanLoseRewind: Bool?
+
     /// Makes a model over `session`, whose worker reported `capabilities`.
     private init(session: RemoteModelSession, capabilities: RemoteModelCapabilities) {
         self.session = session
@@ -162,9 +170,31 @@ public final class ClusterLanguageModel: Module, LanguageModel, SuppressedTokens
         let id = session.makeCacheID()
         let status = try session.perform(.newCache(id, quantization: quantization))
             .cacheStatus(of: "newCache")
+        if quantization == nil {
+            learnCachesCanLoseRewind(status.canLoseRewind)
+        }
         return [
             RemoteKVCache(id: id, session: session, status: status, quantization: quantization)
         ]
+    }
+
+    /// Takes what `localModel`, the local model of the checkpoint the worker runs, answers to
+    /// ``PromptCacheCheckpoint/applies(to:)``: its caches are of the kinds the caches of the
+    /// worker are, and it makes them in this process, with no op.
+    ///
+    /// - Parameter localModel: The model this model takes the place of.
+    package func learnCachesCanLoseRewind(from localModel: any LanguageModel) {
+        learnCachesCanLoseRewind(PromptCacheCheckpoint.applies(to: localModel))
+    }
+
+    /// Keeps `canLoseRewind` as the answer of ``cachesCanLoseRewind``, unless the model
+    /// learned one already.
+    private func learnCachesCanLoseRewind(_ canLoseRewind: Bool) {
+        rewindLossLock.withLock {
+            if learnedCachesCanLoseRewind == nil {
+                learnedCachesCanLoseRewind = canLoseRewind
+            }
+        }
     }
 
     /// Begins a request on the worker, prefills all but the tail of the prompt in chunks, and
@@ -440,5 +470,25 @@ public final class ClusterLanguageModel: Module, LanguageModel, SuppressedTokens
     /// The token ids of `tokens`, one sequence of any rank.
     private static func tokenIDs(of tokens: MLXArray) -> [Int32] {
         tokens.flattened().asType(.int32).asArray(Int32.self)
+    }
+}
+
+extension ClusterLanguageModel: CacheRewindLossDescribing {
+
+    /// Whether some cache of the worker's model cannot rewind, or can stop being able to, which
+    /// ``PromptCacheCheckpoint/applies(to:)`` asks on every turn.
+    ///
+    /// A model the load put in the place of the local model
+    /// (``loadClusterModelContext(from:using:transport:)``), or one that made a cache of no
+    /// quantization, answers what it learned, with no op. Any other model makes one cache of
+    /// no parameters on the worker, learns the answer from its status, and releases it; every
+    /// later ask reads what it learned. A model whose cache fails answers `false` and learns
+    /// nothing.
+    package var cachesCanLoseRewind: Bool {
+        if let learned = rewindLossLock.withLock({ learnedCachesCanLoseRewind }) {
+            return learned
+        }
+        guard let probe = try? newCache(parameters: nil) else { return false }
+        return PromptCacheCheckpoint.applies(to: probe)
     }
 }

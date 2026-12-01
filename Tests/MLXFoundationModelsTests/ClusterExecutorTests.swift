@@ -107,6 +107,30 @@ struct ClusterExecutorTests {
         #expect((clustered[1].usage.first?.cachedPromptTokenCount ?? 0) > 0)
     }
 
+    /// The ``RemoteModelOp/newCache(_:quantization:)`` ops of `requests`.
+    private static func newCacheCount(_ requests: [RemoteModelRequest]) -> Int {
+        requests.filter { request in
+            guard case .newCache = request.op else { return false }
+            return true
+        }.count
+    }
+
+    /// Each turn asks whether the model is hybrid (`PromptCacheCheckpoint.applies(to:)`). The
+    /// cluster model answers from what its load learned, so the worker makes the one cache of
+    /// the conversation and no cache to answer the question.
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    @Test
+    func aClusteredSessionOfTwoTurnsMakesOneCacheOnTheWorker() async throws {
+        let weights = try makeScriptedWeightsDirectory()
+        defer { try? FileManager.default.removeItem(at: weights) }
+        let models = try Models(weights: weights, capabilities: [])
+        let prompts = [Self.prompt, Self.followUp].map(models.fixture.text(for:))
+
+        _ = try await Self.respond(models.clustered, to: prompts)
+
+        #expect(Self.newCacheCount(models.worker.requests) == 1)
+    }
+
     /// The models of a fixture whose attention caches quantize, under affine 8-bit KV-cache
     /// compression.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
@@ -160,9 +184,9 @@ struct ClusterExecutorTests {
     /// The quantization of each new cache of `requests` that a later forward runs tokens into,
     /// in the order of the new caches: nil for one of no quantization.
     ///
-    /// The executor also makes a cache it never feeds: `PromptCacheCheckpoint.applies(to:)`
-    /// makes one cache with no parameters to ask whether the model is hybrid. That cache
-    /// holds no token and is left out.
+    /// A cache no forward runs into holds no token and is left out, for example the one cache
+    /// of no parameters a cluster model that has not learned whether it is hybrid makes to ask
+    /// (`PromptCacheCheckpoint.applies(to:)`).
     private static func generationCacheQuantizations(
         _ requests: [RemoteModelRequest]
     ) -> [RemoteKVCacheQuantization?] {
