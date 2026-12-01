@@ -79,6 +79,16 @@ public final class RemoteKVCache: KVCache {
         status.rewindLimit.allows(positions)
     }
 
+    /// Whether every layer could still rewind all but the first step of a decode op that
+    /// appends `positions` positions: a recurrent layer through the checkpoints the worker
+    /// keeps of its steps, any other layer by a trim.
+    ///
+    /// - Parameter positions: The positions the op would append.
+    /// - Returns: The answer the worker reported.
+    package func isDecodeRewindable(after positions: Int) -> Bool {
+        status.decodeRewindLimit.allows(positions)
+    }
+
     // MARK: - Ops on the worker
 
     /// Drops the newest `n` positions on the worker.

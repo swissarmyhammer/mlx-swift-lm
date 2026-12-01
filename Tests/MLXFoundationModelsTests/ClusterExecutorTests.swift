@@ -455,22 +455,44 @@ struct ClusterExecutorTests {
     }
 
     /// The forwards a worker runs before it loses a member: the prompt and a few decode steps,
-    /// thus the loss strikes in the middle of the answer.
+    /// thus the loss strikes in the middle of the answer of a turn that reads the logits of each
+    /// step, as a guided turn does.
     private static let forwardsBeforeLoss = 8
+
+    /// The decode ops a worker runs after the prompt before it loses a member: the decode op
+    /// that carries the tail of the prompt and samples the first token, and the decode op of
+    /// several steps after it, thus the loss strikes the next decode op, in the middle of the
+    /// answer.
+    private static let decodeOpsBeforeLoss = 2
 
     /// The member the worker loses.
     private static let lostMember = "m5u2.local"
 
-    /// A session of a clustered model whose worker loses ``lostMember`` after
-    /// ``forwardsBeforeLoss`` forwards, and the text of ``prompt``.
+    /// The forwards that prefill the prompt of one greedy turn before its first decode op: the
+    /// executor prefills to its prompt-cache checkpoints first. A turn on a fresh worker counts
+    /// them.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    private static func makeSessionThatLosesAMember(weights: URL) throws -> (
+    private static func promptForwardCount(weights: URL) async throws -> Int {
+        let fixture = try Qwen35MTPFixture()
+        let (model, worker) = try fixture.makeClusteredLanguageModel(weights: weights)
+        _ = try await LanguageModelSession(model: model, instructions: instructions).respond(
+            to: fixture.text(for: prompt), options: greedy)
+        return worker.requests.prefix { if case .decode = $0.op { false } else { true } }
+            .filter { if case .forward = $0.op { true } else { false } }.count
+    }
+
+    /// A session of a clustered model whose worker loses ``lostMember`` after the forwards of
+    /// the prompt and ``decodeOpsBeforeLoss`` decode ops, and the text of ``prompt``.
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    private static func makeSessionThatLosesAMember(weights: URL) async throws -> (
         session: LanguageModelSession, prompt: String
     ) {
+        let forwardsBeforeDecodeLoss =
+            try await promptForwardCount(weights: weights) + decodeOpsBeforeLoss
         let fixture = try Qwen35MTPFixture()
         let (model, worker) = try fixture.makeClusteredLanguageModel(weights: weights)
         worker.failForwards(
-            after: forwardsBeforeLoss, with: InProcessMemberLoss(lostMember: lostMember))
+            after: forwardsBeforeDecodeLoss, with: InProcessMemberLoss(lostMember: lostMember))
         let session = LanguageModelSession(model: model, instructions: instructions)
         return (session, fixture.text(for: prompt))
     }
@@ -480,7 +502,7 @@ struct ClusterExecutorTests {
     func aResponseWhoseForwardLosesAMemberThrowsTheLoss() async throws {
         let weights = try makeScriptedWeightsDirectory()
         defer { try? FileManager.default.removeItem(at: weights) }
-        let (session, prompt) = try Self.makeSessionThatLosesAMember(weights: weights)
+        let (session, prompt) = try await Self.makeSessionThatLosesAMember(weights: weights)
 
         await #expect(throws: ClusterModelError.memberLost(Self.lostMember)) {
             _ = try await session.respond(to: prompt, options: Self.greedy)
@@ -492,7 +514,7 @@ struct ClusterExecutorTests {
     func aStreamWhoseForwardLosesAMemberThrowsTheLossAfterItsSnapshots() async throws {
         let weights = try makeScriptedWeightsDirectory()
         defer { try? FileManager.default.removeItem(at: weights) }
-        let (session, prompt) = try Self.makeSessionThatLosesAMember(weights: weights)
+        let (session, prompt) = try await Self.makeSessionThatLosesAMember(weights: weights)
         var snapshotCount = 0
 
         await #expect(throws: ClusterModelError.memberLost(Self.lostMember)) {

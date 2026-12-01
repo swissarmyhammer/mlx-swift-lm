@@ -108,7 +108,10 @@ public enum RemoteModelProtocol {
     /// adds the quantization of ``RemoteModelOp/newCache(_:quantization:)``,
     /// ``RemoteModelOp/quantize(_:)`` and ``RemoteCacheStatus/awaitsQuantization``. Version 6
     /// adds ``RemoteModelOp/decode(_:)``, whose rank 0 samples and answers with token ids.
-    public static let version: Int32 = 6
+    /// Version 7 adds ``RemoteCacheStatus/decodeRewindLimit``: a worker keeps checkpoints of
+    /// the decode steps of an op on a recurrent layer, so a decode op on a hybrid cache runs
+    /// several steps and rewinds those the app does not take.
+    public static let version: Int32 = 7
 
     /// The oldest version an app of this version still drives. An app sends a worker of an
     /// older version than ``decodeVersion`` no ``RemoteModelOp/decode(_:)``, and reads the
@@ -117,6 +120,11 @@ public enum RemoteModelProtocol {
 
     /// The first version whose worker runs ``RemoteModelOp/decode(_:)``.
     public static let decodeVersion: Int32 = 6
+
+    /// The first version whose worker rewinds the decode steps of an op on a recurrent layer,
+    /// and reports how far in ``RemoteCacheStatus/decodeRewindLimit``. An app runs one step per
+    /// op on a hybrid cache of an older worker.
+    public static let decodeRewindVersion: Int32 = 7
 
     /// The most tokens one forward carries. A prefill longer than this goes in several forwards.
     public static let maximumChunkTokenCount = 1024
@@ -428,6 +436,13 @@ public struct RemoteModelCapabilities: Codable, Sendable, Hashable {
     /// ``RemoteModelProtocol/decodeVersion`` or later.
     public var runsDecode: Bool {
         protocolVersion >= RemoteModelProtocol.decodeVersion
+    }
+
+    /// Whether the worker rewinds the decode steps of an op on a recurrent layer, as far as
+    /// ``RemoteCacheStatus/decodeRewindLimit`` reports: it speaks
+    /// ``RemoteModelProtocol/decodeRewindVersion`` or later.
+    package var rewindsDecodeSteps: Bool {
+        protocolVersion >= RemoteModelProtocol.decodeRewindVersion
     }
 
     /// Makes the capabilities of a worker.

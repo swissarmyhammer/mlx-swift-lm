@@ -36,6 +36,18 @@ public enum RemoteRewindLimit: Codable, Sendable, Hashable {
         }
     }
 
+    /// This limit, or `positions` when that is smaller: the largest count both accept.
+    ///
+    /// - Parameter positions: The most positions the other limit accepts.
+    /// - Returns: The limit.
+    func capped(at positions: Int) -> RemoteRewindLimit {
+        switch self {
+        case .always: .within(positions)
+        case .within(let limit): .within(Swift.min(limit, positions))
+        case .never: .never
+        }
+    }
+
     /// The limit of `caches`: the largest count each of them accepts.
     ///
     /// ``KVCache/isTrimmable(after:)`` holds up to some count and fails past it, thus a binary
@@ -101,6 +113,16 @@ public struct RemoteCacheStatus: Codable, Sendable, Hashable {
     /// converts. False for a cache of no quantization, and once every layer converted.
     public let awaitsQuantization: Bool
 
+    /// How many positions one ``RemoteModelOp/decode(_:)`` may append and still rewind all but
+    /// its first step. A recurrent layer, which cannot trim, rewinds the steps of an op through
+    /// the checkpoint the worker keeps before each step after the first, thus a hybrid cache
+    /// allows one position more than its checkpoints, within the limit of its other layers. On
+    /// a cache of no recurrent layer it is ``rewindLimit``.
+    ///
+    /// A worker older than ``RemoteModelProtocol/decodeRewindVersion`` does not send it; its
+    /// status decodes with ``rewindLimit`` in its place.
+    public let decodeRewindLimit: RemoteRewindLimit
+
     /// Makes a status.
     ///
     /// - Parameters:
@@ -113,10 +135,12 @@ public struct RemoteCacheStatus: Codable, Sendable, Hashable {
     ///   - canLoseRewind: Whether some layer cannot rewind or can stop being able to.
     ///   - residentByteCount: The bytes the caches hold on the worker.
     ///   - awaitsQuantization: Whether the quantization of the caches has a layer to convert.
+    ///   - decodeRewindLimit: How many positions one decode op may append and still rewind all
+    ///     but its first step, or nil for `rewindLimit`.
     public init(
         offset: Int, maxSize: Int?, evictedTokenCount: Int, isTrimmable: Bool, maxTrimCount: Int,
         rewindLimit: RemoteRewindLimit, canLoseRewind: Bool, residentByteCount: Int,
-        awaitsQuantization: Bool = false
+        awaitsQuantization: Bool = false, decodeRewindLimit: RemoteRewindLimit? = nil
     ) {
         self.offset = offset
         self.maxSize = maxSize
@@ -127,6 +151,28 @@ public struct RemoteCacheStatus: Codable, Sendable, Hashable {
         self.canLoseRewind = canLoseRewind
         self.residentByteCount = residentByteCount
         self.awaitsQuantization = awaitsQuantization
+        self.decodeRewindLimit = decodeRewindLimit ?? rewindLimit
+    }
+
+    /// Decodes a status, also one of a worker older than
+    /// ``RemoteModelProtocol/decodeRewindVersion``, which sends no ``decodeRewindLimit``.
+    ///
+    /// - Parameter decoder: The decoder.
+    /// - Throws: The error of the decoder.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            offset: try container.decode(Int.self, forKey: .offset),
+            maxSize: try container.decodeIfPresent(Int.self, forKey: .maxSize),
+            evictedTokenCount: try container.decode(Int.self, forKey: .evictedTokenCount),
+            isTrimmable: try container.decode(Bool.self, forKey: .isTrimmable),
+            maxTrimCount: try container.decode(Int.self, forKey: .maxTrimCount),
+            rewindLimit: try container.decode(RemoteRewindLimit.self, forKey: .rewindLimit),
+            canLoseRewind: try container.decode(Bool.self, forKey: .canLoseRewind),
+            residentByteCount: try container.decode(Int.self, forKey: .residentByteCount),
+            awaitsQuantization: try container.decode(Bool.self, forKey: .awaitsQuantization),
+            decodeRewindLimit: try container.decodeIfPresent(
+                RemoteRewindLimit.self, forKey: .decodeRewindLimit))
     }
 
     /// The status of `caches`, the cache of each layer of one handle, as a worker reports it.
@@ -136,16 +182,36 @@ public struct RemoteCacheStatus: Codable, Sendable, Hashable {
     ///     them.
     ///   - awaitsQuantization: Whether the quantization of the caches has a layer to convert.
     public init(describing caches: [any KVCache], awaitsQuantization: Bool = false) {
+        let rewindLimit = RemoteRewindLimit(of: caches)
         self.init(
             offset: caches.first?.offset ?? 0,
             maxSize: caches.compactMap(\.maxSize).min(),
             evictedTokenCount: KVCacheTree.maxEvictedTokenCount(in: caches),
             isTrimmable: canTrimPromptCache(caches),
             maxTrimCount: caches.map(\.maxTrimCount).min() ?? 0,
-            rewindLimit: RemoteRewindLimit(of: caches),
+            rewindLimit: rewindLimit,
             canLoseRewind: PromptCacheCheckpoint.applies(to: caches),
             residentByteCount: caches.reduce(0) { $0 + $1.residentByteCount },
-            awaitsQuantization: awaitsQuantization)
+            awaitsQuantization: awaitsQuantization,
+            decodeRewindLimit: Self.decodeRewindLimit(of: caches, rewindLimit: rewindLimit))
+    }
+
+    /// How many positions one decode op on `caches` may append and still rewind all but its
+    /// first step: a layer that rewinds through its slots (``MambaCache/rewindingBySlots(_:)``)
+    /// keeps a checkpoint before each step after the first, up to
+    /// ``MambaCache/mostStepCheckpoints``, and every other layer rewinds as it rewinds any
+    /// positions.
+    ///
+    /// - Parameters:
+    ///   - caches: The cache of each layer.
+    ///   - rewindLimit: The rewind limit of `caches`, which a cache of no such layer keeps.
+    /// - Returns: The limit.
+    private static func decodeRewindLimit(
+        of caches: [any KVCache], rewindLimit: RemoteRewindLimit
+    ) -> RemoteRewindLimit {
+        let others = caches.filter { MambaCache.rewindingBySlots($0) == nil }
+        guard others.count < caches.count else { return rewindLimit }
+        return RemoteRewindLimit(of: others).capped(at: MambaCache.mostStepCheckpoints + 1)
     }
 
     /// This status with `bytes` more on the worker, which state beside the caches holds, such
@@ -158,7 +224,7 @@ public struct RemoteCacheStatus: Codable, Sendable, Hashable {
             offset: offset, maxSize: maxSize, evictedTokenCount: evictedTokenCount,
             isTrimmable: isTrimmable, maxTrimCount: maxTrimCount, rewindLimit: rewindLimit,
             canLoseRewind: canLoseRewind, residentByteCount: residentByteCount + bytes,
-            awaitsQuantization: awaitsQuantization)
+            awaitsQuantization: awaitsQuantization, decodeRewindLimit: decodeRewindLimit)
     }
 }
 

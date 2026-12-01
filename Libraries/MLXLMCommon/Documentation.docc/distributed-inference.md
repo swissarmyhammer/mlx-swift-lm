@@ -184,6 +184,13 @@ the app would draw with, from the same keys for a seeded sampler, so the tokens 
 logits path. The guided loop, log probabilities and logit processors of the app keep reading
 the logits.
 
+An op runs only as many steps as the cache can rewind all but the first of, so that the app can
+drop the steps the consumer did not take when the generation ends. A recurrent layer cannot
+trim. A worker of ``RemoteModelProtocol/decodeRewindVersion`` or later keeps a checkpoint of
+each recurrent layer before each step of an op after the first, and reports how far it rewinds
+in ``RemoteCacheStatus/decodeRewindLimit``, so an op on a hybrid cache runs several steps. On an
+older worker such a cache runs one step per op.
+
 Rank 0 announces each request to every rank as ``RemoteOpAnnouncement`` words: a fixed-size
 `Int32` buffer that ``RemoteOpAnnouncement/exchange(_:group:)`` sums across the group, rank 0
 writing the op and every other rank zeros. Between turns rank 0 announces a park
