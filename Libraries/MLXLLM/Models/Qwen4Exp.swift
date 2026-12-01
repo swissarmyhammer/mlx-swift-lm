@@ -952,6 +952,23 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
         return LMOutput(logits: logits, state: emitted)
     }
 
+    /// The prefill step when the caller sets none: the 2048-token step of Qwen 3.5
+    /// (`MLXLMCommon.Qwen35PrefillPolicy.defaultStepSize`). Past the indexer budget a step
+    /// passes the indexer's boolean mask to the attention; once its block scores pass
+    /// `Qwen4ExpIndexer.scoreBufferBudgetBytes` the indexer scores its rows in chunks of
+    /// `Qwen4ExpIndexer.scoredRowsPerChunk`, so its score buffer stays that of a step of 512.
+    public var defaultPrefillStepSize: Int { Qwen35PrefillPolicy.defaultStepSize }
+
+    /// The largest prefill step, also when the caller sets a step:
+    /// `MLXLMCommon.Qwen35PrefillPolicy.maximumStepSize(queryHeads:kvHeads:headDimension:)` of
+    /// the attention shape. Qwen3.8-Flash-Next (24 query heads, 2 KV heads of 256) makes whole
+    /// head groups, so it has none.
+    public var maximumPrefillStepSize: Int? {
+        let text = configuration.textConfiguration
+        return Qwen35PrefillPolicy.maximumStepSize(
+            queryHeads: text.attentionHeads, kvHeads: text.kvHeads, headDimension: text.headDim)
+    }
+
     /// One cache per layer: an `ArraysCache` for a linear layer (four slots with a PLE), and a
     /// `CacheList` of the attention cache and the ``Qwen4ExpIndexerKeyCache`` for a
     /// full-attention layer.

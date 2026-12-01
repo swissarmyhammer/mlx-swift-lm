@@ -255,6 +255,14 @@ struct Qwen4ExpPositions {
     func padding(rows: Int) -> MLXArray {
         leftPadding?.asType(.int32) ?? MLXArray.zeros([rows], dtype: .int32)
     }
+
+    /// The positions of the tokens of the call from its token `tokens` on.
+    ///
+    /// - Parameter tokens: The tokens of the call before the first one of the result.
+    /// - Returns: The positions of a call that starts `tokens` tokens later.
+    func advanced(by tokens: Int) -> Qwen4ExpPositions {
+        Qwen4ExpPositions(cacheOffset: cacheOffset + tokens, leftPadding: leftPadding)
+    }
 }
 
 /// The QSA indexer of qwen4_exp: it picks, for each query, a budget of compressed key blocks of
@@ -292,6 +300,36 @@ final class Qwen4ExpIndexer: Module {
 
     /// The width of the value placeholder of the indexer cache: nothing reads the values.
     private static let placeholderValueWidth = 1
+
+    /// The most query rows the indexer scores at once when a call's block scores pass
+    /// ``scoreBufferBudgetBytes``: the generic prefill step. The float32 block scores of a call
+    /// hold `rows * keys / compressRatio * heads` numbers, so a prefill step of 2048 rows at 100k
+    /// keys scores its rows in chunks of this many and keeps the score buffer of a step of 512
+    /// (about 0.2 GB per layer, not 0.8 GB).
+    static let scoredRowsPerChunk = PrefillParameters.defaultStepSize
+
+    /// The bytes of float32 block scores up to which a call scores every row at once: those of
+    /// a step of 2048 rows at 32k keys. Each chunk is evaluated before the next, a sync that
+    /// cost a step of 2048 rows at 8k keys about a fifth of its time, so a call below the
+    /// budget keeps one chunk.
+    static let scoreBufferBudgetBytes = 256 << 20
+
+    /// The bytes of one float32 block score.
+    private static let scoreBytes = MemoryLayout<Float>.size
+
+    /// The query rows of each chunk of a call: every row while its block scores fit in
+    /// ``scoreBufferBudgetBytes``, else ``scoredRowsPerChunk``.
+    ///
+    /// - Parameters:
+    ///   - batch: The rows of the batch.
+    ///   - tokens: The queries of the call.
+    ///   - keyCount: The keys of the cache.
+    /// - Returns: The query rows of each chunk.
+    private func rowsPerChunk(batch: Int, tokens: Int, keyCount: Int) -> Int {
+        let bytesPerRow = batch * (keyCount / compressRatio) * heads * Self.scoreBytes
+        return tokens * bytesPerRow > Self.scoreBufferBudgetBytes
+            ? Self.scoredRowsPerChunk : tokens
+    }
 
     init(_ configuration: Qwen4ExpAttentionConfiguration) {
         let c = configuration
@@ -367,6 +405,11 @@ final class Qwen4ExpIndexer: Module {
 
     /// The mask of the blocks that each query picks, and of its own partial block.
     ///
+    /// A call whose block scores pass ``scoreBufferBudgetBytes``, a long prefill step, scores
+    /// its rows ``scoredRowsPerChunk`` at a time and evaluates each chunk's mask before the
+    /// next, so the float32 block scores of only one chunk are alive. Any other call, a decode
+    /// step or a verify among them, is one chunk and evaluates nothing here.
+    ///
     /// - Parameters:
     ///   - queries: The queries of the call, shape `[batch, tokens, heads, headDim]`.
     ///   - keys: Every key, shape `[batch, keys, headDim]`.
@@ -375,6 +418,59 @@ final class Qwen4ExpIndexer: Module {
     private func sparseMask(queries: MLXArray, keys: MLXArray, positions: Qwen4ExpPositions)
         -> MLXArray
     {
+        sparseMask(
+            queries: queries, keys: keys, positions: positions,
+            chunkRows: rowsPerChunk(
+                batch: queries.dim(0), tokens: queries.dim(1), keyCount: keys.dim(1)))
+    }
+
+    /// The mask of ``sparseMask(queries:keys:positions:)``, scored `chunkRows` query rows at a
+    /// time.
+    ///
+    /// - Parameters:
+    ///   - queries: The queries of the call, shape `[batch, tokens, heads, headDim]`.
+    ///   - keys: Every key, shape `[batch, keys, headDim]`.
+    ///   - positions: The positions of the call.
+    ///   - chunkRows: The query rows of each chunk; each chunk of a call of several is
+    ///     evaluated before the next.
+    /// - Returns: The boolean mask, shape `[batch, 1, tokens, keys]`.
+    func sparseMask(
+        queries: MLXArray, keys: MLXArray, positions: Qwen4ExpPositions, chunkRows: Int
+    ) -> MLXArray {
+        let tokens = queries.dim(1)
+        let pooled = pooledBlocks(keys, positions: positions)
+        let starts = Array(stride(from: 0, to: tokens, by: chunkRows))
+        let chunks = starts.map { start in
+            let end = min(start + chunkRows, tokens)
+            let chunk = chunkMask(
+                queries: queries[0..., start ..< end], keys: keys, pooled: pooled,
+                positions: positions.advanced(by: start),
+                firstQueryColumn: keys.dim(1) - tokens + start)
+            // MLX evaluates one graph of every chunk at once, which holds the scores of all of
+            // them; each chunk is evaluated before the next is built, so only one is alive.
+            if starts.count > 1 {
+                eval(chunk)
+            }
+            return chunk
+        }
+        let mask = chunks.count == 1 ? chunks[0] : concatenated(chunks, axis: 1)
+        return mask.expandedDimensions(axis: 1)
+    }
+
+    /// The mask of the blocks that each query of one chunk of ``scoredRowsPerChunk`` rows picks,
+    /// and of its own partial block.
+    ///
+    /// - Parameters:
+    ///   - queries: The queries of the chunk, shape `[batch, rows, heads, headDim]`.
+    ///   - keys: Every key, shape `[batch, keys, headDim]`.
+    ///   - pooled: The pooled blocks of ``pooledBlocks(_:positions:)``.
+    ///   - positions: The positions of the first row of the chunk.
+    ///   - firstQueryColumn: The key column of the first row of the chunk.
+    /// - Returns: The boolean mask, shape `[batch, rows, keys]`.
+    private func chunkMask(
+        queries: MLXArray, keys: MLXArray, pooled: MLXArray, positions: Qwen4ExpPositions,
+        firstQueryColumn: Int
+    ) -> MLXArray {
         let batch = queries.dim(0)
         let tokens = queries.dim(1)
         let keyCount = keys.dim(1)
@@ -382,8 +478,7 @@ final class Qwen4ExpIndexer: Module {
         let blockCount = keyCount / compressRatio
 
         let scores = blockScores(
-            queries: queries, pooled: pooledBlocks(keys, positions: positions),
-            ropeOffset: positions.ropeOffset)
+            queries: queries, pooled: pooled, ropeOffset: positions.ropeOffset)
 
         // Only blocks fully in the query's past; positions exclude the padding.
         let queryPositions = positions.firstPositions + MLXArray(Int32(0) ..< Int32(tokens))
@@ -398,8 +493,9 @@ final class Qwen4ExpIndexer: Module {
             scores: which(visible, scores, MLXArray(-Float.infinity)), visible: visible,
             padding: padding, keyCount: keyCount)
         let own = ownPartialBlock(
-            completeBlocks: completeBlocks, padding: padding, tokens: tokens, keyCount: keyCount)
-        return (picked .|| own).expandedDimensions(axis: 1)
+            completeBlocks: completeBlocks, padding: padding, firstQueryColumn: firstQueryColumn,
+            tokens: tokens, keyCount: keyCount)
+        return picked .|| own
     }
 
     /// The mean of each block of ``compressRatio`` keys after a row's padding, normalized and
@@ -479,15 +575,19 @@ final class Qwen4ExpIndexer: Module {
     /// - Parameters:
     ///   - completeBlocks: The complete blocks before each query, shape `[batch, tokens]`.
     ///   - padding: The left padding of each row, shape `[batch]`.
-    ///   - tokens: The queries of the call.
+    ///   - firstQueryColumn: The key column of the first query.
+    ///   - tokens: The queries.
     ///   - keyCount: The keys of the cache.
     /// - Returns: The boolean mask, shape `[batch, tokens, keys]`.
     private func ownPartialBlock(
-        completeBlocks: MLXArray, padding: MLXArray, tokens: Int, keyCount: Int
+        completeBlocks: MLXArray, padding: MLXArray, firstQueryColumn: Int, tokens: Int,
+        keyCount: Int
     ) -> MLXArray {
         let ownStart = completeBlocks * Int32(compressRatio) + padding.reshaped(-1, 1)
         let columns = MLXArray(Int32(0) ..< Int32(keyCount))
-        let queryColumns = MLXArray(Int32(keyCount - tokens) ..< Int32(keyCount)).reshaped(-1, 1)
+        let queryColumns = MLXArray(
+            Int32(firstQueryColumn) ..< Int32(firstQueryColumn + tokens)
+        ).reshaped(-1, 1)
         return (columns .>= ownStart.expandedDimensions(axis: -1)) .&& (columns .<= queryColumns)
     }
 }
