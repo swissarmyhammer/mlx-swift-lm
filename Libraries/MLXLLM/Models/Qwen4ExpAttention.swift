@@ -58,6 +58,174 @@ enum Qwen4ExpAttentionCacheChild {
     static let indexer = 1
 }
 
+/// The cache of the indexer keys of a qwen4_exp full attention layer: the keys, beside a
+/// one-wide placeholder for the values that nothing reads.
+///
+/// It is an `AuxiliaryKVCache`. The indexer picks blocks with these keys and never attends over
+/// them, so KV quantization (affine, TurboQuant, variance-normalized), the capacity of a window
+/// and ``KVCacheStatus`` leave it alone, while generation still trims, copies, checkpoints and
+/// saves it with the attention cache beside it.
+///
+/// Beside a rotating attention window it keeps no keys. The indexer pools its key blocks by
+/// absolute position from the first token, which a ring that evicts and reorders its rows
+/// cannot give, so the window bounds the past of each query instead and the indexer gives no
+/// mask (see ``Qwen4ExpIndexer``). The cache then counts the tokens only, to stay in step with
+/// the attention cache through trims, rewinds and saves.
+final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache, PromptCacheRestorable {
+    /// The class name of the cache in a prompt cache file.
+    override class var serializedClassName: String? { "MLXLLM.Qwen4ExpIndexerKeyCache" }
+
+    /// Registers the type for prompt cache files once, on first use, so that a file saved in
+    /// another process loads.
+    private static let registration: Void = {
+        try! registerKVCacheType(Qwen4ExpIndexerKeyCache.self)
+    }()
+
+    /// The meta state of a cache that keeps the keys.
+    private static let keysMode = "keys"
+
+    /// The meta state of a cache that counts the tokens only.
+    private static let countMode = "count"
+
+    /// The values of the meta state: the mode, then the offset.
+    private static let metaStateCount = 2
+
+    /// The place of the mode in the meta state.
+    private static let modeIndex = 0
+
+    /// The place of the offset in the meta state.
+    private static let offsetIndex = 1
+
+    /// The arrays of the state of a cache that holds keys: the keys and the placeholder.
+    private static let keysStateCount = 2
+
+    /// The axis of the tokens in a `[batch, heads, tokens, dim]` key array.
+    private static let tokenAxis = 2
+
+    /// Whether the cache keeps the keys: `false` beside a rotating attention window.
+    let storesKeys: Bool
+
+    /// The keys and the value placeholder, while ``storesKeys``.
+    private var storage = KVCacheSimple()
+
+    /// A cache that keeps the keys, or beside a window one that counts the tokens only.
+    ///
+    /// - Parameter storesKeys: Whether the cache keeps the keys.
+    init(storesKeys: Bool = true) {
+        _ = Self.registration
+        self.storesKeys = storesKeys
+        super.init()
+    }
+
+    /// The mode of the meta state.
+    private var mode: String { storesKeys ? Self.keysMode : Self.countMode }
+
+    /// Appends the keys and the placeholder values of one call.
+    ///
+    /// - Returns: Every key and placeholder of the cache.
+    override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
+        precondition(storesKeys, "a windowed indexer cache counts the tokens and keeps no keys")
+        let all = storage.update(keys: keys, values: values)
+        offset = storage.offset
+        return all
+    }
+
+    /// Counts the tokens of one call, whose keys a windowed cache does not keep.
+    ///
+    /// - Parameter count: The tokens of the call.
+    func count(_ count: Int) {
+        precondition(!storesKeys, "an indexer cache that keeps keys appends them")
+        offset += count
+    }
+
+    override func innerState() -> [MLXArray] {
+        storage.innerState()
+    }
+
+    override var state: [MLXArray] {
+        get { storage.state }
+        set {
+            storage = KVCacheSimple()
+            if !newValue.isEmpty {
+                storage.state = newValue
+            }
+            offset = storage.offset
+        }
+    }
+
+    override var metaState: [String] {
+        get { [mode, String(offset)] }
+        set {
+            guard newValue.count == Self.metaStateCount,
+                let offset = Int(newValue[Self.offsetIndex])
+            else {
+                preconditionFailure("an indexer cache meta state holds its mode and its offset")
+            }
+            self.offset = offset
+        }
+    }
+
+    override var isTrimmable: Bool { true }
+
+    @discardableResult
+    override func trim(_ n: Int) -> Int {
+        let trimmed = min(offset, n)
+        if storesKeys {
+            storage.trim(trimmed)
+        }
+        offset -= trimmed
+        return trimmed
+    }
+
+    override func copy() -> any KVCache {
+        let copy = Qwen4ExpIndexerKeyCache(storesKeys: storesKeys)
+        copy.storage = storage.copy() as! KVCacheSimple
+        copy.offset = offset
+        return copy
+    }
+
+    // MARK: - Prompt cache files
+
+    /// Checks that the saved values are a cache of the mode of this one: the keys of `offset`
+    /// tokens, or no array for a counting cache.
+    ///
+    /// - Throws: ``KVCacheError`` when the values do not fit.
+    func validatePromptCacheRestore(state: [MLXArray], metaState: [String]) throws {
+        guard metaState.count == Self.metaStateCount, metaState[Self.modeIndex] == mode,
+            let offset = Int(metaState[Self.offsetIndex]), offset >= 0
+        else {
+            throw KVCacheError(
+                message: "The prompt cache holds an indexer cache of another mode or offset.")
+        }
+        let fits =
+            storesKeys
+            ? (state.isEmpty && offset == 0)
+                || (state.count == Self.keysStateCount
+                    && state.allSatisfy {
+                        $0.ndim > Self.tokenAxis && $0.dim(Self.tokenAxis) == offset
+                    })
+            : state.isEmpty
+        guard fits else {
+            throw KVCacheError(
+                message: "The prompt cache holds indexer keys that do not fit their offset.")
+        }
+    }
+
+    func restorePromptCache(state: [MLXArray], metaState: [String]) {
+        self.state = state
+        self.metaState = metaState
+    }
+
+    /// Rebuilds the cache from the values that a prompt cache file saved.
+    override class func restore(state: [MLXArray], metaState: [String]) throws -> any KVCache {
+        let cache = Qwen4ExpIndexerKeyCache(
+            storesKeys: metaState.indices.contains(modeIndex) && metaState[modeIndex] == keysMode)
+        try cache.validatePromptCacheRestore(state: state, metaState: metaState)
+        cache.restorePromptCache(state: state, metaState: metaState)
+        return cache
+    }
+}
+
 /// The positions of the tokens of one call, per row of the batch.
 ///
 /// A left-padded row starts its real tokens after its padding, so its positions are the buffer
@@ -150,10 +318,16 @@ final class Qwen4ExpIndexer: Module {
     ///   - cache: The indexer cache, which this call extends, or `nil` for no past.
     ///   - leftPadding: The left padding of each row, shape `[batch]`, or `nil`.
     /// - Returns: The boolean mask of the kept keys, shape `[batch, 1, tokens, keys]`, causal and
-    ///   without padding, or `nil` when every past token fits in the budget.
+    ///   without padding, or `nil` when every past token fits in the budget or a window bounds
+    ///   the past (a ``Qwen4ExpIndexerKeyCache`` that keeps no keys).
     func callAsFunction(_ x: MLXArray, cache: KVCache?, leftPadding: MLXArray? = nil) -> MLXArray? {
         let batch = x.dim(0)
         let tokens = x.dim(1)
+        // Beside a window the window bounds the past: the window mask is enough.
+        if let windowed = cache as? Qwen4ExpIndexerKeyCache, !windowed.storesKeys {
+            windowed.count(tokens)
+            return nil
+        }
         let projected = indexQKProj(x)
         let queryWidth = heads * headDim
         let positions = Qwen4ExpPositions(cacheOffset: cache?.offset ?? 0, leftPadding: leftPadding)
@@ -360,7 +534,28 @@ final class Qwen4ExpAttention: Module {
 
     /// A new cache for one layer: the attention keys and values, then the indexer keys.
     static func makeCache() -> CacheList {
-        CacheList(KVCacheSimple(), KVCacheSimple())
+        CacheList(KVCacheSimple(), Qwen4ExpIndexerKeyCache())
+    }
+
+    /// A new cache for one layer under the parameters of a generation: the attention cache of
+    /// ``makeAttentionKVCache(parameters:)``, a ``RotatingKVCache`` under a window, then the
+    /// indexer cache, which beside a window counts the tokens and keeps no keys (see
+    /// ``Qwen4ExpIndexerKeyCache``).
+    ///
+    /// KV quantization converts the attention cache later, as the plan of the generation
+    /// reaches its start, and never the indexer cache.
+    ///
+    /// mlx-lm makes `CacheList(KVCache(), KVCache())` whatever the parameters. A window here
+    /// replaces the sparse attention of the indexer with the window: each query attends to the
+    /// window, at most `maxKVSize` tokens, which is the rule of the indexer (every past token
+    /// in the budget needs no mask) for a window no longer than `indexer_budget`.
+    ///
+    /// - Parameter parameters: The parameters of the generation, or `nil`.
+    /// - Throws: ``KVCacheConfigurationError`` when the request is invalid.
+    static func makeCache(parameters: GenerateParameters?) throws -> CacheList {
+        let attention = try makeAttentionKVCache(parameters: parameters)
+        return CacheList(
+            attention, Qwen4ExpIndexerKeyCache(storesKeys: !(attention is RotatingKVCache)))
     }
 
     /// The attention of `x` over the past in `cache`.

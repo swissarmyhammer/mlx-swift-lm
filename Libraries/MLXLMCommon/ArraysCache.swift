@@ -140,6 +140,15 @@ public class ArraysCache: BaseKVCache {
         lengths
     }
 
+    /// The left padding that each row of the batch started with, or `nil` without padding.
+    ///
+    /// ``advance(_:)`` moves the left padding back and ``offset`` forward by the same count, so
+    /// their sum stays the padding of the first call. A model whose attention caches keep no
+    /// batch metadata reads the padding of its rows here, until ``finalize()`` clears it.
+    package var sequenceLeftPadding: MLXArray? {
+        leftPadding.map { $0 + offset }
+    }
+
     internal var leftPaddingValues: [Int]? {
         guard let leftPadding else { return nil }
         return leftPadding.asArray(Int.self)

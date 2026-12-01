@@ -338,13 +338,28 @@ final class Qwen4ExpDecoderLayer: Module {
     /// A new cache for this layer.
     func makeCache() -> KVCache {
         switch kind {
-        case .linearAttention:
-            MambaCache(
-                slotCount: ple == nil
-                    ? Qwen4ExpGatedDeltaNet.cacheSlotCount : Qwen4ExpPLECacheSlot.count)
-        case .fullAttention:
-            Qwen4ExpAttention.makeCache()
+        case .linearAttention: makeLinearCache()
+        case .fullAttention: Qwen4ExpAttention.makeCache()
         }
+    }
+
+    /// A new cache for this layer under the parameters of a generation: a window or KV
+    /// quantization applies to the attention cache of a full-attention layer only.
+    ///
+    /// - Parameter parameters: The parameters of the generation, or `nil`.
+    /// - Throws: ``KVCacheConfigurationError`` when the request is invalid.
+    func makeCache(parameters: GenerateParameters?) throws -> KVCache {
+        switch kind {
+        case .linearAttention: makeLinearCache()
+        case .fullAttention: try Qwen4ExpAttention.makeCache(parameters: parameters)
+        }
+    }
+
+    /// The `MambaCache` of a linear layer: the two gated delta slots, and the PLE slots.
+    private func makeLinearCache() -> KVCache {
+        MambaCache(
+            slotCount: ple == nil
+                ? Qwen4ExpGatedDeltaNet.cacheSlotCount : Qwen4ExpPLECacheSlot.count)
     }
 
     /// The streams after this layer.
@@ -359,10 +374,13 @@ final class Qwen4ExpDecoderLayer: Module {
     ///   - keepsSnapshots: whether the call is a speculative verify whose rejected tokens a
     ///     rollback rewinds in place: a linear layer then keeps the state of its gated delta net
     ///     and of its PLE slots after each token.
+    ///   - leftPadding: the left padding of each row, `[B]`, for the positions and the indexer
+    ///     of a full-attention layer, or `nil` when no row is padded.
     /// - Returns: the streams, of the shape of `hyper`.
     func callAsFunction(
         _ hyper: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, convMask: MLXArray?,
-        cache: KVCache?, ids: MLXArray, keepsSnapshots: Bool = false
+        cache: KVCache?, ids: MLXArray, keepsSnapshots: Bool = false,
+        leftPadding: MLXArray? = nil
     ) -> MLXArray {
         var h = hyper
         // One verify token keeps no slot: no rollback rejects the bonus token of a round.
@@ -384,7 +402,8 @@ final class Qwen4ExpDecoderLayer: Module {
                 attentionInput, mask: convMask, cache: cache as? ArraysCache,
                 keepsSnapshots: keepsSnapshots)
         } else if let selfAttn {
-            mixed = selfAttn(attentionInput, mask: mask, cache: cache as? CacheList)
+            mixed = selfAttn(
+                attentionInput, mask: mask, cache: cache as? CacheList, leftPadding: leftPadding)
         } else {
             preconditionFailure("a qwen4_exp decoder layer has a token mixer")
         }
@@ -446,17 +465,46 @@ public final class Qwen4ExpModelInner: Module {
         let attentionCache = firstAttentionLayer.flatMap {
             (cache?[$0] as? CacheList)?[Qwen4ExpAttentionCacheChild.attention]
         }
-        let mask = createAttentionMask(h: embedded, cache: attentionCache)
-        let convMask = firstLinearLayer.flatMap {
-            (cache?[$0] as? ArraysCache)?.makeMask(N: embedded.dim(1))
-        }
+        let linearCache = firstLinearLayer.flatMap { cache?[$0] as? ArraysCache }
+        // Read before the first linear layer advances its cache.
+        let leftPadding = linearCache?.sequenceLeftPadding
+        let mask =
+            leftPadding.map {
+                Self.paddedCausalMask(
+                    tokens: embedded.dim(1), cache: attentionCache, leftPadding: $0)
+            } ?? createAttentionMask(h: embedded, cache: attentionCache)
+        let convMask = linearCache?.makeMask(N: embedded.dim(1))
         var hyper = tiled(embedded, repetitions: [1, 1, streamCount])
         for (index, layer) in layers.enumerated() {
             hyper = layer(
                 hyper, mask: mask, convMask: convMask, cache: cache?[index], ids: ids,
-                keepsSnapshots: keepsSnapshots)
+                keepsSnapshots: keepsSnapshots, leftPadding: leftPadding)
         }
         return hyper
+    }
+
+    /// The attention mask of a left-padded batch: causal, and blind to the padding of each row,
+    /// for every call, as the batch cache of the reference masks it.
+    ///
+    /// The fork has no batch attention cache, so the left padding comes from the linear caches
+    /// (``ArraysCache/sequenceLeftPadding``), and the keys of the attention cache sit at their
+    /// buffer positions from the first token. A rotating window presents its keys in ring
+    /// order, so a padded batch needs an unbounded attention cache.
+    ///
+    /// - Parameters:
+    ///   - tokens: The tokens of the call.
+    ///   - cache: The attention cache of the first full-attention layer, or `nil`.
+    ///   - leftPadding: The left padding of each row, `[B]`.
+    /// - Returns: The boolean mask, `[B, 1, tokens, keys]`.
+    static func paddedCausalMask(tokens: Int, cache: KVCache?, leftPadding: MLXArray)
+        -> MLXFast.ScaledDotProductAttentionMaskMode
+    {
+        precondition(
+            !(cache is RotatingKVCache), "a left-padded batch needs an unbounded attention cache")
+        let offset = cache?.offset ?? 0
+        let keyPositions = MLXArray.arange(0, offset + tokens, dtype: .int32)
+        let realKeys = keyPositions .>= leftPadding.asType(.int32).reshaped(-1, 1, 1, 1)
+        return .array(createCausalMask(n: tokens, offset: offset) .&& realKeys)
     }
 }
 
@@ -533,9 +581,14 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
     }
 
     /// One cache per layer: an `ArraysCache` for a linear layer (four slots with a PLE), and a
-    /// `CacheList` of the attention and the indexer `KVCacheSimple` for a full-attention layer.
+    /// `CacheList` of the attention cache and the ``Qwen4ExpIndexerKeyCache`` for a
+    /// full-attention layer.
+    ///
+    /// `maxKVSize` (or the capacity of `kvCache`) gives each attention cache a rotating window,
+    /// and KV quantization converts the attention caches as the generation reaches its start.
+    /// Neither touches the indexer cache nor the recurrent state of a linear layer.
     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
-        model.layers.map { $0.makeCache() }
+        try model.layers.map { try $0.makeCache(parameters: parameters) }
     }
 
     /// The MTP head and the vision tower, which this text model never reads.
