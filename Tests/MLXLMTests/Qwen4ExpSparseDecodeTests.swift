@@ -30,6 +30,9 @@ struct Qwen4ExpSparseDecodeTests {
     /// The contexts past the budget that the decode tests start from.
     static let contexts = [2500, 6000, 9000]
 
+    /// The contexts past the budget that the verify tests start from: about 3k and 9k keys.
+    static let verifyContexts = [3001, 9001]
+
     /// The context of the tests that need one context past the budget, not a multiple of the
     /// block size.
     private static let context = 2501
@@ -193,6 +196,46 @@ struct Qwen4ExpSparseDecodeTests {
         let attention = Self.makeAttention()
         let caches = try Self.pair(Self.prefilled(attention, tokens: Self.context))
         #expect(Self.verifyRoundsDifference(attention, caches) < Self.tolerance)
+    }
+
+    @Test("Verify rounds past the budget match the reference path", arguments: verifyContexts)
+    func verifyPastTheBudgetMatchesTheReferencePath(context: Int) throws {
+        let attention = Self.makeAttention()
+        let caches = try Self.pair(Self.prefilled(attention, tokens: context))
+        #expect(Self.verifyRoundsDifference(attention, caches) < Self.tolerance)
+    }
+
+    /// The output of a verify of `x` over `cache` through
+    /// ``Qwen4ExpGatheredAttention/attention(queries:keys:values:cache:selection:scale:)``,
+    /// called directly with the blocks the indexer picks.
+    private static func gatheredVerify(
+        _ attention: Qwen4ExpAttention, _ x: MLXArray, cache: CacheList
+    ) throws -> MLXArray {
+        let attentionCache = cache[Qwen4ExpAttentionCacheChild.attention]
+        let projections = attention.project(x)
+        let rotated = attention.rotated(projections, offset: .scalar(attentionCache.offset))
+        let selection = try #require(
+            attention.indexer.select(
+                projected: projections.indexer, cache: cache[Qwen4ExpAttentionCacheChild.indexer],
+                leftPadding: nil, cachesBlocks: true))
+        let heads = Qwen4ExpGatheredAttention.attention(
+            queries: rotated.queries, keys: rotated.keys, values: rotated.values,
+            cache: attentionCache, selection: selection, scale: attention.scale)
+        let output = attention.mergeHeadsAndProject(heads, gate: projections.gate)
+        eval(output)
+        return output
+    }
+
+    @Test("A verify past the budget attends over the gathered keys", arguments: verifyContexts)
+    func verifyPastTheBudgetTakesTheGatheredPath(context: Int) throws {
+        let attention = Self.makeAttention()
+        let caches = try Self.pair(Self.prefilled(attention, tokens: context))
+        let x = Self.input(1, tokens: Self.verifyTokens)
+
+        let got = Self.call(attention, x, cache: caches.gathered, gathers: true)
+        let expected = try Self.gatheredVerify(attention, x, cache: caches.reference)
+
+        #expect(arrayEqual(got, expected).item(Bool.self))
     }
 
     @Test("A left-padded batch decodes like the reference path")
