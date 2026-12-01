@@ -137,7 +137,9 @@ struct Qwen4ExpGatheredTokens {
 /// so the cost of the attention follows the budget and not the context. A decode step without
 /// padding needs no mask and takes the decode kernels of
 /// ``PrefillAttentionKernel/scaledDotProductAttention(queries:keys:values:scale:mask:)``, or of
-/// ``QuantizedKVAttentionKernel`` over a quantized cache.
+/// ``QuantizedKVAttentionKernel`` over a quantized cache. Over a quantized cache, a verify or a
+/// padded step also takes ``QuantizedKVAttentionKernel``: it reads the mask of the kept slots of
+/// each row as a boolean mask array.
 enum Qwen4ExpGatheredAttention {
     /// The most queries of a call that gathers its keys: a speculative verify takes a few
     /// tokens, and a longer call keeps the masked attention, whose kernels read a long block of
@@ -180,10 +182,8 @@ enum Qwen4ExpGatheredAttention {
         let batch = queries.dim(0)
         let tokens = queries.dim(tokenAxis)
         let gathered = selection.gatheredTokens()
-        let rowQueries = queries.swappedAxes(headAxis, tokenAxis)
-            .reshaped(batch * tokens, queries.dim(headAxis), 1, -1)
-        let mask: MLXFast.ScaledDotProductAttentionMaskMode =
-            gathered.kept.map { .array($0.reshaped(batch * tokens, 1, 1, -1)) } ?? .none
+        let rowQueries = perQueryRows(queries)
+        let mask = rowMask(gathered)
         let output: MLXArray
         if let quantizedCache = cache as? QuantizedKVCacheProtocol {
             let (quantizedKeys, quantizedValues) = quantizedCache.updateQuantized(
@@ -209,6 +209,28 @@ enum Qwen4ExpGatheredAttention {
             .swappedAxes(headAxis, tokenAxis)
     }
 
+    /// `array` with each query token as a batch row of its own, the layout of the gathered call.
+    ///
+    /// - Parameter array: The queries or the output of a call, shape `[batch, heads, tokens,
+    ///   headDim]`.
+    /// - Returns: The rows, shape `[batch * tokens, heads, 1, headDim]`.
+    static func perQueryRows(_ array: MLXArray) -> MLXArray {
+        array.swappedAxes(headAxis, tokenAxis)
+            .reshaped(array.dim(0) * array.dim(tokenAxis), array.dim(headAxis), 1, -1)
+    }
+
+    /// The mask of the gathered slots of each query row.
+    ///
+    /// - Parameter gathered: The gathered columns of a call.
+    /// - Returns: The kept slots, shape `[batch * tokens, 1, 1, slots]`, or no mask when every
+    ///   slot holds a kept key.
+    static func rowMask(_ gathered: Qwen4ExpGatheredTokens)
+        -> MLXFast.ScaledDotProductAttentionMaskMode
+    {
+        let rows = gathered.columns.dim(0) * gathered.columns.dim(1)
+        return gathered.kept.map { .array($0.reshaped(rows, 1, 1, -1)) } ?? .none
+    }
+
     /// The rows of `cached` at `columns`, one batch row per query.
     ///
     /// - Parameters:
@@ -227,7 +249,7 @@ enum Qwen4ExpGatheredAttention {
     }
 
     /// The rows of each part of a quantized cache at `columns`; see ``rows(_:at:)``.
-    private static func rows(
+    static func rows(
         _ cached: QuantizedKVAttentionKernel.QuantizedRows, at columns: MLXArray
     ) -> QuantizedKVAttentionKernel.QuantizedRows {
         (

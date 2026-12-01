@@ -67,7 +67,8 @@ enum QSASparseMaskFixture {
         let projected = MLXRandom.normal(
             [1, tokens, projectionWidth], key: MLXRandom.key(projectionSeed))
         let mask = try #require(
-            indexer.sparseMask(projected: projected, cache: cache, leftPadding: nil))
+            indexer.select(
+                projected: projected, cache: cache, leftPadding: nil, cachesBlocks: false)?.mask)
         eval(mask)
         return mask
     }
