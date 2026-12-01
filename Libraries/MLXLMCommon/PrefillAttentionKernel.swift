@@ -31,9 +31,8 @@ import MLX
 /// attention with a head width of 256, in one Metal kernel.
 ///
 /// The kernel output is not bit-exact with the SDPA of MLX: the kernel adds
-/// the keys in tiles with an online softmax, in float32, in another order,
-/// and it rounds the softmax weights to the input dtype for the value
-/// product.
+/// the keys in tiles with an online softmax, in float32, in another order.
+/// Its value product reads the softmax weights in float32.
 package enum PrefillAttentionKernel {
 
     /// The fewest query tokens the kernel reads. Below this count the other
@@ -387,11 +386,11 @@ package enum PrefillAttentionKernel {
             float correction = empty ? 1.0f : fast::exp2(rowMax - largest);
             rowMax = largest;
             float tileSum = 0.0f;
-            simdgroup_matrix<T, matrixSide, matrixSide> weights[keyFrags];
+            simdgroup_matrix<float, matrixSide, matrixSide> weights[keyFrags];
             UNROLL_FULL for (int k = 0; k < keyFrags; k++) {
                 UNROLL_FULL for (int e = 0; e < elementsPerLane; e++) {
                     float weight = empty ? 0.0f : fast::exp2(scores[k].thread_elements()[e] - largest);
-                    weights[k].thread_elements()[e] = T(weight);
+                    weights[k].thread_elements()[e] = weight;
                     tileSum += weight;
                 }
             }
@@ -402,7 +401,8 @@ package enum PrefillAttentionKernel {
                 out[d].thread_elements() *= correction;
             }
 
-            // The weighted values.
+            // The weighted values, in float32: the weights keep their float32
+            // bits, and each value widens to float32 exactly.
             UNROLL_FULL for (int d = 0; d < dimFrags; d++) {
                 simdgroup_matrix<T, matrixSide, matrixSide> valueMatrix[keyFrags];
                 simdgroup_barrier(mem_flags::mem_none);
@@ -413,7 +413,11 @@ package enum PrefillAttentionKernel {
                 }
                 simdgroup_barrier(mem_flags::mem_none);
                 UNROLL_FULL for (int k = 0; k < keyFrags; k++) {
-                    simdgroup_multiply_accumulate(out[d], weights[k], valueMatrix[k], out[d]);
+                    simdgroup_matrix<float, matrixSide, matrixSide> wideValues;
+                    UNROLL_FULL for (int e = 0; e < elementsPerLane; e++) {
+                        wideValues.thread_elements()[e] = float(valueMatrix[k].thread_elements()[e]);
+                    }
+                    simdgroup_multiply_accumulate(out[d], weights[k], wideValues, out[d]);
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);

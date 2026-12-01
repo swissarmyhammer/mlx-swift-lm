@@ -95,11 +95,19 @@ variable is not set. These bundles link it:
 - `MLXLMTests`
 - `MLXFoundationModelsTests`
 
+The target also sets `MLX_ENABLE_INT8_QMM=0` in the same way. On a NAX GPU,
+MLX quantizes the bfloat16 or float16 input of an affine quantized matmul to
+int8 for 32 rows or more and some output widths only, thus a fused projection
+and its separate projections take different input precisions, and the
+bit-exact tests of `Qwen35FusedProjectionTests` would fail. Production keeps
+the MLX default.
+
 Each of these bundles has a `Float32PrecisionTests` suite that makes sure that
-the setting is in effect. The other bundles do not compare float32 results
+the settings are in effect. The other bundles do not compare float32 results
 (`MLXGuidedGenerationTests`, `CXGrammarTests`, `MLXHuggingFaceMacrosTests`).
-Give the target to a bundle when you add a float32 comparison to it. Do not
-set `MLX_ENABLE_TF32=1` for a test run.
+Give the target to a bundle when you add a float32 comparison or a bit-exact
+quantized comparison to it. Do not set `MLX_ENABLE_TF32=1` or
+`MLX_ENABLE_INT8_QMM=1` for a test run.
 
 ## How to build
 
