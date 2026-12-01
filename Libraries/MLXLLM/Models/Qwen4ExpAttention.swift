@@ -321,14 +321,26 @@ final class Qwen4ExpIndexer: Module {
     ///   without padding, or `nil` when every past token fits in the budget or a window bounds
     ///   the past (a ``Qwen4ExpIndexerKeyCache`` that keeps no keys).
     func callAsFunction(_ x: MLXArray, cache: KVCache?, leftPadding: MLXArray? = nil) -> MLXArray? {
-        let batch = x.dim(0)
-        let tokens = x.dim(1)
+        sparseMask(projected: indexQKProj(x), cache: cache, leftPadding: leftPadding)
+    }
+
+    /// Appends the keys of a call to `cache` and gives the sparse mask of the call, from the
+    /// output of ``indexQKProj``.
+    ///
+    /// - Parameters:
+    ///   - projected: The indexer projection of the call, shape `[batch, tokens, (heads + 1) *
+    ///     headDim]`: the queries, then the key.
+    ///   - cache: The indexer cache, which this call extends, or `nil` for no past.
+    ///   - leftPadding: The left padding of each row, shape `[batch]`, or `nil`.
+    /// - Returns: The mask of ``callAsFunction(_:cache:leftPadding:)``.
+    func sparseMask(projected: MLXArray, cache: KVCache?, leftPadding: MLXArray?) -> MLXArray? {
+        let batch = projected.dim(0)
+        let tokens = projected.dim(1)
         // Beside a window the window bounds the past: the window mask is enough.
         if let windowed = cache as? Qwen4ExpIndexerKeyCache, !windowed.storesKeys {
             windowed.count(tokens)
             return nil
         }
-        let projected = indexQKProj(x)
         let queryWidth = heads * headDim
         let positions = Qwen4ExpPositions(cacheOffset: cache?.offset ?? 0, leftPadding: leftPadding)
         let newKeys = projected[.ellipsis, queryWidth...].reshaped(batch, 1, tokens, headDim)
@@ -506,6 +518,19 @@ final class Qwen4ExpAttention: Module {
     /// The query projection holds the queries, then the output gate: two halves per head.
     private static let queryProjectionParts = 2
 
+    /// The places of the outputs of ``fusedProjection``, in the order of its keys.
+    private enum ProjectionPart {
+        static let queries = 0
+        static let keys = 1
+        static let values = 2
+        static let indexer = 3
+    }
+
+    /// The query, key, value and indexer projections as one quantized matmul for a decode
+    /// step or a short verify, once the loader prepares them.
+    private let fusedProjection = FusedQuantizedProjectionGroup(
+        keys: ["q_proj", "k_proj", "v_proj", "indexer.index_qk_proj"])
+
     init(_ configuration: Qwen4ExpAttentionConfiguration) {
         let c = configuration
         attentionHeads = c.attentionHeads
@@ -576,34 +601,140 @@ final class Qwen4ExpAttention: Module {
         _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: CacheList?,
         leftPadding: MLXArray? = nil
     ) -> MLXArray {
+        let projections = project(x)
+        let output = attend(projections, mask: mask, cache: cache, leftPadding: leftPadding)
+        return mergeHeadsAndProject(output, gate: projections.gate)
+    }
+
+    /// The projections of `x` before RoPE and the cache: the part of the attention a compiled
+    /// decode trace runs before the KV write.
+    ///
+    /// - Parameter x: The hidden states of the call, shape `[batch, tokens, hidden]`.
+    /// - Returns: The projections.
+    func project(_ x: MLXArray) -> Qwen4ExpAttentionProjections {
         let batch = x.dim(0)
         let tokens = x.dim(1)
+        let projected = fusedProjection(x, [qProj, kProj, vProj, indexer.indexQKProj])
+        let split = projected[ProjectionPart.queries].reshaped(batch, tokens, attentionHeads, -1)
+            .split(parts: Self.queryProjectionParts, axis: -1)
+        return Qwen4ExpAttentionProjections(
+            queries: qNorm(split[0]).transposed(axes: swappedTokensAndHeads),
+            gate: split[1].reshaped(batch, tokens, -1),
+            keys: kNorm(projected[ProjectionPart.keys].reshaped(batch, tokens, kvHeads, -1))
+                .transposed(axes: swappedTokensAndHeads),
+            values: projected[ProjectionPart.values].reshaped(batch, tokens, kvHeads, -1)
+                .transposed(axes: swappedTokensAndHeads),
+            indexer: projected[ProjectionPart.indexer])
+    }
+
+    /// The attention of the projections over the past in `cache`: RoPE at the positions of the
+    /// call, the indexer keys and mask, and the attention with the KV write, the part of the
+    /// attention that no compiled trace holds, because the cache grows at each token.
+    ///
+    /// - Parameters:
+    ///   - projections: The projections of ``project(_:)``.
+    ///   - mask: The attention mask of the call below the budget.
+    ///   - cache: The cache of ``makeCache()``, which this call extends, or `nil`.
+    ///   - leftPadding: The left padding of each row, shape `[batch]`, or `nil`.
+    /// - Returns: The output of the heads, shape `[batch, heads, tokens, headDim]`.
+    func attend(
+        _ projections: Qwen4ExpAttentionProjections,
+        mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: CacheList?,
+        leftPadding: MLXArray? = nil
+    ) -> MLXArray {
         let attentionCache = cache?[Qwen4ExpAttentionCacheChild.attention]
         let positions = Qwen4ExpPositions(
             cacheOffset: attentionCache?.offset ?? 0, leftPadding: leftPadding)
-
-        let split = qProj(x).reshaped(batch, tokens, attentionHeads, -1)
-            .split(parts: Self.queryProjectionParts, axis: -1)
-        let gate = split[1].reshaped(batch, tokens, -1)
         let queries = applyRotaryPosition(
-            rope, to: qNorm(split[0]).transposed(axes: swappedTokensAndHeads),
-            offset: positions.ropeOffset)
-        let keys = applyRotaryPosition(
-            rope,
-            to: kNorm(kProj(x).reshaped(batch, tokens, kvHeads, -1)).transposed(
-                axes: swappedTokensAndHeads),
-            offset: positions.ropeOffset)
-        let values = vProj(x).reshaped(batch, tokens, kvHeads, -1).transposed(
-            axes: swappedTokensAndHeads)
+            rope, to: projections.queries, offset: positions.ropeOffset)
+        let keys = applyRotaryPosition(rope, to: projections.keys, offset: positions.ropeOffset)
+        let sparse = indexer.sparseMask(
+            projected: projections.indexer, cache: cache?[Qwen4ExpAttentionCacheChild.indexer],
+            leftPadding: leftPadding)
+        return PrefillAttentionKernel.attentionWithCacheUpdate(
+            queries: queries, keys: keys, values: projections.values, cache: attentionCache,
+            scale: scale, mask: sparse.map { .array($0) } ?? mask)
+    }
 
-        let sparse = indexer(
-            x, cache: cache?[Qwen4ExpAttentionCacheChild.indexer], leftPadding: leftPadding)
-        let output = PrefillAttentionKernel.attentionWithCacheUpdate(
-            queries: queries, keys: keys, values: values, cache: attentionCache, scale: scale,
-            mask: sparse.map { .array($0) } ?? mask)
-
-        let merged = output.transposed(axes: swappedTokensAndHeads).reshaped(batch, tokens, -1)
+    /// The merged heads, gated by the sigmoid of `gate`, through the output projection.
+    ///
+    /// - Parameters:
+    ///   - attention: The output of ``attend(_:mask:cache:leftPadding:)``.
+    ///   - gate: The output gate of ``project(_:)``.
+    /// - Returns: The output, shape `[batch, tokens, hidden]`.
+    func mergeHeadsAndProject(_ attention: MLXArray, gate: MLXArray) -> MLXArray {
+        let merged = attention.transposed(axes: swappedTokensAndHeads)
+            .reshaped(gate.dim(0), gate.dim(1), -1)
         return MultiRowQuantizedMatvec.projection(
             Qwen3NextElementwise.sigmoidMultiply(merged, gate), by: oProj)
     }
+
+    // MARK: - Fused projection
+
+    @discardableResult
+    override func update(
+        parameters: ModuleParameters, verify: VerifyUpdate, path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        try fusedProjection.invalidating(afterUpdating: parameters) {
+            try super.update(
+                parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+        }
+    }
+
+    @discardableResult
+    override func update(
+        modules: ModuleChildren, verify: VerifyUpdate, path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        try fusedProjection.invalidating(afterUpdatingModules: modules) {
+            try super.update(modules: modules, verify: verify, path: path, modulePath: modulePath)
+        }
+    }
+
+    override func updateModule(key: String, _ value: Any) throws {
+        try fusedProjection.invalidating(afterReplacing: key) {
+            try super.updateModule(key: key, value)
+        }
+    }
+
+    /// Whether the fused projection runs the call of a decode step or of a short verify; see
+    /// ``FusedQuantizedProjectionGroup/isEnabled``.
+    var fusedProjectionEnabled: Bool {
+        get { fusedProjection.isEnabled }
+        set { fusedProjection.isEnabled = newValue }
+    }
+
+    /// Whether one matmul computes the query, key, value and indexer projections.
+    var hasFusedProjection: Bool { fusedProjection.isPrepared }
+
+    /// Fuses the query, key, value and indexer projections; see
+    /// ``FusedQuantizedProjectionGroup``. The model loader calls this before it publishes the
+    /// model, after any tensor-parallel split; a forward never does.
+    ///
+    /// - Returns: Whether one matmul computes the four projections.
+    @discardableResult
+    func prepareFusedProjection() throws -> Bool {
+        try fusedProjection.prepare([qProj, kProj, vProj, indexer.indexQKProj], in: self)
+    }
+
+    /// The fused projection as compile state of `trace`; see
+    /// ``FusedQuantizedProjectionGroup/traceState(of:)``.
+    func fusedProjectionTraceState(of trace: any CompiledTraceInvalidating) -> [Module] {
+        fusedProjection.traceState(of: trace)
+    }
+}
+
+/// The projections of a `qwen4_exp` attention call before RoPE and the cache.
+struct Qwen4ExpAttentionProjections {
+    /// The normed queries, shape `[batch, heads, tokens, headDim]`, before RoPE.
+    let queries: MLXArray
+    /// The output gate, shape `[batch, tokens, heads * headDim]`.
+    let gate: MLXArray
+    /// The normed keys, shape `[batch, kvHeads, tokens, headDim]`, before RoPE.
+    let keys: MLXArray
+    /// The values, shape `[batch, kvHeads, tokens, headDim]`.
+    let values: MLXArray
+    /// The indexer projection, shape `[batch, tokens, (indexerHeads + 1) * indexerHeadDim]`.
+    let indexer: MLXArray
 }

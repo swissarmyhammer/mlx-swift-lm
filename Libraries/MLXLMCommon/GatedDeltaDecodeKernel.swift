@@ -22,7 +22,8 @@
 //     delta rule on its rows of the recurrent state. A verify also writes the
 //     rows after the token into the snapshot slot of the token.
 //  3. The first SIMD group applies the gated RMSNorm to the output of the
-//     head.
+//     head: the norm times the SiLU of the gate (Qwen3-Next, Qwen 3.5) or
+//     the sigmoid of the gate (`qwen4_exp`), in float32, rounded once.
 //
 // The grid also writes the conv state after the last token, and the SIMD
 // groups write the recurrent state after the last token.
@@ -56,6 +57,15 @@ package enum GatedDeltaDecodeKernel {
     /// drafts. A round always keeps the bonus token before them.
     package static let mostRewoundTokens = mostTokens - decodeTokens
 
+    /// The activation of the gate that scales the normed output of a head.
+    package enum OutputGate: Sendable {
+        /// `silu(gate)`: the SwiGLU gate of Qwen3-Next and Qwen 3.5.
+        case silu
+        /// `sigmoid(gate)`: the `output_gate_type` of Qwen3.8-Flash-Next
+        /// (`qwen4_exp`).
+        case sigmoid
+    }
+
     /// The weights of one gated delta net layer that the kernel reads.
     package struct Weights {
         /// The depthwise conv weight, shape `(convChannels, taps, 1)`.
@@ -76,6 +86,8 @@ package enum GatedDeltaDecodeKernel {
         /// The factor of the normalized k, before its rounding to the input
         /// type.
         let keyScale: Float
+        /// The activation of the gate of the output.
+        let outputGate: OutputGate
 
         /// Collects the weights of one layer.
         ///
@@ -88,9 +100,11 @@ package enum GatedDeltaDecodeKernel {
         ///   - queryKeyNormEps: The epsilon of the q and k RMSNorm.
         ///   - queryScale: The factor of the normalized q.
         ///   - keyScale: The factor of the normalized k.
+        ///   - outputGate: The activation of the gate of the output.
         package init(
             conv: MLXArray, aLog: MLXArray, dtBias: MLXArray, norm: MLXArray,
-            normEps: Float, queryKeyNormEps: Float, queryScale: Float, keyScale: Float
+            normEps: Float, queryKeyNormEps: Float, queryScale: Float, keyScale: Float,
+            outputGate: OutputGate = .silu
         ) {
             self.conv = conv
             self.aLog = aLog
@@ -100,6 +114,7 @@ package enum GatedDeltaDecodeKernel {
             self.queryKeyNormEps = queryKeyNormEps
             self.queryScale = queryScale
             self.keyScale = keyScale
+            self.outputGate = outputGate
         }
 
         /// The scalar parameters of the kernel, in the order of ``Parameter``.
@@ -487,7 +502,8 @@ package enum GatedDeltaDecodeKernel {
             for (int i = lane; i < Dv; i += SIMD_WIDTH) {
               InT normed = static_cast<InT>(norm_w[i]) * static_cast<InT>(head_output[i] * inverse);
               float gate = float(z[token_head * Dv + i]);
-              y[token_head * Dv + i] = static_cast<InT>(gate * sigmoid_of(gate) * float(normed));
+              float activated = SIGMOID_GATE ? sigmoid_of(gate) : gate * sigmoid_of(gate);
+              y[token_head * Dv + i] = static_cast<InT>(activated * float(normed));
             }
           }
         }
@@ -696,7 +712,7 @@ package enum GatedDeltaDecodeKernel {
                 ("InT", inputs.qkv.dtype), ("StT", recurrentState.dtype),
                 ("Dk", shape.keyHeadDim), ("Dv", shape.valueHeadDim), ("Hk", shape.keyHeads),
                 ("Hv", shape.valueHeads), ("TAPS", shape.taps), ("SIMD_GROUPS", shape.simdGroups),
-                ("TOKENS", tokens),
+                ("TOKENS", tokens), ("SIGMOID_GATE", weights.outputGate == .sigmoid),
             ],
             grid: (metalSimdWidth, shape.simdGroups, batch * shape.valueHeads),
             threadGroup: (metalSimdWidth, shape.simdGroups, 1),
@@ -809,6 +825,13 @@ package protocol GatedDeltaOutputNorm: Module {
     var weight: MLXArray { get }
     /// The epsilon of the norm.
     var eps: Float { get }
+    /// The activation of the gate that scales the normed output.
+    var outputGate: GatedDeltaDecodeKernel.OutputGate { get }
+}
+
+extension GatedDeltaOutputNorm {
+    /// The SwiGLU gate of Qwen3-Next and Qwen 3.5, `silu(gate)`.
+    package var outputGate: GatedDeltaDecodeKernel.OutputGate { .silu }
 }
 
 /// A gated delta net layer whose body on one decode token can run in
@@ -841,7 +864,7 @@ extension GatedDeltaDecodeLayer {
         return GatedDeltaDecodeKernel.Weights(
             conv: conv1d.weight, aLog: aLog, dtBias: dtBias, norm: norm.weight,
             normEps: norm.eps, queryKeyNormEps: GatedDeltaQueryKeyNorm.eps(keyHeadDim: headKDim),
-            queryScale: scales.query, keyScale: scales.key)
+            queryScale: scales.query, keyScale: scales.key, outputGate: norm.outputGate)
     }
 
     /// The body of one decode token in one Metal kernel

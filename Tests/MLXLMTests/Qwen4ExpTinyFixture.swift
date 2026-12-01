@@ -41,7 +41,8 @@ enum Qwen4ExpTinyFixture {
     }
 
     /// The tiny model with the weights of the checkpoint, loaded as the model factory loads
-    /// them: through `prepareCheckpoint`, with the per-layer quantization of `config.json`.
+    /// them: through `prepareCheckpoint`, with the per-layer quantization of `config.json`, in
+    /// inference mode, so that the decode kernels and the compiled decode schedule run.
     static func loadModel() async throws -> Qwen4ExpModel {
         let directory = try directory()
         let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
@@ -50,6 +51,7 @@ enum Qwen4ExpTinyFixture {
         try await loadWeights(
             modelDirectory: directory, model: model,
             perLayerQuantization: base.perLayerQuantization)
+        model.train(false)
         return model
     }
 

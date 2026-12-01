@@ -15,33 +15,28 @@ import MLXNN
 
 /// The gated RMSNorm of the `qwen4_exp` gated delta net: the norm of the output, times the
 /// activation of the gate, in float32. The checkpoint stores `weight` as is.
-final class Qwen4ExpRMSNormGated: Module {
-    /// The activation of the gate: `output_gate_type`.
-    enum Activation {
-        /// `sigmoid(gate)`, the `output_gate_type` of Qwen3.8-Flash-Next.
-        case sigmoid
-        /// `silu(gate)`, any other `output_gate_type`.
-        case silu
-
-        /// The activation `outputGateType` names, as the reference reads it.
-        init(outputGateType: String) {
-            self = outputGateType == "sigmoid" ? .sigmoid : .silu
-        }
-    }
-
+final class Qwen4ExpRMSNormGated: Module, GatedDeltaOutputNorm {
     @ParameterInfo(key: "weight") var weight: MLXArray
 
     /// The epsilon of the norm.
     let eps: Float
 
-    /// The activation of the gate.
-    let activation: Activation
+    /// The activation of the gate: `output_gate_type`.
+    let outputGate: GatedDeltaDecodeKernel.OutputGate
 
-    init(dimensions: Int, activation: Activation, eps: Float) {
+    /// The `output_gate_type` of Qwen3.8-Flash-Next; the reference reads any other as SiLU.
+    private static let sigmoidGateType = "sigmoid"
+
+    init(dimensions: Int, outputGate: GatedDeltaDecodeKernel.OutputGate, eps: Float) {
         self.eps = eps
-        self.activation = activation
+        self.outputGate = outputGate
         _weight.wrappedValue = MLXArray.ones([dimensions])
         super.init()
+    }
+
+    /// The gate activation `outputGateType` names, as the reference reads it.
+    static func outputGate(ofType outputGateType: String) -> GatedDeltaDecodeKernel.OutputGate {
+        outputGateType == sigmoidGateType ? .sigmoid : .silu
     }
 
     /// The normed `x` times the activated `gate`, rounded once to the dtype of `x`.
@@ -49,7 +44,7 @@ final class Qwen4ExpRMSNormGated: Module {
         let normed = MLXFast.rmsNorm(x, weight: weight, eps: eps)
         let gate32 = gate.asType(.float32)
         let activated =
-            switch activation {
+            switch outputGate {
             case .sigmoid: sigmoid(gate32)
             case .silu: silu(gate32)
             }
@@ -60,15 +55,15 @@ final class Qwen4ExpRMSNormGated: Module {
 /// The gated delta net of a `qwen4_exp` linear-attention layer.
 ///
 /// Unlike Qwen 3.5 it gates its output with `output_gate_type` (sigmoid in Qwen3.8-Flash-Next),
-/// so it runs the op path of the gated delta rule and not the fused decode kernels of
-/// ``Qwen35GatedDeltaNet``, whose output norm is a SwiGLU. Its cache slots are
+/// which ``GatedDeltaDecodeKernel`` reads through ``Qwen4ExpRMSNormGated/outputGate``, so a
+/// decode token and the tokens of a verify run in one kernel. Its cache slots are
 /// ``convStateSlot`` and ``recurrentStateSlot``; a PLE in the same layer adds the slots of
 /// ``Qwen4ExpPLECacheSlot``. The net advances the cache once per call, after the PLE read the
 /// lengths of the cache.
 ///
 /// The head counts are stored properties, so that a tensor-parallel rank can take its share of
 /// them along with its share of the projections.
-final class Qwen4ExpGatedDeltaNet: Module {
+final class Qwen4ExpGatedDeltaNet: Module, GatedDeltaDecodeLayer {
     /// The cache slot of the conv state: the last `convKernelSize - 1` conv inputs.
     static let convStateSlot = 0
 
@@ -106,6 +101,10 @@ final class Qwen4ExpGatedDeltaNet: Module {
     @ModuleInfo(key: "norm") var norm: Qwen4ExpRMSNormGated
     @ModuleInfo(key: "out_proj") var outProj: Linear
 
+    /// The four input projections as one matmul for every call, once the loader prepares them;
+    /// `MLX_QWEN_FOUR_GDN=0` keeps them separate.
+    private let fusedInputProjection = Qwen35GatedDeltaInputProjection.makeGroup()
+
     init(_ configuration: Qwen4ExpTextConfiguration) {
         let c = configuration
         hiddenSize = c.hiddenSize
@@ -128,7 +127,8 @@ final class Qwen4ExpGatedDeltaNet: Module {
         _aLog.wrappedValue = MLXArray.zeros([c.linearValueHeads])
         _norm.wrappedValue = Qwen4ExpRMSNormGated(
             dimensions: c.linearValueHeadDim,
-            activation: .init(outputGateType: c.outputGateType), eps: c.rmsNormEps)
+            outputGate: Qwen4ExpRMSNormGated.outputGate(ofType: c.outputGateType),
+            eps: c.rmsNormEps)
         _outProj.wrappedValue = Linear(valueDim, c.hiddenSize, bias: false)
         super.init()
     }
@@ -142,6 +142,74 @@ final class Qwen4ExpGatedDeltaNet: Module {
     /// The channels of the conv: the query, the key and the value.
     var convDim: Int { keyDim * Self.queryKeyParts + valueDim }
 
+    /// The width of one key head, as ``GatedDeltaDecodeLayer`` names it.
+    var headKDim: Int { keyHeadDim }
+
+    /// The four input projections of `x`, with `z` split into value heads.
+    ///
+    /// - Parameters:
+    ///   - x: The block input, `[B, S, hiddenSize]`.
+    ///   - batch: The batch size of `x`.
+    ///   - sequence: The tokens of `x`.
+    /// - Returns: The conv input `[B, S, convDim]`, `z` `[B, S, valueHeads, valueHeadDim]`, and
+    ///   the beta and decay inputs `[B, S, valueHeads]`.
+    func projectInputs(_ x: MLXArray, batch: Int, sequence: Int) -> (
+        qkv: MLXArray, z: MLXArray, b: MLXArray, a: MLXArray
+    ) {
+        Qwen35GatedDeltaInputProjection.project(
+            x, by: fusedInputProjection, inputProjections, batch: batch, sequence: sequence,
+            heads: valueHeads, headWidth: valueHeadDim)
+    }
+
+    /// The four input projections, in the order of the fused rows.
+    private var inputProjections: [Linear] {
+        Qwen35GatedDeltaInputProjection.ordered(
+            qkv: inProjQKV, z: inProjZ, b: inProjB, a: inProjA)
+    }
+
+    @discardableResult
+    override func update(
+        parameters: ModuleParameters, verify: VerifyUpdate, path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        try fusedInputProjection.invalidating(afterUpdating: parameters) {
+            try super.update(
+                parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+        }
+    }
+
+    override func updateModule(key: String, _ value: Any) throws {
+        try fusedInputProjection.invalidating(afterReplacing: key) {
+            try super.updateModule(key: key, value)
+        }
+    }
+
+    /// Whether the four input projections run as one matmul; see
+    /// ``FusedQuantizedProjectionGroup/isEnabled``.
+    var fusedInputProjectionEnabled: Bool {
+        get { fusedInputProjection.isEnabled }
+        set { fusedInputProjection.isEnabled = newValue }
+    }
+
+    /// Whether one matmul computes the four input projections.
+    var hasFusedInputProjection: Bool { fusedInputProjection.isPrepared }
+
+    /// Fuses the four input projections; see ``FusedQuantizedProjectionGroup``. The model
+    /// loader calls this before it publishes the model, after any tensor-parallel split; a
+    /// forward never does.
+    ///
+    /// - Returns: Whether one matmul computes the four projections.
+    @discardableResult
+    func prepareFusedInputProjection() throws -> Bool {
+        try fusedInputProjection.prepare(inputProjections, in: self)
+    }
+
+    /// The fused input projection as compile state of `trace`; see
+    /// ``FusedQuantizedProjectionGroup/traceState(of:)``.
+    func fusedProjectionTraceState(of trace: any CompiledTraceInvalidating) -> [Module] {
+        fusedInputProjection.traceState(of: trace)
+    }
+
     /// The gated delta net of `x` after the state in `cache`.
     ///
     /// - Parameters:
@@ -154,46 +222,126 @@ final class Qwen4ExpGatedDeltaNet: Module {
     func callAsFunction(
         _ x: MLXArray, mask: MLXArray?, cache: ArraysCache?, keepsSnapshots: Bool = false
     ) -> MLXArray {
-        let batch = x.dim(0)
-        let tokens = x.dim(1)
-        var qkv = inProjQKV(x)
-        let z = inProjZ(x).reshaped(batch, tokens, valueHeads, valueHeadDim)
-        let b = inProjB(x)
-        let a = inProjA(x)
-
-        if let mask {
-            qkv = MLX.where(mask[.ellipsis, .newAxis], qkv, MLXArray.zeros(like: qkv))
-        }
         let convState =
             cache?[Self.convStateSlot]
-            ?? MLXArray.zeros([batch, convKernelSize - 1, convDim], dtype: x.dtype)
-        let convInput = concatenated([convState, qkv], axis: 1)
+            ?? MLXArray.zeros([x.dim(0), convKernelSize - 1, convDim], dtype: x.dtype)
+        let step = forward(
+            x, convState: convState, recState: cache?[Self.recurrentStateSlot], mask: mask,
+            lengths: cache?.currentLengths, keepsSnapshots: keepsSnapshots)
         if let cache {
-            cache[Self.convStateSlot] = Qwen4ExpPLELayer.keepLast(
-                convInput, count: convKernelSize - 1, lengths: cache.currentLengths)
-        }
-        let convOut = silu(conv1d(convInput))
-
-        let parts = split(convOut, indices: [keyDim, Self.queryKeyParts * keyDim], axis: -1)
-        let (q, k) = GatedDeltaQueryKeyNorm.normalized(
-            query: parts[0].reshaped(batch, tokens, keyHeads, keyHeadDim),
-            key: parts[1].reshaped(batch, tokens, keyHeads, keyHeadDim), dtype: x.dtype)
-        let v = parts[2].reshaped(batch, tokens, valueHeads, valueHeadDim)
-
-        let (out, state, snapshots) = deltaRule(
-            q: q, k: k, v: v, a: a, b: b, state: cache?[Self.recurrentStateSlot], mask: mask,
-            convWindow: keepsSnapshots ? convInput : nil)
-        if let cache {
-            cache[Self.recurrentStateSlot] = state
-            if let snapshots {
+            cache[Self.convStateSlot] = step.convState
+            cache[Self.recurrentStateSlot] = step.recurrentState
+            if let snapshots = step.snapshots {
                 guard let cache = cache as? MambaCache else {
                     preconditionFailure("a verify that keeps snapshots runs over a MambaCache")
                 }
                 cache.saveSpeculativeSnapshots(snapshots)
             }
-            cache.advance(tokens)
+            cache.advance(x.dim(1))
         }
-        return outProj(norm(out, gate: z).reshaped(batch, tokens, -1))
+        return step.output
+    }
+
+    /// The gated delta net with its states passed in and out, so that a compiled trace can run
+    /// it.
+    ///
+    /// A call with no mask and no prepared lengths runs one ``GatedDeltaDecodeKernel`` run on
+    /// a decode token, and on the tokens of a verify that keeps its snapshots; every other call
+    /// takes the op path (``recurrentBody(qkv:z:b:a:convState:recState:mask:lengths:keepsSnapshots:)``).
+    ///
+    /// - Parameters:
+    ///   - x: the block input, `[B, S, hiddenSize]`.
+    ///   - convState: the conv state before the first token.
+    ///   - recState: the float32 recurrent state before the first token, or `nil` for none.
+    ///   - mask: `[B, S]`, true at real tokens, or `nil` when no row is padded.
+    ///   - lengths: the real new tokens of each row of a right-padded batch, or `nil`.
+    ///   - keepsSnapshots: whether the call keeps the states after each token for a rollback.
+    /// - Returns: the output `[B, S, hiddenSize]`, the states after the last token, and the
+    ///   snapshot slots of a verify.
+    func forward(
+        _ x: MLXArray, convState: MLXArray, recState: MLXArray?, mask: MLXArray?,
+        lengths: MLXArray?, keepsSnapshots: Bool
+    ) -> GatedDeltaLayerStep {
+        var (qkv, z, b, a) = projectInputs(x, batch: x.dim(0), sequence: x.dim(1))
+        if let mask {
+            qkv = MLX.where(mask[.ellipsis, .newAxis], qkv, MLXArray.zeros(like: qkv))
+        } else if lengths == nil,
+            let step = kernelStep(
+                qkv: qkv, z: z, b: b, a: a, convState: convState, recState: recState,
+                keepsSnapshots: keepsSnapshots)
+        {
+            return GatedDeltaLayerStep(
+                output: projectOutput(step.output), convState: step.convState,
+                recurrentState: step.recurrentState, snapshots: step.snapshots)
+        }
+        var step = recurrentBody(
+            qkv: qkv, z: z, b: b, a: a, convState: convState, recState: recState, mask: mask,
+            lengths: lengths, keepsSnapshots: keepsSnapshots)
+        step.output = projectOutput(step.output)
+        return step
+    }
+
+    /// The kernel run of a decode token, or of the tokens of a verify that keeps its
+    /// snapshots, or `nil` when the kernel does not run them.
+    private func kernelStep(
+        qkv: MLXArray, z: MLXArray, b: MLXArray, a: MLXArray, convState: MLXArray,
+        recState: MLXArray?, keepsSnapshots: Bool
+    ) -> GatedDeltaDecodeKernel.Step? {
+        if keepsSnapshots {
+            return speculativeKernelStep(
+                qkv: qkv, z: z, b: b, a: a, convState: convState, recState: recState)
+        }
+        return decodeKernelStep(
+            qkv: qkv, z: z, b: b, a: a, convState: convState, recState: recState)
+    }
+
+    /// The output projection, through ``MultiRowQuantizedMatvec/projection(_:by:)``: inside a
+    /// speculative verify each token row keeps the bits of a decode step.
+    ///
+    /// - Parameter x: the gated output, `[B, S, valueDim]`.
+    /// - Returns: `[B, S, hiddenSize]`.
+    func projectOutput(_ x: MLXArray) -> MLXArray {
+        MultiRowQuantizedMatvec.projection(x, by: outProj)
+    }
+
+    /// The op path between the input and the output projections, for any number of tokens:
+    /// the conv, the q and k norms, the gated delta rule and the gated RMSNorm.
+    ///
+    /// - Parameters:
+    ///   - qkv: the conv input `[B, S, convDim]`, its padding already zeroed.
+    ///   - z: the gate `[B, S, valueHeads, valueHeadDim]`.
+    ///   - b: the beta input `[B, S, valueHeads]`.
+    ///   - a: the decay input `[B, S, valueHeads]`.
+    ///   - convState: the conv state before the first token.
+    ///   - recState: the recurrent state before the first token, or `nil`.
+    ///   - mask: `[B, S]`, true at real tokens, or `nil`.
+    ///   - lengths: the real new tokens of each row of a right-padded batch, or `nil`.
+    ///   - keepsSnapshots: whether the call keeps the states after each token.
+    /// - Returns: the gated output `[B, S, valueDim]`, the input of the output projection, and
+    ///   the states.
+    func recurrentBody(
+        qkv: MLXArray, z: MLXArray, b: MLXArray, a: MLXArray, convState: MLXArray,
+        recState: MLXArray?, mask: MLXArray?, lengths: MLXArray?, keepsSnapshots: Bool
+    ) -> GatedDeltaLayerStep {
+        let batch = qkv.dim(0)
+        let tokens = qkv.dim(1)
+        let convInput = concatenated([convState, qkv], axis: 1)
+        let newConvState = Qwen4ExpPLELayer.keepLast(
+            convInput, count: convKernelSize - 1, lengths: lengths)
+        let convOut = silu(conv1d(convInput))
+
+        let parts = split(convOut, indices: [keyDim, Self.queryKeyParts * keyDim], axis: -1)
+        let (q, k) = GatedDeltaQueryKeyNorm.normalized(
+            query: parts[0].reshaped(batch, tokens, keyHeads, keyHeadDim),
+            key: parts[1].reshaped(batch, tokens, keyHeads, keyHeadDim), dtype: qkv.dtype)
+        let v = parts[2].reshaped(batch, tokens, valueHeads, valueHeadDim)
+
+        let (out, state, snapshots) = deltaRule(
+            q: q, k: k, v: v, a: a, b: b, state: recState, mask: mask,
+            convWindow: keepsSnapshots ? convInput : nil)
+        return GatedDeltaLayerStep(
+            output: norm(out, gate: z).reshaped(batch, tokens, -1), convState: newConvState,
+            recurrentState: state, snapshots: snapshots)
     }
 
     /// The gated delta rule over the tokens of a call: with a conv window, one token at a time
@@ -246,11 +394,20 @@ final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
     }
 
     /// The MoE output of `x`, `[B, S, hiddenSize]`.
+    ///
+    /// The router weights stay float32, and the routed experts reduce through
+    /// `SwitchGLU.callAndWeightedReduce`: a sorted prefill of quantized experts reads its
+    /// sorted rows straight into the float32 weighted sum, without the unsorted
+    /// `[tokens, topK, hidden]` tensor; any other call takes the established sum.
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         let logits = gate(x.asType(.float32))
         let indices = argPartition(-logits, kth: topK - 1, axis: -1)[.ellipsis, ..<topK]
         let weights = softmax(takeAlong(logits, indices, axis: -1), axis: -1, precise: true)
-        let routed = (switchMLP(x, indices) * weights[.ellipsis, .newAxis]).sum(axis: -2)
+        let tokenCount = x.size / x.dim(-1)
+        let routed = switchMLP.callAndWeightedReduce(
+            x.reshaped(tokenCount, x.dim(-1)), indices.reshaped(tokenCount, topK),
+            weights: weights.reshaped(tokenCount, topK), fuseSortedReduction: true
+        ).reshaped(x.shape)
         let sum = routed.asType(x.dtype) + sigmoid(sharedExpertGate(x)) * sharedExpert(x)
         return group.map { MLXDistributed.allSum(sum, group: $0) } ?? sum
     }
@@ -335,6 +492,24 @@ final class Qwen4ExpDecoderLayer: Module {
             lowRank: c.hyperConnectionLowRank, eps: c.rmsNormEps, combinesBlock: true)
     }
 
+    /// Fuses the projections of this layer that read one input: the four input projections of
+    /// the gated delta net, or the query, key, value and indexer projections of the attention.
+    /// The model loader calls this before it publishes the model.
+    func prepareFusedProjections() throws {
+        _ = try linearAttn?.prepareFusedInputProjection()
+        _ = try selfAttn?.prepareFusedProjection()
+    }
+
+    /// The fused projections of this layer as compile state of `trace`, which they drop when
+    /// their fusion turns off.
+    ///
+    /// - Parameter trace: The trace that runs this layer.
+    /// - Returns: The fused projections the layer holds.
+    func fusedProjectionTraceState(of trace: any CompiledTraceInvalidating) -> [Module] {
+        (linearAttn?.fusedProjectionTraceState(of: trace) ?? [])
+            + (selfAttn?.fusedProjectionTraceState(of: trace) ?? [])
+    }
+
     /// A new cache for this layer.
     func makeCache() -> KVCache {
         switch kind {
@@ -408,9 +583,97 @@ final class Qwen4ExpDecoderLayer: Module {
             preconditionFailure("a qwen4_exp decoder layer has a token mixer")
         }
         h = Qwen4ExpGatedResidual.inject(mixed, into: h, scales: attentionInject)
+        return feedForward(h)
+    }
 
-        let (mlpInput, mlpInject) = mlpHyperConnection.mixedWithInject(h)
-        return Qwen4ExpGatedResidual.inject(mlp(mlpInput), into: h, scales: mlpInject)
+    /// The MoE block read from and written back into the streams by the MLP hyper connection:
+    /// the end of every layer.
+    ///
+    /// - Parameter hyper: the streams after the token mixer.
+    /// - Returns: the streams after the layer.
+    func feedForward(_ hyper: MLXArray) -> MLXArray {
+        let (mlpInput, mlpInject) = mlpHyperConnection.mixedWithInject(hyper)
+        return Qwen4ExpGatedResidual.inject(mlp(mlpInput), into: hyper, scales: mlpInject)
+    }
+
+    // MARK: - Compiled decode pieces
+
+    /// The whole linear layer over one decode token with its cache slots passed in and out,
+    /// the body a compiled decode trace runs.
+    ///
+    /// - Parameters:
+    ///   - hyper: the streams, `[B, 1, streamCount * hiddenSize]`.
+    ///   - ids: the token ids, `[B, 1]`, for the PLE.
+    ///   - slots: the cache slots of the layer before the token, in slot order: the gated
+    ///     delta net's two, then the PLE's two for a layer with a PLE.
+    /// - Returns: the streams after the layer, and the slots after the token.
+    func linearDecodeBody(_ hyper: MLXArray, ids: MLXArray, slots: [MLXArray]) -> (
+        hyper: MLXArray, slots: [MLXArray]
+    ) {
+        var h = hyper
+        var pleSlots: [MLXArray] = []
+        if let ple {
+            let step = ple.forward(
+                h, ids: ids, convState: slots[Qwen4ExpPLECacheSlot.convState],
+                ngramContext: slots[Qwen4ExpPLECacheSlot.ngramContext], mask: nil,
+                lengths: nil)
+            h = h + step.update
+            pleSlots = [step.convState, step.ngramContext]
+        }
+        guard let linearAttn else {
+            preconditionFailure("only a linear layer has a gated delta net")
+        }
+        let (input, inject) = attnHyperConnection.mixedWithInject(h)
+        let step = linearAttn.forward(
+            input, convState: slots[Qwen4ExpGatedDeltaNet.convStateSlot],
+            recState: slots[Qwen4ExpGatedDeltaNet.recurrentStateSlot], mask: nil, lengths: nil,
+            keepsSnapshots: false)
+        h = Qwen4ExpGatedResidual.inject(step.output, into: h, scales: inject)
+        return (feedForward(h), [step.convState, step.recurrentState] + pleSlots)
+    }
+
+    /// The head of a full-attention layer over one decode token: the attention hyper
+    /// connection and the projections before RoPE and the KV write.
+    ///
+    /// - Parameter hyper: the streams, `[B, 1, streamCount * hiddenSize]`.
+    /// - Returns: the inject scales of the attention output, and the projections.
+    func attentionHead(_ hyper: MLXArray) -> (
+        inject: MLXArray, projections: Qwen4ExpAttentionProjections
+    ) {
+        guard let selfAttn else {
+            preconditionFailure("only a full-attention layer has an attention")
+        }
+        let (input, inject) = attnHyperConnection.mixedWithInject(hyper)
+        return (inject, selfAttn.project(input))
+    }
+
+    /// The tail of a full-attention layer after the attention over the cache: the gated merge
+    /// of the heads, the output projection, the inject into the streams and the MoE block.
+    ///
+    /// - Parameters:
+    ///   - hyper: the streams before the layer.
+    ///   - inject: the inject scales of ``attentionHead(_:)``.
+    ///   - attention: the output of the heads over the cache.
+    ///   - gate: the output gate of ``attentionHead(_:)``.
+    /// - Returns: the streams after the layer.
+    func attentionTail(_ hyper: MLXArray, inject: MLXArray, attention: MLXArray, gate: MLXArray)
+        -> MLXArray
+    {
+        guard let selfAttn else {
+            preconditionFailure("only a full-attention layer has an attention")
+        }
+        let mixed = selfAttn.mergeHeadsAndProject(attention, gate: gate)
+        return feedForward(Qwen4ExpGatedResidual.inject(mixed, into: hyper, scales: inject))
+    }
+
+    /// The cache slots of this layer: two for a gated delta net, four with a PLE, none for a
+    /// full-attention layer, whose cache grows at each token.
+    var slotCount: Int {
+        switch kind {
+        case .linearAttention:
+            ple == nil ? Qwen4ExpGatedDeltaNet.cacheSlotCount : Qwen4ExpPLECacheSlot.count
+        case .fullAttention: 0
+        }
     }
 }
 
@@ -436,6 +699,12 @@ public final class Qwen4ExpModelInner: Module {
     /// The first linear layer, whose cache makes the padding mask of every linear layer.
     let firstLinearLayer: Int?
 
+    /// The segments of a decode step; see ``Qwen4ExpDecodeSchedule``.
+    let decodeSchedule: Qwen4ExpDecodeSchedule
+
+    /// The compiled trace of each segment of a decode step.
+    let compiledSegments: CompiledDecodeSegmentCache<Qwen4ExpModelInner>
+
     init(_ configuration: Qwen4ExpTextConfiguration) {
         let c = configuration
         _embedTokens.wrappedValue = Embedding(
@@ -447,6 +716,13 @@ public final class Qwen4ExpModelInner: Module {
         streamCount = c.hyperConnectionCount
         firstAttentionLayer = layers.firstIndex { $0.kind == .fullAttention }
         firstLinearLayer = layers.firstIndex { $0.kind == .linearAttention }
+        decodeSchedule = Qwen4ExpDecodeSchedule(layers: layers)
+        compiledSegments = CompiledDecodeSegmentCache(
+            count: decodeSchedule.segments.count,
+            state: { inner, index in
+                inner.decodeSegmentTraceState(at: index, of: inner.compiledSegments)
+            },
+            body: { inner, index, arguments in inner.decodeSegmentBody(at: index, arguments) })
         super.init()
     }
 
@@ -457,8 +733,46 @@ public final class Qwen4ExpModelInner: Module {
     ///   - cache: the cache of each layer, or `nil`.
     ///   - keepsSnapshots: whether the call is a speculative verify whose rejected tokens a
     ///     rollback rewinds in place.
+    ///   - compiledDecode: false to take the general path for every call, as a test of the
+    ///     compiled schedule compares the two.
     /// - Returns: `[B, S, streamCount * hiddenSize]`.
-    func hyperStreams(_ ids: MLXArray, cache: [KVCache]?, keepsSnapshots: Bool = false)
+    func hyperStreams(
+        _ ids: MLXArray, cache: [KVCache]?, keepsSnapshots: Bool = false,
+        compiledDecode: Bool = true
+    ) -> MLXArray {
+        forward(
+            ids, cache: cache, keepsSnapshots: keepsSnapshots, compiledDecode: compiledDecode
+        ).streams
+    }
+
+    /// The streams after the last decoder layer and, for a decode step through the compiled
+    /// schedule, their mix.
+    ///
+    /// A decode step of one token over caches that hold their states runs through the
+    /// compiled segments of ``decodeSchedule``; every other call takes the general path, which
+    /// leaves the mix to the caller.
+    ///
+    /// - Parameters:
+    ///   - ids: the token ids, `[B, S]`.
+    ///   - cache: the cache of each layer, or `nil`.
+    ///   - keepsSnapshots: whether the call is a speculative verify whose rejected tokens a
+    ///     rollback rewinds in place.
+    ///   - compiledDecode: false to take the general path for every call.
+    /// - Returns: the streams, `[B, S, streamCount * hiddenSize]`, and their mix or `nil`.
+    func forward(
+        _ ids: MLXArray, cache: [KVCache]?, keepsSnapshots: Bool = false,
+        compiledDecode: Bool = true
+    ) -> (streams: MLXArray, merged: MLXArray?) {
+        if compiledDecode, !keepsSnapshots, let cache,
+            let step = compiledDecodeStep(ids, cache: cache)
+        {
+            return (step.streams, step.merged)
+        }
+        return (generalStreams(ids, cache: cache, keepsSnapshots: keepsSnapshots), nil)
+    }
+
+    /// The streams after the last decoder layer, layer by layer.
+    private func generalStreams(_ ids: MLXArray, cache: [KVCache]?, keepsSnapshots: Bool)
         -> MLXArray
     {
         let embedded = embedTokens(ids)
@@ -550,14 +864,24 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
     public var mtpLMHead: Linear? { lmHead }
 
     /// The logits of the merged streams.
-    private func logits(ofStreams streams: MLXArray) -> MLXArray {
-        let merged = model.hyperConnectionMixer.mixed(streams)
+    func logits(ofStreams streams: MLXArray) -> MLXArray {
+        logits(ofMerged: model.hyperConnectionMixer.mixed(streams))
+    }
+
+    /// The logits of the streams of ``Qwen4ExpModelInner/forward(_:cache:keepsSnapshots:compiledDecode:)``:
+    /// their mix when the call gave it, else the mix of the streams.
+    private func logits(of output: (streams: MLXArray, merged: MLXArray?)) -> MLXArray {
+        output.merged.map(logits(ofMerged:)) ?? logits(ofStreams: output.streams)
+    }
+
+    /// The LM head over the mix of the streams.
+    private func logits(ofMerged merged: MLXArray) -> MLXArray {
         guard let lmHead else { return model.embedTokens.asLinear(merged) }
         return lmHead(merged)
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-        logits(ofStreams: model.hyperStreams(inputs, cache: cache))
+        logits(of: model.forward(inputs, cache: cache))
     }
 
     /// The logits of `input` and, when `state` asks for the drafter state, the pre-mixer
@@ -568,10 +892,11 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
     ) -> LMOutput {
         let emitsDrafterState = state?[mtpEmitFlagKey] ?? false
-        let streams = model.hyperStreams(
+        let output = model.forward(
             input.tokens, cache: cache,
             keepsSnapshots: emitsDrafterState && (state?[mtpVerifyKeepsSnapshotsKey] ?? false))
-        let logits = logits(ofStreams: streams)
+        let streams = output.streams
+        let logits = logits(of: output)
         guard emitsDrafterState else { return LMOutput(logits: logits) }
         var emitted = state ?? LMOutput.State()
         emitted[mtpLastHiddenStatesKey] = streams
@@ -589,6 +914,15 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
     /// Neither touches the indexer cache nor the recurrent state of a linear layer.
     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
         try model.layers.map { try $0.makeCache(parameters: parameters) }
+    }
+
+    /// Fuses the projections of each decoder layer that read one input; see
+    /// ``Qwen4ExpDecoderLayer/prepareFusedProjections()``. The loader calls this after the
+    /// checkpoint and any tensor-parallel split, so the fusion holds the rows of this process.
+    public func prepare() throws {
+        for layer in model.layers {
+            try layer.prepareFusedProjections()
+        }
     }
 
     /// The MTP head and the vision tower, which this text model never reads.

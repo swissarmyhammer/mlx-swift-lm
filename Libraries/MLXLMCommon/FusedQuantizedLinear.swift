@@ -272,7 +272,8 @@ package final class FusedQuantizedProjectionGroup {
     }
 
     /// The checkpoint keys of the projections under their module, in the
-    /// order of the fused rows.
+    /// order of the fused rows. A key may name a projection of a child
+    /// module, such as `indexer.index_qk_proj`.
     package let keys: [String]
 
     /// The calls whose outputs the fused matmul computes.
@@ -321,9 +322,7 @@ package final class FusedQuantizedProjectionGroup {
         let keys = keys
         return try projection.prepare(enabled: isEnabled, linears: projections) { views in
             try owner.update(
-                modules: ModuleChildren(
-                    values: Dictionary(
-                        uniqueKeysWithValues: zip(keys, views.map { .value($0) }))),
+                modules: ModuleChildren.unflattened(Array(zip(keys, views.map { $0 as Module }))),
                 verify: [])
         }
     }
@@ -397,8 +396,8 @@ package final class FusedQuantizedProjectionGroup {
     }
 
     /// Runs `update`, the replacement of the child module under `key`, then
-    /// turns the fusion off when `key` is one of the projections, also when
-    /// the module refuses the replacement.
+    /// turns the fusion off when `key` is one of the projections or a module
+    /// that holds one, also when the module refuses the replacement.
     ///
     /// - Parameters:
     ///   - key: The key of the child module.
@@ -408,11 +407,43 @@ package final class FusedQuantizedProjectionGroup {
         afterReplacing key: String, _ update: () throws -> Result
     ) rethrows -> Result {
         defer {
-            if keys.contains(key) {
+            if reaches(modulePath: key) {
                 invalidate()
             }
         }
         return try update()
+    }
+
+    /// Runs `update`, a replacement of modules anywhere under the module,
+    /// then turns the fusion off when one of the replaced modules is one of
+    /// the projections or holds one, also when the update throws.
+    ///
+    /// A replacement inside a child module reaches the child's own
+    /// `updateModule(key:_:)`, not the module's, so a group whose keys name
+    /// a projection of a child needs this one.
+    ///
+    /// - Parameters:
+    ///   - modules: The modules of the update, under the module.
+    ///   - update: The update.
+    /// - Returns: The result of `update`.
+    package func invalidating<Result>(
+        afterUpdatingModules modules: ModuleChildren, _ update: () throws -> Result
+    ) rethrows -> Result {
+        let reachesProjection = modules.flattened().contains { path, _ in
+            reaches(modulePath: path)
+        }
+        defer {
+            if reachesProjection {
+                invalidate()
+            }
+        }
+        return try update()
+    }
+
+    /// Whether the module at `path` under the module is one of the
+    /// projections, or holds one.
+    private func reaches(modulePath path: String) -> Bool {
+        keys.contains { $0 == path || $0.hasPrefix("\(path).") }
     }
 
     /// Drops every trace that read the fusion when ``isEnabled`` changed: a

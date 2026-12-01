@@ -58,6 +58,36 @@ final class DirectExpertReductionTests: XCTestCase {
         XCTAssertTrue(allClose(actual, expected, rtol: 0, atol: 0).item(Bool.self))
     }
 
+    /// The routing of `qwen4_exp`: ten experts per token, with the float32 weights of its
+    /// float32 router. The direct reduction keeps the float32 sum of the established path.
+    func testTopTenFloat32WeightsDirectReductionMatchesLegacy() {
+        MLXRandom.seed(37)
+        let experts = 16
+        let topK = 10
+        let tokens = 19
+
+        let layer = SwitchGLU(inputDims: 64, hiddenDims: 64, numExperts: experts)
+        quantize(model: layer, groupSize: 32, bits: 4)
+
+        let input = MLXRandom.normal([tokens, 64]).asType(.bfloat16)
+        let indexValues: [UInt32] = (0 ..< tokens * topK).map { index in
+            UInt32((index * 7 + index / topK) % experts)
+        }
+        let indices = MLXArray(indexValues).reshaped(tokens, topK)
+        let weights = softmax(MLXRandom.normal([tokens, topK]), axis: -1)
+
+        XCTAssertTrue(layer.supportsDirectWeightedReduction(input, indices, weights: weights))
+
+        let expected = layer.callAndWeightedReduce(
+            input, indices, weights: weights, fuseSortedReduction: false)
+        let actual = layer.callAndWeightedReduce(
+            input, indices, weights: weights, fuseSortedReduction: true)
+        eval(expected, actual)
+
+        XCTAssertEqual(actual.dtype, expected.dtype)
+        XCTAssertTrue(allClose(actual, expected, rtol: 0, atol: 0).item(Bool.self))
+    }
+
     func testDirectReductionEligibilityRetainsFallbacks() {
         MLXRandom.seed(29)
 

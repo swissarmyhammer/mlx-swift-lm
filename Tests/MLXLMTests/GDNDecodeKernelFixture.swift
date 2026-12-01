@@ -88,6 +88,27 @@ extension Qwen35Language.GatedDeltaNet: GDNDecodeKernelTestLayer {
     }
 }
 
+extension Qwen4ExpGatedDeltaNet: GDNDecodeKernelTestLayer {
+    /// The number of value heads, as the decode kernel tests name it.
+    var numVHeads: Int { valueHeads }
+    /// The width of one value head, as the decode kernel tests name it.
+    var headVDim: Int { valueHeadDim }
+
+    /// The layer body through `callAsFunction`, which reads and writes the
+    /// states in a cache.
+    func runTokens(
+        _ inputs: MLXArray, convState: MLXArray, recurrentState: MLXArray, mask: MLXArray?
+    ) -> GDNDecodeKernelFixture.LayerStep {
+        let cache = MambaCache()
+        cache[Self.convStateSlot] = convState
+        cache[Self.recurrentStateSlot] = recurrentState
+        let output = self(inputs, mask: mask, cache: cache)
+        return GDNDecodeKernelFixture.LayerStep(
+            output: output, convState: cache[Self.convStateSlot]!,
+            recurrentState: cache[Self.recurrentStateSlot]!)
+    }
+}
+
 /// The shared operands of the GDN decode kernel tests.
 enum GDNDecodeKernelFixture {
 
@@ -182,8 +203,22 @@ enum GDNDecodeKernelFixture {
             try configuration(Qwen35Configuration.TextConfiguration.self, headCase))
     }
 
+    /// The GDN layer of the `qwen4_exp` model, whose output gate is a
+    /// sigmoid: the tiny checkpoint's configuration with the heads of the
+    /// case.
+    static let qwen4Exp = LayerKind(testDescription: "qwen4_exp") { headCase in
+        var text = try Qwen4ExpTinyFixture.configuration().textConfiguration
+        text.linearKeyHeads = headCase.keyHeads
+        text.linearValueHeads = headCase.valueHeads
+        text.linearKeyHeadDim = headCase.keyHeadDim
+        text.linearValueHeadDim = headCase.valueHeadDim
+        text.hiddenSize = hiddenSize
+        text.linearConvKernelSize = convTaps
+        return Qwen4ExpGatedDeltaNet(text)
+    }
+
     /// The GDN layers that run their decode token through the kernel.
-    static let layerKinds = [mlxLLMQwen35, qwen3Next, mlxVLMQwen35]
+    static let layerKinds = [mlxLLMQwen35, qwen3Next, mlxVLMQwen35, qwen4Exp]
 
     /// The output of a layer over its tokens and the states after them.
     struct LayerStep {

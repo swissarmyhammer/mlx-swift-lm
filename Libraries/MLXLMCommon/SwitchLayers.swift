@@ -63,6 +63,10 @@ public func scatterUnsort(x: MLXArray, invOrder: MLXArray, shape: [Int]? = nil) 
 /// `[tokens, topK, hidden]` tensor and then reduces `topK`. This kernel reads
 /// the sorted rows through the inverse permutation and writes
 /// `[tokens, hidden]` directly, avoiding that intermediate allocation.
+///
+/// `T` is the type of the weights, which is the type of the established
+/// product and sum: bfloat16 weights round each product and each partial sum
+/// to bfloat16, and float32 weights (a float32 router) sum in float32.
 private let weightedExpertUnsortKernel = MLXFast.metalKernel(
     name: "weighted_expert_unsort",
     inputNames: ["sorted_outputs", "inverse_order", "weights"],
@@ -76,7 +80,7 @@ private let weightedExpertUnsortKernel = MLXFast.metalKernel(
             for (uint slot = 0; slot < (uint)K; ++slot) {
                 const uint assignment = assignment_base + slot;
                 const uint sorted_row = (uint)inverse_order[assignment];
-                // Match the legacy bfloat16 multiply-then-reduce rounding.
+                // Match the legacy multiply-then-reduce rounding in T.
                 const T weighted = (T)(
                     (float)sorted_outputs[sorted_row * threads_per_grid.x + feature]
                     * (float)weights[assignment]);
@@ -86,9 +90,22 @@ private let weightedExpertUnsortKernel = MLXFast.metalKernel(
         """,
     ensureRowContiguous: true)
 
-/// Reduce sorted top-8 bfloat16 expert rows without materializing their
-/// unsorted assignment tensor. Callers must retain the established path for
-/// every unsupported dtype, shape, or training topology.
+/// The weight types of ``weightedExpertUnsort(sortedOutputs:inverseOrder:weights:)``:
+/// the bfloat16 weights of a bfloat16 router, and the float32 weights of a
+/// float32 router (`qwen4_exp`).
+private let weightedExpertUnsortWeightTypes: [DType] = [.bfloat16, .float32]
+
+/// The fewest assignments a direct reduction runs: a sorted prefill. A decode
+/// step keeps the established path.
+private let weightedExpertUnsortFewestAssignments = 64
+
+/// The input width of the direct reduction is a whole number of these.
+private let weightedExpertUnsortWidthMultiple = 64
+
+/// Reduce sorted bfloat16 expert rows of any top-k without materializing
+/// their unsorted assignment tensor, in the type of the weights. Callers must
+/// retain the established path for every unsupported dtype, shape, or
+/// training topology.
 package func weightedExpertUnsort(
     sortedOutputs: MLXArray,
     inverseOrder: MLXArray,
@@ -96,16 +113,16 @@ package func weightedExpertUnsort(
 ) -> MLXArray {
     let hidden = sortedOutputs.dim(1)
     precondition(
-        sortedOutputs.ndim == 2 && hidden.isMultiple(of: 64)
+        sortedOutputs.ndim == 2 && hidden.isMultiple(of: weightedExpertUnsortWidthMultiple)
             && sortedOutputs.dtype == .bfloat16,
         "weightedExpertUnsort requires bfloat16 [assignments, hidden], hidden % 64 == 0")
     precondition(
         inverseOrder.ndim == 1 && inverseOrder.dtype == .uint32,
         "weightedExpertUnsort requires flat uint32 inverse order")
     precondition(
-        weights.ndim == 2 && weights.dim(1) == 8 && weights.size >= 64
-            && weights.dtype == .bfloat16,
-        "weightedExpertUnsort requires sorted-prefill bfloat16 [tokens, 8]")
+        weights.ndim == 2 && weights.size >= weightedExpertUnsortFewestAssignments
+            && weightedExpertUnsortWeightTypes.contains(weights.dtype),
+        "weightedExpertUnsort requires sorted-prefill bfloat16 or float32 [tokens, k]")
     precondition(
         sortedOutputs.dim(0) == weights.size && inverseOrder.size == weights.size,
         "weightedExpertUnsort assignment counts must match")
@@ -113,11 +130,11 @@ package func weightedExpertUnsort(
     let tokens = weights.dim(0)
     return weightedExpertUnsortKernel(
         [sortedOutputs, inverseOrder, weights],
-        template: [("T", sortedOutputs.dtype), ("K", 8)],
+        template: [("T", weights.dtype), ("K", weights.dim(1))],
         grid: (hidden, tokens, 1),
         threadGroup: (64, 4, 1),
         outputShapes: [[tokens, hidden]],
-        outputDTypes: [.bfloat16]
+        outputDTypes: [weights.dtype]
     )[0]
 }
 
@@ -294,17 +311,16 @@ open class SwitchGLU: Module {
         _ x: MLXArray, _ indices: MLXArray, weights: MLXArray
     ) -> Bool {
         let projections = [gateProj, upProj, downProj]
-        return inputDims.isMultiple(of: 64)
+        return inputDims.isMultiple(of: weightedExpertUnsortWidthMultiple)
             && x.ndim == 2
             && x.dim(1) == inputDims
             && x.dtype == .bfloat16
             && indices.ndim == 2
             && indices.dim(0) == x.dim(0)
-            && indices.dim(1) == 8
             && indices.dtype == .uint32
             && weights.shape == indices.shape
-            && weights.dtype == .bfloat16
-            && indices.size >= 64
+            && weightedExpertUnsortWeightTypes.contains(weights.dtype)
+            && indices.size >= weightedExpertUnsortFewestAssignments
             && projections.allSatisfy {
                 ObjectIdentifier(type(of: $0)) == ObjectIdentifier(QuantizedSwitchLinear.self)
                     && $0.bias == nil
