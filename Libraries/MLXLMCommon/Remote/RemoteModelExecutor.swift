@@ -36,6 +36,15 @@ import MLX
 /// the exchange of a round whose draft limit is above zero, a rank with no drafter too, and no
 /// rank runs it for a round of no drafts.
 ///
+/// ## Sampling on rank 0
+///
+/// A ``RemoteModelOp/decode(_:)``, and a round whose ``RemoteDraftRound/sampling`` is set,
+/// sample on rank 0: the executor that ran ``handle(_:)`` draws with a ``RemoteSampling``
+/// stream it keeps beside the caches, so the draws of one stream follow each other across its
+/// ops, and answers with token ids in place of logits. The executor of every other rank, which
+/// runs ``apply(announcement:)``, draws nothing, and takes each token of a decode that it feeds
+/// from the ``RemoteDraftExchange``.
+///
 /// ## A quantized cache
 ///
 /// A ``RemoteModelOp/newCache(_:quantization:)`` that carries a ``RemoteKVCacheQuantization``
@@ -151,9 +160,23 @@ public final class RemoteModelExecutor {
     ///   executor cannot use, gets ``RemoteModelReply/failed(_:)``.
     /// - Throws: The error of the model when it cannot make a cache.
     public func handle(_ request: RemoteModelRequest) throws -> RemoteModelReply {
+        try handle(request, rank: .leader)
+    }
+
+    /// Runs `request` on the model as `rank` runs it: only rank 0 samples the tokens of a
+    /// ``RemoteModelOp/decode(_:)`` and the target tokens of a round that carries a sampler.
+    ///
+    /// - Parameters:
+    ///   - request: The request.
+    ///   - rank: The rank that runs it.
+    /// - Returns: The reply, or ``RemoteModelReply/failed(_:)``.
+    /// - Throws: The error of the model when it cannot make a cache.
+    private func handle(_ request: RemoteModelRequest, rank: RemoteRank) throws
+        -> RemoteModelReply
+    {
         do {
             try stream.admit(request)
-            return try perform(request.op)
+            return try perform(request.op, rank: rank)
         } catch let error as RemoteModelExecutorError {
             return .failed(error.localizedDescription)
         } catch let error as RemoteModelProtocolError {
@@ -190,11 +213,11 @@ public final class RemoteModelExecutor {
             try stream.admitPark(parked)
             return nil
         }
-        return try handle(RemoteOpAnnouncement.decode(words))
+        return try handle(RemoteOpAnnouncement.decode(words), rank: .follower)
     }
 
-    /// Runs `op`, which the stream admitted.
-    private func perform(_ op: RemoteModelOp) throws -> RemoteModelReply {
+    /// Runs `op`, which the stream admitted, as `rank` runs it.
+    private func perform(_ op: RemoteModelOp, rank: RemoteRank) throws -> RemoteModelReply {
         switch op {
         case .describe:
             return .capabilities(modelCapabilities)
@@ -218,9 +241,11 @@ public final class RemoteModelExecutor {
             handles[id] = nil
             return .done
         case .speculate(let round):
-            return try speculate(round)
+            return try speculate(round, rank: rank)
         case .quantize(let id):
             return try quantize(id)
+        case .decode(let step):
+            return try decode(step, rank: rank)
         }
     }
 
@@ -268,6 +293,24 @@ public final class RemoteModelExecutor {
     private func forward(
         _ tokens: [Int32], cache id: RemoteCacheID, scope: RemoteLogitsScope
     ) throws -> RemoteModelReply {
+        let output = try feed(tokens, into: id, allPositions: scope == .allPositions)
+        return .forwarded(
+            try settle(id, after: output),
+            logits: scope == .none ? nil : RemoteLogits(output.logits))
+    }
+
+    /// Runs `tokens` into the caches of `id`, as a local generation runs them, and hands them
+    /// to the drafter state of rank 0.
+    ///
+    /// - Parameters:
+    ///   - tokens: The tokens, at most one chunk.
+    ///   - id: The handle of the caches.
+    ///   - allPositions: Whether the output holds the logits of every position, else of the
+    ///     last.
+    /// - Returns: The output of the model, which ``settle(_:after:evaluating:)`` keeps.
+    private func feed(_ tokens: [Int32], into id: RemoteCacheID, allPositions: Bool) throws
+        -> LMOutput
+    {
         guard !tokens.isEmpty else { throw RemoteModelExecutorError.emptyForward }
         guard tokens.count <= RemoteModelProtocol.maximumChunkTokenCount else {
             throw RemoteModelProtocolError.chunkTooLong(tokenCount: tokens.count)
@@ -277,13 +320,53 @@ public final class RemoteModelExecutor {
         discardSpeculativePromptCacheCheckpoints(handle.layers)
         let position = Self.position(of: handle)
         let output = run(
-            tokens, on: handle, allPositions: scope == .allPositions,
+            tokens, on: handle, allPositions: allPositions,
             state: handle.drafter?.emitting(handle.state) ?? handle.state)
         handles[id]?.drafter?.didForward(
             tokens, at: position, hidden: output.state?[mtpLastHiddenStatesKey])
-        return .forwarded(
-            try settle(id, after: output),
-            logits: scope == .none ? nil : RemoteLogits(output.logits))
+        return output
+    }
+
+    /// Runs the steps of a decode on the caches of its handle: see ``RemoteDecodeStep``.
+    ///
+    /// Rank 0 samples the token of each step with the sampling stream it keeps beside the
+    /// caches, and every other rank takes it from the draft exchange, before it feeds it.
+    private func decode(_ step: RemoteDecodeStep, rank: RemoteRank) throws -> RemoteModelReply {
+        try step.validate()
+        let id = step.cache
+        var stream = rank == .leader ? try samplingStream(of: id, for: step.sampling) : nil
+        var fed = step.tokens
+        // The tokens rank 0 sampled; empty on every other rank.
+        var sampled: [Int32] = []
+        for index in 0 ..< step.stepCount {
+            if index > 0 {
+                fed = [try draftExchange.sampledToken(sampled.last)]
+            }
+            let output = try feed(fed, into: id, allPositions: false)
+            let token = stream?.draw(from: output.logits[0..., -1, 0...])
+            _ = try settle(id, after: output, evaluating: token.map { [$0] } ?? [])
+            if let token {
+                sampled.append(token.item(Int32.self))
+            }
+        }
+        handles[id]?.sampling = stream
+        return .decoded(try status(of: id), tokens: sampled)
+    }
+
+    /// The sampling stream rank 0 keeps beside the caches of `id`, when its next draw is the
+    /// first draw of an op of `sampling`, else a new stream of `sampling`.
+    ///
+    /// - Parameters:
+    ///   - id: The handle of the caches.
+    ///   - sampling: The sampling of the op.
+    /// - Returns: The stream.
+    private func samplingStream(of id: RemoteCacheID, for sampling: RemoteSampling) throws
+        -> RemoteSamplingStream
+    {
+        guard let kept = try handle(of: id).sampling, kept.continues(sampling) else {
+            return RemoteSamplingStream(sampling)
+        }
+        return kept
     }
 
     /// Runs `tokens` into the caches of `handle` with `state`: the logits of every position
@@ -298,13 +381,20 @@ public final class RemoteModelExecutor {
             : model.nextTokenLogits(input, cache: handle.layers, state: state)
     }
 
-    /// Keeps the model state `output` left for `id`, evaluates the logits, the caches and the
-    /// drafter state, and returns the status of the caches.
-    private func settle(_ id: RemoteCacheID, after output: LMOutput) throws -> RemoteCacheStatus {
+    /// Keeps the model state `output` left for `id`, evaluates the logits, the caches, the
+    /// drafter state and `arrays`, and returns the status of the caches.
+    ///
+    /// - Parameters:
+    ///   - id: The handle of the caches.
+    ///   - output: The output of the forward.
+    ///   - arrays: More arrays to evaluate with them, such as a sampled token.
+    private func settle(
+        _ id: RemoteCacheID, after output: LMOutput, evaluating arrays: [MLXArray] = []
+    ) throws -> RemoteCacheStatus {
         handles[id]?.state = output.state?.withoutMTPExchange
         let handle = try handle(of: id)
         eval(
-            [output.logits] + handle.layers.flatMap(\.evaluationState)
+            [output.logits] + arrays + handle.layers.flatMap(\.evaluationState)
                 + (handle.drafter?.heldArrays ?? []))
         return status(of: handle)
     }
@@ -339,6 +429,8 @@ public final class RemoteModelExecutor {
         var copy = source
         copy.layers = source.layers.map { $0.copy() }
         copy.drafter = source.drafter?.copy()
+        // A stream that samples on the copy starts its own sampler.
+        copy.sampling = nil
         handles[target] = copy
         return .cache(try status(of: target))
     }
@@ -351,7 +443,7 @@ public final class RemoteModelExecutor {
     ///
     /// Every rank checks the round the same way before the exchange, so a round that fails does
     /// so on every rank, and none of them waits in the exchange.
-    private func speculate(_ round: RemoteDraftRound) throws -> RemoteModelReply {
+    private func speculate(_ round: RemoteDraftRound, rank: RemoteRank) throws -> RemoteModelReply {
         try round.validate()
         let id = round.cache
         let layers = try handle(of: id).layers
@@ -375,8 +467,36 @@ public final class RemoteModelExecutor {
         handles[id]?.drafter?.didVerify(
             round.token, drafts: drafts, at: position,
             hidden: output.state?[mtpLastHiddenStatesKey])
-        return .drafted(
-            try settle(id, after: output), drafts: drafts, logits: RemoteLogits(output.logits))
+        guard let sampling = round.sampling else {
+            return .drafted(
+                try settle(id, after: output), drafts: drafts, logits: RemoteLogits(output.logits))
+        }
+        return try verified(round, drafts: drafts, output: output, sampling: sampling, rank: rank)
+    }
+
+    /// The reply of a round that carries a sampler: rank 0 draws the target token of each
+    /// verified position with one draw, as the app verifies the rows of a round with one draw.
+    ///
+    /// - Parameters:
+    ///   - round: The round.
+    ///   - drafts: The drafts of the round.
+    ///   - output: The output of the verify.
+    ///   - sampling: The sampler of the round.
+    ///   - rank: The rank that runs the round.
+    /// - Returns: ``RemoteModelReply/verified(_:drafts:targetTokens:)``, with no target tokens
+    ///   on a rank other than 0.
+    private func verified(
+        _ round: RemoteDraftRound, drafts: [Int32], output: LMOutput, sampling: RemoteSampling,
+        rank: RemoteRank
+    ) throws -> RemoteModelReply {
+        let id = round.cache
+        var stream = rank == .leader ? try samplingStream(of: id, for: sampling) : nil
+        let targets = stream?.draw(from: output.logits[0])
+        let status = try settle(id, after: output, evaluating: targets.map { [$0] } ?? [])
+        handles[id]?.sampling = stream
+        return .verified(
+            status, drafts: drafts,
+            targetTokens: targets?.asType(.int32).asArray(Int32.self) ?? [])
     }
 
     /// The model state of the verify of a round on `id`: on every rank, a verify of drafts keeps
@@ -536,6 +656,10 @@ private struct RemoteCacheHandle {
     /// The drafter state of rank 0, or nil on a rank without a drafter.
     var drafter: RemoteDrafterTrack?
 
+    /// The sampler of the stream rank 0 last sampled on the caches, or nil before one, and on
+    /// every other rank.
+    var sampling: RemoteSamplingStream?
+
     /// Makes a handle of the empty `layers`, which wait to convert when they carry a
     /// quantization.
     init(
@@ -546,6 +670,18 @@ private struct RemoteCacheHandle {
         self.awaitsQuantization = quantization != nil
         self.drafter = drafter
     }
+}
+
+/// The rank that runs an op: rank 0, which gets each request from the app through
+/// ``RemoteModelExecutor/handle(_:)``, or another rank, which applies its announce through
+/// ``RemoteModelExecutor/apply(announcement:)``.
+private enum RemoteRank {
+
+    /// Rank 0: it samples, and hands what it sampled to the other ranks.
+    case leader
+
+    /// A rank other than 0: it takes what rank 0 sampled from the draft exchange.
+    case follower
 }
 
 /// The sequence and request rules of ``RemoteModelExecutor``.

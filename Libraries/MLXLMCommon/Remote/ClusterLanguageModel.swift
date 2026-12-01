@@ -10,7 +10,10 @@ private let clusterLogger = MLXLogger(label: "cluster-language-model")
 /// ``RemoteModelTransport``.
 ///
 /// Everything around the forward pass stays in the app: sampling, logit processors, grammar,
-/// stop strings, tool and reasoning parsing, and the prompt-cache policy. Put the model in a
+/// stop strings, tool and reasoning parsing, and the prompt-cache policy. A stream whose sampler
+/// a worker can run, with no logit processor but the suppressed tokens, samples on rank 0 of a
+/// worker that runs ``RemoteModelOp/decode(_:)`` instead (see ``ClusterDecodeTokenIterator``).
+/// Put the model in a
 /// ``ModelContext`` with the configuration, tokenizer and processor of the checkpoint (see
 /// ``loadClusterModelContext(from:using:transport:)``), and ``ModelContainer``, ``ChatSession``
 /// and the FoundationModels adapter run on it unchanged.
@@ -67,7 +70,8 @@ public final class ClusterLanguageModel: Module, LanguageModel, SuppressedTokens
     /// - Parameter transport: The transport to the rank-0 worker.
     /// - Returns: The model.
     /// - Throws: ``ClusterModelError/protocolVersionMismatch(expected:found:)`` for a worker of
-    ///   another protocol version, or the error of the op.
+    ///   a protocol version outside ``RemoteModelProtocol/oldestSupportedVersion`` ...
+    ///   ``RemoteModelProtocol/version``, or the error of the op.
     public static func connect(over transport: any RemoteModelTransport) throws
         -> ClusterLanguageModel
     {
@@ -77,7 +81,9 @@ public final class ClusterLanguageModel: Module, LanguageModel, SuppressedTokens
             throw ClusterModelError.unexpectedReply(
                 op: "describe", reply: String(describing: reply))
         }
-        guard capabilities.protocolVersion == RemoteModelProtocol.version else {
+        let supportedVersions =
+            RemoteModelProtocol.oldestSupportedVersion ... RemoteModelProtocol.version
+        guard supportedVersions.contains(capabilities.protocolVersion) else {
             throw ClusterModelError.protocolVersionMismatch(
                 expected: RemoteModelProtocol.version, found: capabilities.protocolVersion)
         }
@@ -289,11 +295,68 @@ public final class ClusterLanguageModel: Module, LanguageModel, SuppressedTokens
         on cache: RemoteKVCache, from token: Int32, rejectedCount: Int, draftLimit: Int,
         minimumDraftProbability: Float
     ) -> (drafts: [Int32], logits: MLXArray)? {
-        do {
-            return try cache.speculate(
+        failingGeneration {
+            try cache.speculate(
                 RemoteDraftRound(
                     cache: cache.id, token: token, rejectedCount: rejectedCount,
                     draftLimit: draftLimit, minimumDraftProbability: minimumDraftProbability))
+        }
+    }
+
+    /// Runs one speculative round on `cache` whose target tokens rank 0 draws with `sampling`:
+    /// see ``RemoteModelReply/verified(_:drafts:targetTokens:)``. A failure keeps the failure on
+    /// the model, and cancels the current task outside ``withoutCancellingOnFailure(_:)``, which
+    /// ends its generation.
+    ///
+    /// - Parameters:
+    ///   - cache: The one ``RemoteKVCache`` of ``newCache(parameters:)``.
+    ///   - token: The token the round starts from.
+    ///   - rejectedCount: The drafts of the round before that the target rejected.
+    ///   - draftLimit: The most drafts of the round.
+    ///   - minimumDraftProbability: The confidence floor of a chaining drafter.
+    ///   - sampling: The sampler of the target tokens.
+    /// - Returns: The drafts and the target token of each verified position, or nil when the
+    ///   round failed.
+    func speculate(
+        on cache: RemoteKVCache, from token: Int32, rejectedCount: Int, draftLimit: Int,
+        minimumDraftProbability: Float, sampling: RemoteSampling
+    ) -> (drafts: [Int32], targetTokens: [Int32])? {
+        failingGeneration {
+            try cache.verify(
+                RemoteDraftRound(
+                    cache: cache.id, token: token, rejectedCount: rejectedCount,
+                    draftLimit: draftLimit, minimumDraftProbability: minimumDraftProbability,
+                    sampling: sampling))
+        }
+    }
+
+    /// Runs decode steps on `cache` whose tokens rank 0 samples: see
+    /// ``RemoteModelOp/decode(_:)``. A failure keeps the failure on the model, and cancels the
+    /// current task outside ``withoutCancellingOnFailure(_:)``, which ends its generation.
+    ///
+    /// - Parameters:
+    ///   - cache: The one ``RemoteKVCache`` of ``newCache(parameters:)``.
+    ///   - tokens: The tokens the first step feeds.
+    ///   - stepCount: The tokens rank 0 samples.
+    ///   - sampling: The sampler of the tokens.
+    /// - Returns: The sampled tokens, or nil when the op failed. The cache holds each of them
+    ///   but the last.
+    func decode(
+        on cache: RemoteKVCache, feeding tokens: [Int32], stepCount: Int,
+        sampling: RemoteSampling
+    ) -> [Int32]? {
+        failingGeneration {
+            try cache.decode(
+                RemoteDecodeStep(
+                    cache: cache.id, tokens: tokens, stepCount: stepCount, sampling: sampling))
+        }
+    }
+
+    /// What `op` returns, or nil after it failed: the failure stays on the model, and cancels
+    /// the current task outside ``withoutCancellingOnFailure(_:)``, which ends its generation.
+    private func failingGeneration<Value>(_ op: () throws -> Value) -> Value? {
+        do {
+            return try op()
         } catch {
             failGeneration(with: error)
             return nil

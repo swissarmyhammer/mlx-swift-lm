@@ -2367,6 +2367,15 @@ public final class ChatSession {
                         }
 
                         func defaultGeneration() throws -> GenerationRun {
+                            // A cluster stream whose rank 0 can sample decodes there.
+                            if mtpIncompatibility == nil,
+                                let iterator = try ClusterDecodeTokenIterator.make(
+                                    input: input, model: model, cacheStorage: { kvCache },
+                                    parameters: generateParameters, components: components)
+                            {
+                                lmState = iterator.state
+                                return finishPrompt(iterator, drafterContinuation: { _ in nil })
+                            }
                             // Seed the carried state and read back the post-prefill state so the
                             // next turn, or the next tool restart, anchors correctly.
                             var iterator = try TokenIterator(
@@ -3171,6 +3180,7 @@ private protocol PromptPrefillTimedIterator: TokenIteratorProtocol {
 extension TokenIterator: PromptPrefillTimedIterator {}
 extension MTPSpeculativeTokenIterator: PromptPrefillTimedIterator {}
 extension ClusterMTPTokenIterator: PromptPrefillTimedIterator {}
+extension ClusterDecodeTokenIterator: PromptPrefillTimedIterator {}
 
 /// Errors thrown by ``ChatSession``.
 public enum ChatSessionError: LocalizedError {

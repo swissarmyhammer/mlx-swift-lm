@@ -14,7 +14,11 @@ private let clusterMTPLogger = MLXLogger(label: "cluster-mtp-iterator")
 /// verifies the drafts in this process, from the logits of every verified position, with the
 /// processor and the sampler of the stream: it accepts the longest prefix of drafts that the
 /// target tokens match, as ``MTPSpeculativeTokenIterator`` verifies the argmax drafts of a
-/// stateful drafter, so a greedy stream decodes the tokens of plain greedy decoding.
+/// stateful drafter, so a greedy stream decodes the tokens of plain greedy decoding. When the
+/// worker runs ``RemoteModelOp/decode(_:)`` and the stream verifies its rows with one draw, rank
+/// 0 draws the target tokens with the sampler of the stream (``RemoteDraftRound/sampling``) and
+/// the round returns them in place of the logits; the iterator matches them against the drafts
+/// as it matches the tokens it would draw.
 ///
 /// The drafts a round rejects stay in the caches of the worker until the next round rewinds
 /// them. When the generation ends, ``finalizeGeneration()`` trims them with the verified tokens
@@ -36,6 +40,14 @@ package struct ClusterMTPTokenIterator: TokenIteratorProcessing {
 
     /// The sampler of the stream.
     private let sampler: LogitSampler
+
+    /// The sampler of the target tokens of each round on rank 0, at the first draw of the
+    /// stream, or nil when the rounds return logits: the worker runs no
+    /// ``RemoteModelOp/decode(_:)``, or the stream verifies row by row.
+    private let roundSampling: RemoteSampling?
+
+    /// The draws the stream took: one for the first token, and one for each round.
+    private var drawCount: UInt64 = 0
 
     /// The maximum number of tokens to generate, or `nil` for no limit.
     package let maxTokens: Int?
@@ -109,8 +121,12 @@ package struct ClusterMTPTokenIterator: TokenIteratorProcessing {
         self.remote = try model.remoteCache(of: cacheStorage.cache)
         self.cacheStorage = cacheStorage
         try components.validate(parameters: parameters)
-        self.processor = components.logitProcessor(parameters: parameters, model: model)
-        self.sampler = parameters.makeSampler()
+        let processor = components.logitProcessor(parameters: parameters, model: model)
+        self.processor = processor
+        let sampler = parameters.makeSampler()
+        self.sampler = sampler
+        self.roundSampling = Self.roundSampling(
+            model: model, processor: processor, sampler: sampler, parameters: parameters)
         self.maxTokens = parameters.maxTokens
         self.draftLimit =
             Swift.min(requestedBlockSize, drafter.maximumBlockSize ?? requestedBlockSize) - 1
@@ -119,6 +135,45 @@ package struct ClusterMTPTokenIterator: TokenIteratorProcessing {
         let prefillStart = Date.timeIntervalSinceReferenceDate
         try prepare(input, prefill: parameters.prefill)
         promptPrefillTime = Date.timeIntervalSinceReferenceDate - prefillStart
+    }
+
+    /// The sampler of the target tokens of each round on rank 0 of `model`, at the first draw of
+    /// the stream, or nil when the rounds must return logits: the worker runs no
+    /// ``RemoteModelOp/decode(_:)``, the stream verifies row by row, or the suppressed tokens do
+    /// not fit the announce of a round.
+    ///
+    /// - Parameters:
+    ///   - model: The cluster model.
+    ///   - processor: The logit processor of the stream.
+    ///   - sampler: The sampler of the stream.
+    ///   - parameters: The generation parameters of the sampler.
+    /// - Returns: The sampling, or nil.
+    private static func roundSampling(
+        model: ClusterLanguageModel, processor: LogitProcessor?, sampler: LogitSampler,
+        parameters: GenerateParameters
+    ) -> RemoteSampling? {
+        guard model.workerCapabilities.runsDecode,
+            verifiesInOneDraw(processor: processor, sampler: sampler)
+        else { return nil }
+        let sampling = RemoteSampling(
+            parameters: parameters, suppressedTokens: suppressedTokenIds(for: model),
+            drawIndex: 0)
+        return sampling.announcedWordCount <= RemoteDraftRound.maximumSamplingWordCount
+            ? sampling : nil
+    }
+
+    /// Whether a round of a stream of `processor` and `sampler` verifies its rows with one
+    /// readback: a processor that keeps no state between rows, and argmax or sampled rows.
+    ///
+    /// - Parameters:
+    ///   - processor: The logit processor of the stream.
+    ///   - sampler: The sampler of the stream.
+    /// - Returns: The answer.
+    private static func verifiesInOneDraw(processor: LogitProcessor?, sampler: LogitSampler)
+        -> Bool
+    {
+        (processor == nil || processor is SuppressTokensProcessor)
+            && (sampler is ArgMaxSampler || sampler is any DistributionLogitSampler)
     }
 
     /// Prefills the prompt, and samples the token the first round starts from.
@@ -196,11 +251,7 @@ package struct ClusterMTPTokenIterator: TokenIteratorProcessing {
         pendingTokens.removeAll(keepingCapacity: true)
         pendingIndex = 0
         committedPendingTokenCount = 0
-        guard
-            let round = model.speculate(
-                on: remote, from: roundToken, rejectedCount: rejectedCount,
-                draftLimit: roundDraftLimit, minimumDraftProbability: minimumDraftProbability)
-        else {
+        guard let round = runVerifiedRound() else {
             failed = true
             return
         }
@@ -208,17 +259,46 @@ package struct ClusterMTPTokenIterator: TokenIteratorProcessing {
         cacheStorage.commitProcessedTokens(round.drafts.count + 1)
         // A local MTP generation converts its caches after each round.
         cacheStorage.plan.apply(to: cacheStorage)
-        let (tokens, accepted) = verify(drafts: round.drafts, logits: round.logits[0])
-        pendingTokens = tokens
-        committedPendingTokenCount = accepted
-        rejectedCount = round.drafts.count - accepted
-        roundToken = Int32(tokens[tokens.count - 1])
+        pendingTokens = round.tokens
+        committedPendingTokenCount = round.accepted
+        rejectedCount = round.drafts.count - round.accepted
+        roundToken = Int32(round.tokens[round.tokens.count - 1])
         guard !round.drafts.isEmpty else { return }
         proposedCount += round.drafts.count
-        acceptedCount += accepted
+        acceptedCount += round.accepted
         telemetry.recordRound(
-            drafted: round.drafts.count, accepted: accepted,
+            drafted: round.drafts.count, accepted: round.accepted,
             targetVerified: round.drafts.count + 1, draftModelCalls: 1)
+    }
+
+    /// Runs one round on the worker and verifies its drafts: from the target tokens rank 0 drew
+    /// when the stream samples there, else from the logits of each verified position.
+    ///
+    /// - Returns: The drafts of the round, the emitted tokens, the last of them the token the
+    ///   next round starts from, and the drafts the target accepted; or nil when the round
+    ///   failed.
+    private mutating func runVerifiedRound() -> (
+        drafts: [Int32], tokens: [Int], accepted: Int
+    )? {
+        guard let roundSampling else {
+            guard
+                let round = model.speculate(
+                    on: remote, from: roundToken, rejectedCount: rejectedCount,
+                    draftLimit: roundDraftLimit, minimumDraftProbability: minimumDraftProbability)
+            else { return nil }
+            let (tokens, accepted) = verify(drafts: round.drafts, logits: round.logits[0])
+            return (round.drafts, tokens, accepted)
+        }
+        guard
+            let round = model.speculate(
+                on: remote, from: roundToken, rejectedCount: rejectedCount,
+                draftLimit: roundDraftLimit, minimumDraftProbability: minimumDraftProbability,
+                sampling: roundSampling.at(drawIndex: drawCount))
+        else { return nil }
+        drawCount += 1
+        let result = BatchedMTPVerification.matching(
+            targetTokens: MLXArray(round.targetTokens), draftTokens: MLXArray(round.drafts))
+        return (round.drafts, result.tokens, result.accepted)
     }
 
     /// Verifies `drafts` against the target logits of each verified position.
@@ -236,9 +316,8 @@ package struct ClusterMTPTokenIterator: TokenIteratorProcessing {
         tokens: [Int], accepted: Int
     ) {
         let draftTokens = MLXArray(drafts)
-        let processorIsStateless = processor == nil || processor is SuppressTokensProcessor
-        if processorIsStateless, sampler is ArgMaxSampler || sampler is any DistributionLogitSampler
-        {
+        if Self.verifiesInOneDraw(processor: processor, sampler: sampler) {
+            drawCount += 1
             let rows = processor?.process(logits: logits) ?? logits
             let result =
                 sampler is ArgMaxSampler
@@ -259,6 +338,7 @@ package struct ClusterMTPTokenIterator: TokenIteratorProcessing {
     /// - Parameter logits: The logits, shape `[1, vocabulary]`.
     /// - Returns: The token.
     private mutating func draw(_ logits: MLXArray) -> Int32 {
+        drawCount += 1
         let processed = processor?.process(logits: logits) ?? logits
         let token = sampler.sample(logits: processed)
         processor?.didSample(token: token)

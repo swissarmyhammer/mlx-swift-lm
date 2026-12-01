@@ -169,10 +169,20 @@ it as it does a local cache, and the cache releases its handle on the worker whe
 | ``RemoteModelOp/trim(_:count:)`` | Drops the newest positions of a cache. |
 | ``RemoteModelOp/copy(_:into:)`` | Copies a cache under a second handle. |
 | ``RemoteModelOp/reset(_:)``, ``RemoteModelOp/release(_:)`` | Empties a cache, or frees it. |
+| ``RemoteModelOp/decode(_:)`` | Runs decode steps whose tokens rank 0 samples, and returns the token ids. |
 
 No op carries a path, a command or other text the worker would run. The logits come back as
 ``RemoteLogits``, the bytes of the array in the element type the model computed, so the app
 samples the values a local model would give it.
+
+A stream that has nothing to do between the logits and the token (no log probabilities, and no
+logit processor but the suppressed tokens) samples on rank 0 instead, when the worker speaks
+``RemoteModelProtocol/decodeVersion`` or later: ``ClusterDecodeTokenIterator`` sends
+``RemoteModelOp/decode(_:)`` ops of several steps, and an MTP round asks rank 0 for the target
+token of each verified position (``RemoteDraftRound/sampling``). Rank 0 draws with the sampler
+the app would draw with, from the same keys for a seeded sampler, so the tokens are those of the
+logits path. The guided loop, log probabilities and logit processors of the app keep reading
+the logits.
 
 Rank 0 announces each request to every rank as ``RemoteOpAnnouncement`` words: a fixed-size
 `Int32` buffer that ``RemoteOpAnnouncement/exchange(_:group:)`` sums across the group, rank 0
