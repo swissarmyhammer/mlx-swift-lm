@@ -72,6 +72,11 @@ package enum PrefillAttentionKernel {
     /// times the threadgroup memory of one 2-byte tile.
     private static let float32TileKeys = 8
 
+    /// The number of tiles whose keys ``windowedLoopSource`` checks against
+    /// the key mask in one pass, before it reads the tiles that hold a key
+    /// the mask keeps.
+    private static let maskWindowTiles = 64
+
     /// The dtypes the kernel reads, which ``QuantizedKVAttentionKernel``
     /// shares.
     static let floatTypes: [DType] = [.float32, .float16, .bfloat16]
@@ -88,7 +93,10 @@ package enum PrefillAttentionKernel {
     /// each thread issues all its loads first, then all its stores, so that
     /// its loads are in flight at the same time. With `WIDE`, one load reads
     /// 16 bytes; this needs side-by-side head numbers and rows on 16-byte
-    /// steps, the layout of every key cache. `load_tiles` picks the form.
+    /// steps, the layout of every key cache. `load_tiles` picks the form. A
+    /// key row that the key mask reader of ``AttentionKeyMask`` drops for
+    /// every token row of the threadgroup is not read: its tile row holds
+    /// zeros.
     ///
     /// MLX writes the kernel signature directly after the header, thus the
     /// header ends in a line break. ``VerifyAttentionKernel`` shares it.
@@ -99,6 +107,7 @@ package enum PrefillAttentionKernel {
             constexpr constant int TOKENS = \(tokensPerThreadgroup);
             constexpr constant int VALUE_TILES = \(valueTiles);
             constexpr constant int TILE_PADDING = \(tileRowPadding);
+            constexpr constant int MASK_WINDOW_TILES = \(maskWindowTiles);
             constexpr constant int SEQUENCE_AXIS = \(HeadRowsAxis.batch);
             constexpr constant int HEAD_AXIS = \(HeadRowsAxis.head);
             constexpr constant int ROW_AXIS = \(HeadRowsAxis.row);
@@ -110,6 +119,19 @@ package enum PrefillAttentionKernel {
 
             static_assert(TOKENS == matrixSide, "one matrix row for each query token");
             static_assert(HEAD_PARTS == 2, "each SIMD group adds the partial scores of one peer");
+
+            """ + AttentionKeyMask.metalDeclarations + """
+            template <int BK>
+            inline int next_live_tile(
+                threadgroup const uchar* live, int window, int windowEnd, int from
+            ) {
+                for (int first = from; first < windowEnd; first += BK) {
+                    if (live[(first - window) / BK] != 0) {
+                        return first;
+                    }
+                }
+                return windowEnd;
+            }
 
             template <typename T>
             struct TileRows {
@@ -130,10 +152,10 @@ package enum PrefillAttentionKernel {
                     && strides[HEAD_AXIS] % perChunk == 0 && strides[SEQUENCE_AXIS] % perChunk == 0;
             }
 
-            template <typename T, int DIM, int ROWS, int THREADS, bool WIDE>
+            template <typename T, int DIM, int ROWS, int THREADS, bool WIDE, typename Mask>
             inline void copy_tiles(
                 threadgroup T* keyTile, threadgroup T* valueTile, TileRows<T> keys, TileRows<T> values,
-                int first, int count, uint threadIndex
+                Mask keyMask, int first, int count, uint threadIndex
             ) {
                 typedef typename metal::conditional<WIDE, uint4, T>::type Unit;
                 constexpr int perUnit = sizeof(Unit) / sizeof(T);
@@ -147,7 +169,8 @@ package enum PrefillAttentionKernel {
                     int unit = threadIndex + i * THREADS;
                     int row = unit / unitsPerRow;
                     int column = (unit % unitsPerRow) * perUnit;
-                    bool real = (units % THREADS == 0 || unit < units) && first + row < count;
+                    bool real = (units % THREADS == 0 || unit < units) && first + row < count
+                        && keyMask.keeps(first + row);
                     keyUnits[i] = real ? keys.template read<Unit>(first + row, column) : Unit(0);
                     valueUnits[i] = real ? values.template read<Unit>(first + row, column) : Unit(0);
                 }
@@ -162,15 +185,17 @@ package enum PrefillAttentionKernel {
                 }
             }
 
-            template <typename T, int DIM, int ROWS, int THREADS>
+            template <typename T, int DIM, int ROWS, int THREADS, typename Mask>
             inline void load_tiles(
                 bool wide, threadgroup T* keyTile, threadgroup T* valueTile, TileRows<T> keys,
-                TileRows<T> values, int first, int count, uint threadIndex
+                TileRows<T> values, Mask keyMask, int first, int count, uint threadIndex
             ) {
                 if (wide) {
-                    copy_tiles<T, DIM, ROWS, THREADS, true>(keyTile, valueTile, keys, values, first, count, threadIndex);
+                    copy_tiles<T, DIM, ROWS, THREADS, true>(
+                        keyTile, valueTile, keys, values, keyMask, first, count, threadIndex);
                 } else {
-                    copy_tiles<T, DIM, ROWS, THREADS, false>(keyTile, valueTile, keys, values, first, count, threadIndex);
+                    copy_tiles<T, DIM, ROWS, THREADS, false>(
+                        keyTile, valueTile, keys, values, keyMask, first, count, threadIndex);
                 }
             }
 
@@ -199,8 +224,9 @@ package enum PrefillAttentionKernel {
     /// ``QuantizedKVAttentionKernel`` shares: the layout of the threadgroup.
     ///
     /// A rows part follows it, which sets the tile readers `keyRows` and
-    /// `valueRows` of the KV head of the threadgroup and the flag `wide` of
-    /// their loads, then ``querySource``.
+    /// `valueRows` of the KV head of the threadgroup, the flag `wide` of
+    /// their loads and the key mask reader `keyMask` of its token rows, then
+    /// ``querySource``.
     static let layoutSource = """
         constexpr int partDim = DIM / HEAD_PARTS;
         constexpr int dimFrags = partDim / matrixSide;
@@ -244,7 +270,7 @@ package enum PrefillAttentionKernel {
         """
 
     /// The rows part of ``setupSource``: tile readers of the plain keys and
-    /// values.
+    /// values, and a key mask reader that keeps every key.
     private static let tileRowsSource = """
 
         TileRows<T> keyRows = {
@@ -255,7 +281,7 @@ package enum PrefillAttentionKernel {
             values_strides[ROW_AXIS], values_strides[WIDTH_AXIS]};
         bool wide = wide_rows<T>(keys_strides) && wide_rows<T>(values_strides);
 
-        """
+        """ + AttentionKeyMask.unmaskedSource
 
     /// The last part of ``setupSource``, which ``QuantizedKVAttentionKernel``
     /// shares: the queries of the token row of this SIMD group and an empty
@@ -301,15 +327,77 @@ package enum PrefillAttentionKernel {
     /// the next tiles are in place. Only a tile that reaches past the first
     /// key the first token row does not read, or past the range, takes the
     /// mask. A token row that sees no key yet keeps an empty softmax: its
-    /// largest score stays `maskedScore`, and its weights stay zero.
+    /// largest score stays `maskedScore`, and its weights stay zero. Each
+    /// score of a real token row also takes the bias of `keyMask`.
     static let loopSource = """
         int openEnd = CAUSAL ? min(loopEnd, offset + firstToken + 1) : loopEnd;
         load_tiles<T, DIM, BK, allThreads>(
-            wide, tiles, tiles + tileSize, keyRows, valueRows, loopFirst, keyCount, threadIndex);
+            wide, tiles, tiles + tileSize, keyRows, valueRows, keyMask, loopFirst, keyCount,
+            threadIndex);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         int tile = 0;
         for (int first = loopFirst; first < loopEnd; first += BK, tile++) {
+            int next = first + BK;
+            int stepEnd = loopEnd;
+        """ + tileStepSource + """
+            }
+
+            """
+
+    /// The online softmax of ``loopSource`` over the tiles that hold a key
+    /// that `keyMask` keeps, which ``QuantizedKVAttentionKernel`` reads with
+    /// a mask array.
+    ///
+    /// The threadgroup checks the keys of ``maskWindowTiles`` tiles against
+    /// the key mask in one pass, and marks each tile with a key that a token
+    /// row keeps. It then reads the marked tiles alone, as ``loopSource``
+    /// reads every tile, and it loads the first marked tile of each pass
+    /// before it reads it. Thus a mask that keeps a few blocks of keys costs
+    /// the reads of their tiles, and one byte of the mask for each key and
+    /// token row.
+    static let windowedLoopSource = """
+        int openEnd = CAUSAL ? min(loopEnd, offset + firstToken + 1) : loopEnd;
+        threadgroup uchar liveTiles[MASK_WINDOW_TILES];
+        static_assert(MASK_WINDOW_TILES <= allThreads, "one thread clears each tile mark");
+
+        int tile = 0;
+        for (int window = loopFirst; window < loopEnd; window += MASK_WINDOW_TILES * BK) {
+            int windowEnd = min(loopEnd, window + MASK_WINDOW_TILES * BK);
+            if (threadIndex < MASK_WINDOW_TILES) {
+                liveTiles[threadIndex] = 0;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int key = window + int(threadIndex); key < windowEnd; key += allThreads) {
+                if (keyMask.keeps(key)) {
+                    liveTiles[(key - window) / BK] = 1;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            int start = next_live_tile<BK>(liveTiles, window, windowEnd, window);
+            if (start < windowEnd) {
+                load_tiles<T, DIM, BK, allThreads>(
+                    wide, tiles, tiles + (1 + tile % VALUE_TILES) * tileSize, keyRows, valueRows,
+                    keyMask, start, keyCount, threadIndex);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            int next = windowEnd;
+            for (int first = start; first < windowEnd; first = next, tile++) {
+                next = next_live_tile<BK>(liveTiles, window, windowEnd, first + BK);
+                int stepEnd = windowEnd;
+        """ + tileStepSource + """
+                }
+            }
+
+            """
+
+    /// The step of one tile of ``loopSource`` and ``windowedLoopSource``: the
+    /// scores, the online softmax and the weighted values of the tile that
+    /// starts at key `first`. The loaders load the tile at key `next` while
+    /// the other SIMD groups read this one, when it stands before `stepEnd`.
+    private static let tileStepSource = """
             threadgroup T* keyTile = tiles;
             threadgroup T* valueTile = tiles + (1 + tile % VALUE_TILES) * tileSize;
 
@@ -317,11 +405,10 @@ package enum PrefillAttentionKernel {
             // tile, and loads the next tiles.
             if (loader) {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                int next = first + BK;
-                if (next < loopEnd) {
+                if (next < stepEnd) {
                     load_tiles<T, DIM, BK, loaderThreads>(
                         wide, keyTile, tiles + (1 + (tile + 1) % VALUE_TILES) * tileSize, keyRows,
-                        valueRows, next, keyCount, threadIndex - computeThreads);
+                        valueRows, keyMask, next, keyCount, threadIndex - computeThreads);
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 continue;
@@ -370,8 +457,11 @@ package enum PrefillAttentionKernel {
             UNROLL_FULL for (int k = 0; k < keyFrags; k++) {
                 UNROLL_FULL for (int e = 0; e < elementsPerLane; e++) {
                     float score = scores[k].thread_elements()[e] * factor;
+                    int key = first + k * matrixSide + at.x + e;
+                    if (keyMask.masks() && realRow && key < loopEnd) {
+                        score += keyMask.bias(head, token - firstToken, key) * M_LOG2E_F;
+                    }
                     if (masked) {
-                        int key = first + k * matrixSide + at.x + e;
                         bool visible = key < loopEnd && (!CAUSAL || key <= offset + token);
                         score = visible ? score : maskedScore;
                     }
@@ -421,8 +511,6 @@ package enum PrefillAttentionKernel {
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-
         """
 
     /// The last part of the kernel body: the normalized output of each token

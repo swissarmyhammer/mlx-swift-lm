@@ -4,18 +4,10 @@
 // indexer budget: the call takes the boolean sparse mask of the QSA indexer, and
 // `PrefillAttentionKernel.attentionWithCacheUpdate` routes it over the quantized cache.
 //
-// `QuantizedKVAttentionKernel` reads a causal mask or no mask only (its `canRun` asks for
-// `PrefillAttentionKernel.causalFlag(of:)`), so a call with the sparse mask keeps the quantized
-// path of MLX. These tests check that the route is that path, bit for bit, in each dtype, and
-// hold it in float32 to the tolerance of the kernel tests against the SDPA of MLX over the
-// dequantized keys and values with the same mask.
-//
-// In float16 and bfloat16 the quantized path of MLX rounds its scores and its softmax weights
-// to the dtype of the queries, and it stands past the kernel tolerance of that dtype with no
-// mask array at all (bfloat16 about 1.1e-2, float16 about 1.3e-3, at these shapes). Its gap
-// with the sparse mask is the same size, so the mask adds no error. Those dtypes keep the
-// bit-for-bit check only; the kernel tolerance there belongs to the kernels, which the route
-// does not run.
+// `QuantizedKVAttentionKernel` reads the sparse mask, so a decode step and an MTP verify with it
+// take the kernels. These tests hold that route to the kernel output, bit for bit, and to the
+// tolerance of the kernel tests against the SDPA of MLX over the dequantized keys and values
+// with the same mask.
 
 import Foundation
 import MLX
@@ -27,12 +19,8 @@ import Testing
 @Suite(.serialized)
 struct Qwen4ExpQuantizedSparseAttentionTests {
 
-    /// The attention and indexer sizes of Qwen3.8-Flash-Next (`qwen4_exp`), with a narrow
-    /// hidden width: the indexer reads only its own projection of the hidden states.
-    private static let configuration = Qwen4ExpAttentionConfiguration(
-        hiddenSize: 64, attentionHeads: 24, kvHeads: 2, headDim: 256, rmsNormEps: 1e-06,
-        ropeTheta: 10_000_000, partialRotaryFactor: 0.25, indexerHeads: 4, indexerKVHeads: 1,
-        indexerHeadDim: 128, indexerBudget: 2048, indexerCompressRatio: 4)
+    /// The attention and indexer sizes of Qwen3.8-Flash-Next (`qwen4_exp`).
+    private static let configuration = QSASparseMaskFixture.configuration
 
     /// The processes of the two-Mac split, each of which keeps half of the heads.
     private static let groupSize = 2
@@ -104,33 +92,36 @@ struct Qwen4ExpQuantizedSparseAttentionTests {
     }
 
     @Test(arguments: stepTokens, AttentionKernelTolerance.dtypes)
-    func theRouteOverTheSparseMaskIsTheQuantizedPathOfMLX(tokens: Int, dtype: DType) throws {
-        let mask = MLXFast.ScaledDotProductAttentionMaskMode.array(
-            try Self.sparseMask(tokens: tokens))
-        for processes in Self.headShares {
-            let routed = Self.route(
-                Self.attentionCase(tokens: tokens, processes: processes), dtype: dtype, mask: mask)
-
-            AttentionKernelTolerance.expectBitForBit(
-                routed.output, routed.operands.quantizedPathOutput(mask: mask))
-        }
-    }
-
-    @Test(arguments: stepTokens)
-    func theRouteOverTheSparseMaskStaysInsideTheFloat32ToleranceOfTheDequantizedSDPA(
-        tokens: Int
+    func theRouteOverTheSparseMaskStaysInsideTheToleranceOfTheDequantizedSDPA(
+        tokens: Int, dtype: DType
     ) throws {
         let mask = MLXFast.ScaledDotProductAttentionMaskMode.array(
             try Self.sparseMask(tokens: tokens))
         for processes in Self.headShares {
             let routed = Self.route(
-                Self.attentionCase(tokens: tokens, processes: processes), dtype: .float32,
-                mask: mask)
+                Self.attentionCase(tokens: tokens, processes: processes), dtype: dtype, mask: mask)
+            let tolerance = try #require(AttentionKernelTolerance.of(dtype))
 
             let gap = AttentionKernelTolerance.worstGap(
                 routed.output, routed.operands.dequantizedReference(mask: mask))
-            #expect(
-                gap <= AttentionKernelTolerance.float32, "\(processes) processes, worst gap \(gap)")
+            #expect(gap <= tolerance, "\(dtype), \(processes) processes, worst gap \(gap)")
+        }
+    }
+
+    /// The route gives a call with the sparse mask to the kernels, bit for bit, for the whole
+    /// layer and for the share of one process.
+    @Test(arguments: stepTokens)
+    func theRouteGivesTheKernelOutputOverTheSparseMask(tokens: Int) throws {
+        let mask = MLXFast.ScaledDotProductAttentionMaskMode.array(
+            try Self.sparseMask(tokens: tokens))
+        for processes in Self.headShares {
+            let routed = Self.route(
+                Self.attentionCase(tokens: tokens, processes: processes), dtype: .bfloat16,
+                mask: mask)
+            try #require(routed.operands.kernelRuns(mask: mask), "\(processes) processes")
+
+            AttentionKernelTolerance.expectBitForBit(
+                routed.output, routed.operands.kernelOutput(mask: mask))
         }
     }
 
