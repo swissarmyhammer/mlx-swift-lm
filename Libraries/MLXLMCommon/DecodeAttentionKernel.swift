@@ -80,7 +80,10 @@ package enum DecodeAttentionKernel {
     /// `GroupSoftmax` holds the queries and the online softmax of the heads
     /// of one head group, and adds one key stream to them. The stream reads
     /// its rows through any reader with the `read` of `LaneRows`, thus
-    /// ``QuantizedKVAttentionKernel`` adds its reader of packed rows.
+    /// ``QuantizedKVAttentionKernel`` adds its reader of packed rows. It
+    /// reads the mask of its heads through a key mask reader of
+    /// ``AttentionKeyMask``, and skips the rows of each key the mask drops
+    /// for every head of the group.
     ///
     /// MLX writes the kernel signature directly after the header, thus the
     /// header ends in a line break. ``QuantizedKVAttentionKernel`` shares it.
@@ -97,6 +100,7 @@ package enum DecodeAttentionKernel {
             constexpr constant float lowestScore = -metal::numeric_limits<float>::max();
             #define UNROLL_FULL _Pragma("clang loop unroll(full)")
 
+            """ + AttentionKeyMask.metalDeclarations + """
             template <typename T>
             struct LaneRows {
                 const device T* first;
@@ -119,13 +123,20 @@ package enum DecodeAttentionKernel {
                 float largest[HEADS];
                 float total[HEADS];
 
-                inline void add(thread const float (&keyRow)[NUMBERS], thread const float (&valueRow)[NUMBERS]) {
+                template <typename Mask>
+                inline void add(
+                    thread const float (&keyRow)[NUMBERS], thread const float (&valueRow)[NUMBERS],
+                    Mask mask, int key
+                ) {
                     UNROLL_FULL for (int head = 0; head < HEADS; head++) {
                         float score = 0.0f;
                         UNROLL_FULL for (int number = 0; number < NUMBERS; number++) {
                             score += query[head][number] * keyRow[number];
                         }
                         score = simd_sum(score);
+                        if (mask.masks()) {
+                            score += mask.bias(head, 0, key);
+                        }
                         float next = max(largest[head], score);
                         float factor = exp(largest[head] - next);
                         float weight = exp(score - next);
@@ -137,14 +148,17 @@ package enum DecodeAttentionKernel {
                     }
                 }
 
-                template <bool UNIT_STEP, typename Rows>
-                inline void add_stream(Rows keys, Rows values, int first, int end, int step) {
+                template <bool UNIT_STEP, typename Rows, typename Mask>
+                inline void add_stream(Rows keys, Rows values, Mask mask, int first, int end, int step) {
                     for (int key = first; key < end; key += step) {
+                        if (!mask.keeps(key)) {
+                            continue;
+                        }
                         float keyRow[NUMBERS];
                         float valueRow[NUMBERS];
                         keys.template read<UNIT_STEP>(key, keyRow);
                         values.template read<UNIT_STEP>(key, valueRow);
-                        add(keyRow, valueRow);
+                        add(keyRow, valueRow, mask, key);
                     }
                 }
             };
@@ -161,8 +175,8 @@ package enum DecodeAttentionKernel {
     /// `laneFirstNumber`.
     ///
     /// A rows part follows it, which sets the readers `keyRows` and
-    /// `valueRows` of the KV head of the threadgroup, then
-    /// ``blockSoftmaxSource``.
+    /// `valueRows` of the KV head of the threadgroup and the key mask reader
+    /// `keyMask` of the heads of its head group, then ``blockSoftmaxSource``.
     static let blockSetupSource = """
         constexpr int numbersPerLane = DIM / SIMD_WIDTH;
         constexpr int headsPerGroup = GQA / HEAD_GROUPS;
@@ -189,7 +203,8 @@ package enum DecodeAttentionKernel {
 
         """
 
-    /// The rows part of the block pass: readers of the plain keys and values.
+    /// The rows part of the block pass: readers of the plain keys and values,
+    /// and a key mask reader that keeps every key.
     private static let laneRowsSource = """
 
         LaneRows<T> keyRows = {
@@ -201,11 +216,11 @@ package enum DecodeAttentionKernel {
                 + laneFirstNumber * values_strides[WIDTH_AXIS],
             values_strides[ROW_AXIS], values_strides[WIDTH_AXIS]};
 
-        """
+        """ + AttentionKeyMask.unmaskedSource
 
     /// The last part of the block pass, which ``QuantizedKVAttentionKernel``
     /// shares: the online softmax of the query heads over the rows of
-    /// `keyRows` and `valueRows`. After the keys, the threadgroup joins the
+    /// `keyRows` and `valueRows` that `keyMask` keeps. After the keys, the threadgroup joins the
     /// key streams of each head in threadgroup memory and writes one row of
     /// block results for each query head.
     static let blockSoftmaxSource = """
@@ -230,9 +245,11 @@ package enum DecodeAttentionKernel {
         // test picks the loop for side-by-side numbers.
         int streamFirst = first + int(keyStream);
         if (keys_strides[WIDTH_AXIS] == 1 && values_strides[WIDTH_AXIS] == 1) {
-            softmax.template add_stream<true>(keyRows, valueRows, streamFirst, end, keyStreams);
+            softmax.template add_stream<true>(
+                keyRows, valueRows, keyMask, streamFirst, end, keyStreams);
         } else {
-            softmax.template add_stream<false>(keyRows, valueRows, streamFirst, end, keyStreams);
+            softmax.template add_stream<false>(
+                keyRows, valueRows, keyMask, streamFirst, end, keyStreams);
         }
 
         // Join the key streams of each head.

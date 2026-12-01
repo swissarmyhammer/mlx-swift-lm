@@ -77,7 +77,7 @@ struct QuantizedKVAttentionKernelTests {
     /// paths rounds to bfloat16 in its own places, and the quantized path
     /// also rounds its scores and its softmax weights, thus their gap reaches
     /// up to one bfloat16 tolerance from each side.
-    private static let quantizedPathTolerance = 2 * AttentionKernelTolerance.bfloat16
+    static let quantizedPathTolerance = 2 * AttentionKernelTolerance.bfloat16
 
     /// The random operands of this suite, from its own seeds.
     private static let random = AttentionKernelRandomOperands(
@@ -154,10 +154,11 @@ struct QuantizedKVAttentionKernelTests {
     }
 
     /// The route of a Qwen3.5 attention layer over an 8-bit cache gives the
-    /// kernel output bit for bit: a decode step with no mask, and a verify
-    /// with a causal mask or no mask.
+    /// kernel output bit for bit: a decode step with no mask or a mask
+    /// array, and a verify with a causal mask, no mask or a mask array.
     @Test(arguments: [
-        (1, AttentionMaskKind.unmasked), (mtpVerifyTokens, .causal), (mtpVerifyTokens, .unmasked),
+        (1, AttentionMaskKind.unmasked), (1, .array), (mtpVerifyTokens, .causal),
+        (mtpVerifyTokens, .unmasked), (mtpVerifyTokens, .array),
     ])
     func theRouteGivesTheKernelOutput(tokens: Int, mask: AttentionMaskKind) throws {
         let routed = QuantizedRouteCall(
@@ -169,8 +170,8 @@ struct QuantizedKVAttentionKernelTests {
     }
 
     /// The route keeps the quantized path of MLX, bit for bit, for each call
-    /// the kernels do not read: another bit width, another group size, a mask
-    /// array, a short cache and a prefill block.
+    /// the kernels do not read: another bit width, another group size, a
+    /// short cache and a prefill block.
     @Test(arguments: QuantizedRouteCall.Variant.allCases)
     func theRouteKeepsTheQuantizedPathForTheCallsTheKernelsDoNotRead(
         variant: QuantizedRouteCall.Variant
@@ -356,8 +357,6 @@ struct QuantizedRouteCall {
         case otherBits
         /// A cache with groups of 32 numbers.
         case otherGroupSize
-        /// A verify with a mask array.
-        case maskArray
         /// A decode step over fewer keys than the kernels read.
         case shortCache
         /// A prefill block over the cache.
@@ -431,8 +430,6 @@ struct QuantizedRouteCall {
             self.init(random, verify, mask: .causal, bits: Self.otherBits)
         case .otherGroupSize:
             self.init(random, verify, mask: .causal, groupSize: Self.otherGroupSize)
-        case .maskArray:
-            self.init(random, verify, mask: .array)
         case .shortCache:
             self.init(
                 random, .qwen38(queries: 1, keys: DecodeAttentionKernel.fewestKeys - 1),
