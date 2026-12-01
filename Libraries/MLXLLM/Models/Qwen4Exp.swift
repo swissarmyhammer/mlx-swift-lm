@@ -393,6 +393,21 @@ final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
         super.init()
     }
 
+    /// The experts of each token and their weights, the precise softmax of their logits.
+    ///
+    /// One decode row selects through ``fusedRouterTopK(selection:values:k:normalize:order:)``
+    /// in one dispatch, and any other call through the `argPartition` chain it replaces. Both
+    /// give the experts in the same (ascending) order, which sets the summation order of the
+    /// softmax and of the weighted expert sum, so a token routes and reduces with the same bits
+    /// in a decode step and in a prefill.
+    ///
+    /// - Parameter logits: The float32 router logits, `[..., expertCount]`.
+    /// - Returns: The `uint32` expert indices and their float32 weights, `[..., topK]` each.
+    func route(_ logits: MLXArray) -> (indices: MLXArray, weights: MLXArray) {
+        let selected = moeRouterTopK(logits, k: topK, normalize: false)
+        return (selected.indices, softmax(selected.scores, axis: -1, precise: true))
+    }
+
     /// The MoE output of `x`, `[B, S, hiddenSize]`.
     ///
     /// The router weights stay float32, and the routed experts reduce through
@@ -400,9 +415,7 @@ final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
     /// sorted rows straight into the float32 weighted sum, without the unsorted
     /// `[tokens, topK, hidden]` tensor; any other call takes the established sum.
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let logits = gate(x.asType(.float32))
-        let indices = argPartition(-logits, kth: topK - 1, axis: -1)[.ellipsis, ..<topK]
-        let weights = softmax(takeAlong(logits, indices, axis: -1), axis: -1, precise: true)
+        let (indices, weights) = route(gate(x.asType(.float32)))
         let tokenCount = x.size / x.dim(-1)
         let routed = switchMLP.callAndWeightedReduce(
             x.reshaped(tokenCount, x.dim(-1)), indices.reshaped(tokenCount, topK),
@@ -493,11 +506,13 @@ final class Qwen4ExpDecoderLayer: Module {
     }
 
     /// Fuses the projections of this layer that read one input: the four input projections of
-    /// the gated delta net, or the query, key, value and indexer projections of the attention.
-    /// The model loader calls this before it publishes the model.
+    /// the gated delta net, or the query, key, value and indexer projections of the attention,
+    /// and the gate and up projections of the shared expert. The model loader calls this before
+    /// it publishes the model.
     func prepareFusedProjections() throws {
         _ = try linearAttn?.prepareFusedInputProjection()
         _ = try selfAttn?.prepareFusedProjection()
+        _ = try mlp.sharedExpert.prepareFusedProjection()
     }
 
     /// The fused projections of this layer as compile state of `trace`, which they drop when
@@ -508,6 +523,7 @@ final class Qwen4ExpDecoderLayer: Module {
     func fusedProjectionTraceState(of trace: any CompiledTraceInvalidating) -> [Module] {
         (linearAttn?.fusedProjectionTraceState(of: trace) ?? [])
             + (selfAttn?.fusedProjectionTraceState(of: trace) ?? [])
+            + mlp.sharedExpert.fusedProjectionTraceState(of: trace)
     }
 
     /// A new cache for this layer.
