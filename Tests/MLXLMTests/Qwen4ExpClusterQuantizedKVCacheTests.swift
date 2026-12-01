@@ -192,24 +192,49 @@ struct Qwen4ExpClusterQuantizedKVCacheTests {
 
     // MARK: - Prompt cache
 
-    /// The turns of ``chatPrompts`` on a clustered chat session of ``quantized``.
-    private static func clusteredTurns(_ fixture: Qwen4ExpClusterFixture) async throws
-        -> [ChatTurn]
-    {
+    /// The turns of ``chatPrompts`` on a clustered chat session of ``quantized``, and the
+    /// caches every rank holds after the last turn, read while the session still holds them:
+    /// a released session releases its caches on the worker.
+    private static func clusteredTurns(_ fixture: Qwen4ExpClusterFixture) async throws -> (
+        turns: [ChatTurn], rankCaches: [[KVCache]]
+    ) {
+        let worker = fixture.makeWorker(followerCount: followerCount)
         let session = ChatSession(
-            try fixture.makeClusteredModelContext(
-                worker: fixture.makeWorker(followerCount: followerCount)),
-            generateParameters: quantized)
+            try fixture.makeClusteredModelContext(worker: worker), generateParameters: quantized)
         var turns: [ChatTurn] = []
         for prompt in chatPrompts {
             turns.append(try await ChatTurn(session, prompt: fixture.text(for: prompt)))
         }
-        return turns
+        return withExtendedLifetime(session) { (turns, liveRankCaches(worker)) }
+    }
+
+    /// The caches of every rank under each handle `worker` still holds: each cache a new-cache
+    /// or a copy op made, and no release dropped.
+    private static func liveRankCaches(_ worker: InProcessRemoteModelWorker) -> [[KVCache]] {
+        let handles = worker.requests.compactMap { request -> RemoteCacheID? in
+            switch request.op {
+            case .newCache(let cache, _), .copy(_, into: let cache): cache
+            default: nil
+            }
+        }
+        return handles.flatMap { worker.rankLayerCaches(of: $0) }
+    }
+
+    @Test("after two chat turns of kvBits 8 every attention cache the worker holds is quantized")
+    func afterTwoChatTurnsEveryAttentionCacheIsQuantized() async throws {
+        let session = try await Self.clusteredTurns(try await Qwen4ExpClusterFixture.make())
+
+        // A cache that holds no token has nothing to quantize yet.
+        let attention = session.rankCaches.flatMap(
+            Qwen4ExpClusterFixture.attentionCaches
+        ).filter { $0.offset > 0 }
+        #expect(!attention.isEmpty)
+        #expect(attention.allSatisfy { $0 is QuantizedKVCache })
     }
 
     @Test("a second chat turn of kvBits 8 reuses the prompt cache of the first")
     func aSecondChatTurnReusesThePromptCache() async throws {
-        let turns = try await Self.clusteredTurns(try await Qwen4ExpClusterFixture.make())
+        let turns = try await Self.clusteredTurns(try await Qwen4ExpClusterFixture.make()).turns
 
         #expect(turns.dropFirst().allSatisfy { $0.cachedPromptTokenCount > 0 })
     }
@@ -217,7 +242,7 @@ struct Qwen4ExpClusterQuantizedKVCacheTests {
     @Test("a second chat turn of kvBits 8 writes the tokens of a cold run of its conversation")
     func aSecondChatTurnWritesTheTokensOfAColdRun() async throws {
         let fixture = try await Qwen4ExpClusterFixture.make()
-        let turns = try await Self.clusteredTurns(fixture)
+        let turns = try await Self.clusteredTurns(fixture).turns
         let firstReply = fixture.tokenizer.encode(text: turns[0].text, addSpecialTokens: false)
         let conversation = Self.chatPrompts[0] + firstReply + Self.chatPrompts[1]
 

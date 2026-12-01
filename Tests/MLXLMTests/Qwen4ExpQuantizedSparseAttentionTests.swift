@@ -6,8 +6,16 @@
 //
 // `QuantizedKVAttentionKernel` reads a causal mask or no mask only (its `canRun` asks for
 // `PrefillAttentionKernel.causalFlag(of:)`), so a call with the sparse mask keeps the quantized
-// path of MLX. These tests hold that route to the tolerance of the kernel tests against the
-// SDPA of MLX over the dequantized keys and values with the same mask.
+// path of MLX. These tests check that the route is that path, bit for bit, in each dtype, and
+// hold it in float32 to the tolerance of the kernel tests against the SDPA of MLX over the
+// dequantized keys and values with the same mask.
+//
+// In float16 and bfloat16 the quantized path of MLX rounds its scores and its softmax weights
+// to the dtype of the queries, and it stands past the kernel tolerance of that dtype with no
+// mask array at all (bfloat16 about 1.1e-2, float16 about 1.3e-3, at these shapes). Its gap
+// with the sparse mask is the same size, so the mask adds no error. Those dtypes keep the
+// bit-for-bit check only; the kernel tolerance there belongs to the kernels, which the route
+// does not run.
 
 import Foundation
 import MLX
@@ -96,19 +104,33 @@ struct Qwen4ExpQuantizedSparseAttentionTests {
     }
 
     @Test(arguments: stepTokens, AttentionKernelTolerance.dtypes)
-    func theRouteOverTheSparseMaskStaysInsideTheToleranceOfTheDequantizedSDPA(
-        tokens: Int, dtype: DType
-    ) throws {
+    func theRouteOverTheSparseMaskIsTheQuantizedPathOfMLX(tokens: Int, dtype: DType) throws {
         let mask = MLXFast.ScaledDotProductAttentionMaskMode.array(
             try Self.sparseMask(tokens: tokens))
         for processes in Self.headShares {
             let routed = Self.route(
                 Self.attentionCase(tokens: tokens, processes: processes), dtype: dtype, mask: mask)
-            let tolerance = try #require(AttentionKernelTolerance.of(dtype))
+
+            AttentionKernelTolerance.expectBitForBit(
+                routed.output, routed.operands.quantizedPathOutput(mask: mask))
+        }
+    }
+
+    @Test(arguments: stepTokens)
+    func theRouteOverTheSparseMaskStaysInsideTheFloat32ToleranceOfTheDequantizedSDPA(
+        tokens: Int
+    ) throws {
+        let mask = MLXFast.ScaledDotProductAttentionMaskMode.array(
+            try Self.sparseMask(tokens: tokens))
+        for processes in Self.headShares {
+            let routed = Self.route(
+                Self.attentionCase(tokens: tokens, processes: processes), dtype: .float32,
+                mask: mask)
 
             let gap = AttentionKernelTolerance.worstGap(
                 routed.output, routed.operands.dequantizedReference(mask: mask))
-            #expect(gap <= tolerance, "\(dtype), \(processes) processes, worst gap \(gap)")
+            #expect(
+                gap <= AttentionKernelTolerance.float32, "\(processes) processes, worst gap \(gap)")
         }
     }
 
