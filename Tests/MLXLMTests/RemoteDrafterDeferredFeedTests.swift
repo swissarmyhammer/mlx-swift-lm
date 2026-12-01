@@ -56,8 +56,11 @@ struct RemoteDrafterDeferredFeedTests {
     /// A worker over a new fixture whose rank 0 holds a counting drafter.
     private struct Worker {
 
-        /// The fixture of the model.
-        let fixture: Qwen35MTPFixture
+        /// The target the worker runs.
+        let target: Qwen35TextModel
+
+        /// The drafter the counting drafter keeps the state and the drafts of.
+        let baseDrafter: Qwen35MTPDraftModel
 
         /// The drafter of rank 0, which counts the tokens it takes.
         let drafter: CountingDrafter
@@ -65,12 +68,17 @@ struct RemoteDrafterDeferredFeedTests {
         /// The executor of rank 0.
         let executor: RemoteModelExecutor
 
-        /// Makes a worker over a new fixture.
-        init() throws {
-            fixture = try Qwen35MTPFixture()
+        /// Makes a worker over `target`, or over the target of a new fixture when it is nil,
+        /// whose rank 0 holds the drafter of a new fixture.
+        ///
+        /// - Parameter target: The target, or nil for the target of the fixture.
+        init(target: Qwen35TextModel? = nil) throws {
+            let fixture = try Qwen35MTPFixture()
+            self.target = target ?? fixture.target
+            baseDrafter = fixture.drafter
             drafter = CountingDrafter(wrapping: fixture.drafter)
             executor = RemoteModelExecutor(
-                model: fixture.target,
+                model: self.target,
                 configuration: .init(vocabularySize: Qwen35MTPFixture.vocabularySize),
                 drafter: drafter)
         }
@@ -115,20 +123,22 @@ struct RemoteDrafterDeferredFeedTests {
     /// - Parameters:
     ///   - tokens: The tokens the target cache holds.
     ///   - token: The token the round starts from.
-    ///   - fixture: The fixture of the target and the drafter.
+    ///   - target: The target.
+    ///   - drafter: The drafter.
     /// - Returns: The drafts.
     private static func referenceDrafts(
-        after tokens: [Int32], from token: Int32, fixture: Qwen35MTPFixture
+        after tokens: [Int32], from token: Int32, target: Qwen35TextModel,
+        drafter: Qwen35MTPDraftModel
     ) throws -> [Int32] {
-        let hidden = try targetHidden(of: tokens, fixture: fixture)
-        let drafting = RemoteDrafting(drafter: fixture.drafter, target: fixture.target)
-        var state = fixture.drafter.makeState(parameters: nil)
-        fixture.drafter.prepareDrafterState(
-            target: fixture.target, promptTokens: MLXArray(tokens)[.newAxis],
+        let hidden = try targetHidden(of: tokens, target: target)
+        let drafting = RemoteDrafting(drafter: drafter, target: target)
+        var state = drafter.makeState(parameters: nil)
+        drafter.prepareDrafterState(
+            target: target, promptTokens: MLXArray(tokens)[.newAxis],
             targetHidden: hidden, firstBonus: MLXArray([token]), positionDeltas: nil,
             state: &state, sampler: mtpDrafterSeedSampler)
-        return fixture.drafter.draftBlock(
-            target: fixture.target, lastToken: MLXArray([token]),
+        return drafter.draftBlock(
+            target: target, lastToken: MLXArray([token]),
             lastHidden: hidden[0..., (-1)..., 0...], sharedKV: [:], positionDeltas: nil,
             queryOffset: tokens.count, blockSize: draftLimit + 1, state: &state,
             sampler: drafting.draftSampler
@@ -139,16 +149,16 @@ struct RemoteDrafterDeferredFeedTests {
     ///
     /// - Parameters:
     ///   - tokens: The tokens.
-    ///   - fixture: The fixture of the target.
+    ///   - target: The target.
     /// - Returns: The rows, shape `[1, tokens, hidden]`.
-    private static func targetHidden(of tokens: [Int32], fixture: Qwen35MTPFixture) throws
+    private static func targetHidden(of tokens: [Int32], target: Qwen35TextModel) throws
         -> MLXArray
     {
         var emitting = LMOutput.State()
         emitting[mtpEmitFlagKey] = true
-        let output = fixture.target(
+        let output = target(
             LMInput.Text(tokens: MLXArray(tokens)[.newAxis]),
-            cache: try fixture.target.newCache(parameters: nil), state: emitting)
+            cache: try target.newCache(parameters: nil), state: emitting)
         return try #require(output.state?[mtpLastHiddenStatesKey])
     }
 
@@ -174,12 +184,13 @@ struct RemoteDrafterDeferredFeedTests {
             Self.drafts(of: replies.last)
                 == (try Self.referenceDrafts(
                     after: Self.prompt + Self.plainStretch, from: Self.roundToken,
-                    fixture: worker.fixture)))
+                    target: worker.target, drafter: worker.baseDrafter)))
     }
 
     @Test("a round after a trim inside a plain decode drafts as a drafter of the kept tokens")
     func aRoundAfterATrimInsideAPlainDecodeDraftsAsADrafterOfTheKeptTokens() throws {
-        let worker = try Worker()
+        // A recurrent layer cannot trim, thus the target holds attention layers alone.
+        let worker = try Worker(target: Qwen35AttentionOnlyTarget.make())
         let kept = Self.prompt + Self.plainStretch.dropLast(Self.trimmedCount)
 
         let replies = try worker.run(
@@ -191,7 +202,8 @@ struct RemoteDrafterDeferredFeedTests {
         #expect(
             Self.drafts(of: replies.last)
                 == (try Self.referenceDrafts(
-                    after: kept, from: Self.roundToken, fixture: worker.fixture)))
+                    after: kept, from: Self.roundToken, target: worker.target,
+                    drafter: worker.baseDrafter)))
     }
 
     // MARK: - Prompt-cache reuse
@@ -222,7 +234,8 @@ struct RemoteDrafterDeferredFeedTests {
         #expect(
             Self.drafts(of: secondTurn.last)
                 == (try Self.referenceDrafts(
-                    after: held, from: Self.secondTurnRoundToken, fixture: worker.fixture)))
+                    after: held, from: Self.secondTurnRoundToken, target: worker.target,
+                    drafter: worker.baseDrafter)))
     }
 
     // MARK: - The deferral limit
@@ -236,7 +249,8 @@ struct RemoteDrafterDeferredFeedTests {
             feedDeferralLimit: Self.smallFeedDeferralLimit)
 
         track.didForward(
-            Self.prompt, at: 0, hidden: try Self.targetHidden(of: Self.prompt, fixture: fixture))
+            Self.prompt, at: 0,
+            hidden: try Self.targetHidden(of: Self.prompt, target: fixture.target))
 
         #expect(drafter.appendedTokenCount == Self.prompt.count - 1)
     }
@@ -248,7 +262,8 @@ struct RemoteDrafterDeferredFeedTests {
             drafting: RemoteDrafting(drafter: fixture.drafter, target: fixture.target),
             feedDeferralLimit: Self.smallFeedDeferralLimit)
         track.didForward(
-            Self.prompt, at: 0, hidden: try Self.targetHidden(of: Self.prompt, fixture: fixture))
+            Self.prompt, at: 0,
+            hidden: try Self.targetHidden(of: Self.prompt, target: fixture.target))
 
         let drafts = track.propose(
             after: Self.roundToken, rejectedCount: 0, draftLimit: Self.draftLimit,
@@ -257,7 +272,8 @@ struct RemoteDrafterDeferredFeedTests {
         #expect(
             drafts
                 == (try Self.referenceDrafts(
-                    after: Self.prompt, from: Self.roundToken, fixture: fixture)))
+                    after: Self.prompt, from: Self.roundToken, target: fixture.target,
+                    drafter: fixture.drafter)))
     }
 }
 
