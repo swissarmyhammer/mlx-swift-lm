@@ -598,11 +598,14 @@ struct ExecutorPromptCacheFileTests {
             try ExecutorPromptCacheFile.write(input, to: url)
         }
 
+        // MLX writes a temporary file beside the file it saves and renames it
+        // into place, thus the file it fails to open is the partial file with
+        // a temporary suffix.
         let message = try #require(error?.errorDescription)
         #expect(
             message.hasPrefix(
                 "MLX Error: [save_safetensors] Failed to open file "
-                    + "\(partialURL.path(percentEncoded: false)) at "))
+                    + partialURL.path(percentEncoded: false)))
         #expect(!FileManager.default.fileExists(atPath: partialURL.path(percentEncoded: false)))
         #expect(try Self.names(in: directory).isEmpty)
     }

@@ -32,8 +32,8 @@ import MLX
 ///
 /// The kernel output is not bit-exact with the quantized path of MLX: the
 /// kernels add the keys in blocks with an online softmax, in float32, in
-/// another order. The verify kernel also rounds the dequantized numbers and
-/// the softmax weights to the dtype of the queries for its matrix products.
+/// another order. The verify kernel also rounds the dequantized numbers to
+/// the dtype of the queries for its matrix products.
 package enum QuantizedKVAttentionKernel {
 
     /// The `(packed numbers, scales, biases)` of the keys or of the values,

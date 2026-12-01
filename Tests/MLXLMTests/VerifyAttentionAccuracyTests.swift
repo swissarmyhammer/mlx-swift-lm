@@ -24,8 +24,9 @@ import Testing
 struct VerifyAttentionAccuracyTests {
 
     /// The query token counts of a verify that the kernel reads. MLX reads
-    /// the fewer of them with its vector kernel, and the rest with its
-    /// unfused SDPA.
+    /// the fewer of them with its vector kernel, and the rest, from 6 Qwen3.8
+    /// tokens (more than 32 token rows of one KV head), with its split SDPA
+    /// kernel, which keeps the softmax weights in float32.
     static let rowCounts = Array(
         VerifyAttentionKernel.fewestQueries ... VerifyAttentionKernel.mostQueries)
 
