@@ -140,6 +140,15 @@ public final class RemoteModelExecutor {
         handles[id]?.drafter?.startPosition
     }
 
+    /// The cache of each layer of the model that the executor holds under `id`, as the last op
+    /// left them: after a ``RemoteModelOp/quantize(_:)``, the quantized replacements.
+    ///
+    /// - Parameter id: The handle of the caches.
+    /// - Returns: The caches, or nil for a handle the executor does not hold.
+    package func layerCaches(of id: RemoteCacheID) -> [any KVCache]? {
+        handles[id]?.layers
+    }
+
     /// Runs `request` on the model.
     ///
     /// - Parameter request: The request.

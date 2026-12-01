@@ -155,6 +155,18 @@ public final class InProcessRemoteModelWorker: RemoteModelTransport, @unchecked 
         }
     }
 
+    /// The cache of each layer that every rank holds under `cache`: rank 0 first, then each
+    /// follower.
+    ///
+    /// - Parameter cache: The handle of the caches.
+    /// - Returns: The caches of each rank, in the order of the ranks; a rank that holds none
+    ///   under `cache` is missing.
+    public func rankLayerCaches(of cache: RemoteCacheID) -> [[any KVCache]] {
+        lock.withLock {
+            ([executor] + followers).compactMap { $0.layerCaches(of: cache) }
+        }
+    }
+
     /// The cache position of the first entry of the drafter state rank 0 kept beside the caches
     /// of each speculative round, read after the round, in the order of the rounds: zero while
     /// the drafter has followed the caches since their first position, and the position of its
