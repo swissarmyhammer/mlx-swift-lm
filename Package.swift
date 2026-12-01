@@ -207,8 +207,11 @@ let package = Package(
         // accelerators (for example the Apple M5), MLX computes float32
         // matrix operations in TF32 for some shapes only. The float32
         // tests compare two paths with float32 tolerances, thus they need
-        // float32 arithmetic on all paths. C, because Swift has no load-time
-        // constructor.
+        // float32 arithmetic on all paths. It also sets MLX_ENABLE_INT8_QMM=0:
+        // MLX quantizes the input of a quantized matmul to int8 for some
+        // output widths only, and the fused projection tests compare a fused
+        // and a separate matmul bit for bit. C, because Swift has no
+        // load-time constructor.
         .target(
             name: "MLXTestPrecision",
             path: "Tests/MLXTestPrecision"

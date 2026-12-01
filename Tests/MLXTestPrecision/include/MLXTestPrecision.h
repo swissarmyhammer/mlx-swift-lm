@@ -23,6 +23,22 @@ extern "C" {
 /// - Returns: `true` when `MLX_ENABLE_TF32` is `0` in this process.
 bool mlx_test_precision_tf32_is_disabled(void);
 
+/// Tells if the quantized matrix multiplications of MLX in this process keep
+/// the precision of their input, and do not quantize it to int8.
+///
+/// A GPU with neural accelerators quantizes the float16 or bfloat16 input of
+/// an affine quantized matrix multiplication to int8 when
+/// `MLX_ENABLE_INT8_QMM` is not `0`, for 32 rows or more and some output
+/// widths only. Thus a fused projection and its separate projections, which
+/// must give the same bits, take different input precisions.
+///
+/// When the test bundle loads, this target sets `MLX_ENABLE_INT8_QMM` to `0`
+/// if the variable is not set. MLX reads the variable at the first quantized
+/// matrix multiplication that could take the int8 path, after the load.
+///
+/// - Returns: `true` when `MLX_ENABLE_INT8_QMM` is `0` in this process.
+bool mlx_test_precision_int8_qmm_is_disabled(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -34,8 +34,8 @@ import MLX
 ///
 /// The kernel output is not bit-exact with the SDPA of MLX: the kernel adds
 /// the keys in blocks and tiles with an online softmax, in float32, in another
-/// order, and it rounds the softmax weights to the input dtype for the value
-/// product.
+/// order. Its value product reads the softmax weights in float32, as the split
+/// SDPA kernel of MLX does for a verify of 6 to 8 Qwen3.8 tokens.
 package enum VerifyAttentionKernel {
 
     /// The fewest query tokens the kernel reads. One token keeps the route of
