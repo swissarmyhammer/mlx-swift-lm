@@ -22,7 +22,8 @@
 //
 // The context sweep times the same step after a context of 2k, 8k, 32k and 64k tokens, on the
 // gathered QSA path and on the reference path of mlx-lm (`gathersSparseAttention`), and prints
-// one `QWEN4EXP CONTEXT PROFILE:` line for each context and path. Random keys and values fill
+// one `QWEN4EXP CONTEXT PROFILE:` line for each context and path. The two paths alternate run
+// by run in one process, so a shared GPU loads both alike. Random keys and values fill
 // the context of each full-attention layer: the cost of a step depends on the count of cached
 // keys, not on their values, and a 64k prefill at the real widths would take minutes.
 //
@@ -217,15 +218,25 @@ struct Qwen4ExpDecodeProfileTests {
         }
     }
 
-    /// The milliseconds of one decode step after a context of `context` tokens: the median of
-    /// ``sweepMeasurements`` runs of ``sweepTimedSteps`` steps, each run after ``warmUpSteps``
-    /// steps.
-    private static func sweepMilliseconds(_ model: Qwen4ExpModel, context: Int) throws -> Double {
-        let times = try (0 ..< sweepMeasurements).map { _ in
-            try decodeMilliseconds(model, timedSteps: sweepTimedSteps, context: context)
-                / Double(sweepTimedSteps)
-        }.sorted()
-        return times[times.count / 2]
+    /// The milliseconds of one decode step after a context of `context` tokens on each path of
+    /// `attentions`: the median of ``sweepMeasurements`` runs of ``sweepTimedSteps`` steps,
+    /// each run after ``warmUpSteps`` steps. The paths alternate run by run, so a load that
+    /// another process puts on the GPU falls on both paths alike.
+    ///
+    /// - Returns: The median milliseconds of each path, in the order of ``sweepPaths``.
+    private static func interleavedSweepMilliseconds(
+        _ model: Qwen4ExpModel, attentions: [Qwen4ExpAttention], context: Int
+    ) throws -> [Double] {
+        var times = Array(repeating: [Double](), count: sweepPaths.count)
+        for _ in 0 ..< sweepMeasurements {
+            for (index, path) in sweepPaths.enumerated() {
+                attentions.forEach { $0.gathersSparseAttention = path.1 }
+                times[index].append(
+                    try decodeMilliseconds(model, timedSteps: sweepTimedSteps, context: context)
+                        / Double(sweepTimedSteps))
+            }
+        }
+        return times.map { $0.sorted()[$0.count / 2] }
     }
 
     @Test func decodeStepAgainstContext() throws {
@@ -233,11 +244,11 @@ struct Qwen4ExpDecodeProfileTests {
         let attentions = model.model.layers.compactMap(\.selfAttn)
         #expect(!attentions.isEmpty)
         for context in Self.sweepContexts {
-            for (name, gathers) in Self.sweepPaths {
-                attentions.forEach { $0.gathersSparseAttention = gathers }
-                let median = try Self.sweepMilliseconds(model, context: context)
+            let medians = try Self.interleavedSweepMilliseconds(
+                model, attentions: attentions, context: context)
+            for (path, median) in zip(Self.sweepPaths, medians) {
                 print(
-                    "\(Self.sweepPrefix) context \(context) \(name): "
+                    "\(Self.sweepPrefix) context \(context) \(path.0): "
                         + "\(String(format: "%.3f", median)) ms/token median, "
                         + "\(String(format: "%.1f", Self.millisecondsPerSecond / median)) tok/s")
                 #expect(median > 0)
