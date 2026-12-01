@@ -95,11 +95,19 @@ struct ClusterDecodeTests {
     /// The tokens of one plain generation of `parameters` after `tokens` on `worker`.
     private static func decode(
         _ tokens: [Int], parameters: GenerateParameters, worker: InProcessRemoteModelWorker,
-        fixture: Qwen35MTPFixture, components: GenerationComponents = .init(),
-        cache: [KVCache]? = nil
+        fixture: Qwen35MTPFixture, components: GenerationComponents = .init()
     ) async throws -> [Int] {
-        let context = try fixture.makeClusteredModelContext(worker: worker)
-        return try await Qwen35MTPFixture.collect(
+        try await decode(
+            tokens, parameters: parameters,
+            context: fixture.makeClusteredModelContext(worker: worker), components: components)
+    }
+
+    /// The tokens of one plain generation of `parameters` after `tokens` on `context`.
+    private static func decode(
+        _ tokens: [Int], parameters: GenerateParameters, context: ModelContext,
+        components: GenerationComponents = .init(), cache: [KVCache]? = nil
+    ) async throws -> [Int] {
+        try await Qwen35MTPFixture.collect(
             try generateTokens(
                 input: LMInput(tokens: MLXArray(tokens.map(Int32.init))), cache: cache,
                 parameters: parameters, context: context, components: components)
@@ -191,18 +199,65 @@ struct ClusterDecodeTests {
         #expect(!Self.receivedDecode(worker))
     }
 
+    // MARK: - Several steps an op
+
+    /// The model of a ledger test: one whose cache holds a recurrent layer, which cannot rewind
+    /// the steps of an op, or one of attention layers alone, which can.
+    enum TargetKind: CaseIterable, Sendable {
+
+        /// The target of the tiny Qwen 3.5 fixture: a recurrent and an attention layer.
+        case hybrid
+
+        /// A Qwen 3.5 target of attention layers alone.
+        case attentionOnly
+    }
+
+    /// The model and the vocabulary of `kind`.
+    private static func target(_ kind: TargetKind) throws -> any LanguageModel {
+        switch kind {
+        case .hybrid: return try Qwen35MTPFixture().target
+        case .attentionOnly: return try Qwen35AttentionOnlyTarget.make()
+        }
+    }
+
+    @Test(
+        "a decode of several steps an op writes the tokens of the logits path",
+        arguments: Sampling.allCases)
+    func aDecodeOfSeveralStepsAnOpWritesTheTokensOfTheLogitsPath(sampling: Sampling)
+        async throws
+    {
+        let fixture = try Qwen35MTPFixture()
+        let model = try Qwen35AttentionOnlyTarget.make()
+        let logitsPath = try await Self.decode(
+            Self.prompt, parameters: sampling.parameters,
+            worker: InProcessRemoteModelWorker(
+                model: model, vocabularySize: Qwen35MTPFixture.vocabularySize,
+                protocolVersion: RemoteModelProtocol.oldestSupportedVersion, followerCount: 1),
+            fixture: fixture)
+
+        let idsPath = try await Self.decode(
+            Self.prompt, parameters: sampling.parameters,
+            worker: InProcessRemoteModelWorker(
+                model: model, vocabularySize: Qwen35MTPFixture.vocabularySize, followerCount: 1),
+            fixture: fixture)
+
+        #expect(idsPath == logitsPath)
+    }
+
     // MARK: - The token ledger
 
-    /// A greedy stream on a cluster of two ranks that the consumer stops after
+    /// A greedy stream of `kind` on a cluster of two ranks that the consumer stops after
     /// ``takenBeforeStop`` tokens, and finalizes, as the generation loop does.
     ///
+    /// - Parameter kind: The model of the stream.
     /// - Returns: The finalized iterator, the tokens it returned, its cache and its worker.
-    private static func stoppedStream() throws -> (
+    private static func stoppedStream(_ kind: TargetKind) throws -> (
         iterator: ClusterDecodeTokenIterator, tokens: [Int], cache: RemoteKVCache,
         worker: InProcessRemoteModelWorker
     ) {
-        let fixture = try Qwen35MTPFixture()
-        let worker = Self.worker(fixture, followerCount: 1)
+        let worker = InProcessRemoteModelWorker(
+            model: try Self.target(kind), vocabularySize: Qwen35MTPFixture.vocabularySize,
+            followerCount: 1)
         let model = try ClusterLanguageModel.connect(over: worker)
         let cache = try model.newCache(parameters: nil)
         var iterator = try #require(
@@ -218,26 +273,29 @@ struct ClusterDecodeTests {
         return (iterator, tokens, try #require(cache.first as? RemoteKVCache), worker)
     }
 
-    @Test("after an early stop the cache holds the prompt and each taken token a forward fed")
-    func afterAnEarlyStopTheCacheHoldsEachFedToken() throws {
-        let stream = try Self.stoppedStream()
+    @Test(
+        "after an early stop the cache holds the prompt and each taken token a forward fed",
+        arguments: TargetKind.allCases)
+    func afterAnEarlyStopTheCacheHoldsEachFedToken(kind: TargetKind) throws {
+        let stream = try Self.stoppedStream(kind)
 
         let unfed = stream.iterator.hasCachedLastToken ? 0 : 1
         #expect(stream.cache.offset == Self.prompt.count + stream.tokens.count - unfed)
     }
 
-    @Test("after an early stop every rank holds the offset of rank 0")
-    func afterAnEarlyStopEveryRankHoldsTheOffsetOfRankZero() throws {
-        let stream = try Self.stoppedStream()
+    @Test(
+        "after an early stop every rank holds the offset of rank 0", arguments: TargetKind.allCases)
+    func afterAnEarlyStopEveryRankHoldsTheOffsetOfRankZero(kind: TargetKind) throws {
+        let stream = try Self.stoppedStream(kind)
 
         #expect(
             stream.worker.followerStatuses(of: stream.cache.id).map(\.offset)
                 == [stream.cache.offset])
     }
 
-    @Test("after an early stop no rank failed an op")
-    func afterAnEarlyStopNoRankFailedAnOp() throws {
-        let stream = try Self.stoppedStream()
+    @Test("after an early stop no rank failed an op", arguments: TargetKind.allCases)
+    func afterAnEarlyStopNoRankFailedAnOp(kind: TargetKind) throws {
+        let stream = try Self.stoppedStream(kind)
 
         #expect(stream.worker.followerFailures.isEmpty)
     }
@@ -245,17 +303,16 @@ struct ClusterDecodeTests {
     @Test("a follow-up decode on the kept cache writes the tokens of the logits path")
     func aFollowUpDecodeOnTheKeptCacheWritesTheTokensOfTheLogitsPath() async throws {
         let fixture = try Qwen35MTPFixture()
-        let worker = Self.worker(fixture, followerCount: 1)
-        let cache = try ClusterLanguageModel.connect(over: worker).newCache(parameters: nil)
+        let context = try fixture.makeClusteredModelContext(
+            worker: Self.worker(fixture, followerCount: 1))
+        let cache = try context.model.newCache(parameters: nil)
         let first = try await Self.decode(
-            Self.prompt, parameters: Sampling.greedy.parameters, worker: worker,
-            fixture: fixture, cache: cache)
-        let followUp = [first[first.count - 1], 12, 7, 30]
+            Self.prompt, parameters: Sampling.greedy.parameters, context: context, cache: cache)
         let fed = try #require(cache.first).offset - Self.prompt.count
+        let followUp = [12, 7, 30]
 
         let second = try await Self.decode(
-            followUp, parameters: Sampling.greedy.parameters, worker: worker, fixture: fixture,
-            cache: cache)
+            followUp, parameters: Sampling.greedy.parameters, context: context, cache: cache)
 
         let logitsPath = try await Self.decode(
             Self.prompt + first.prefix(fed) + followUp, parameters: Sampling.greedy.parameters,

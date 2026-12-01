@@ -14,10 +14,15 @@ private let clusterDecodeLogger = MLXLogger(label: "cluster-decode-iterator")
 /// the sampler the app would draw with, from the same keys for a seeded sampler (see
 /// ``RemoteSampling``), so the stream writes the tokens a ``TokenIterator`` writes.
 ///
-/// The steps of one op stay in the caches of the worker before the consumer takes their tokens.
-/// When the generation ends, ``finalizeGeneration()`` trims the tokens the consumer did not
-/// take, so the cache then holds the prompt and each emitted token a forward fed, as the token
-/// ledger of a prompt cache expects.
+/// An op runs several steps only on a cache that can rewind them, and one step on any other,
+/// such as the cache of a model with recurrent layers, which still saves the logits and the
+/// sampling in the app but keeps one round trip per token.
+///
+/// As a ``TokenIterator``, the iterator returns a token only after a forward fed it, and holds
+/// the last token it sampled until the next op feeds it. The tokens an op fed stay in the caches
+/// of the worker before the consumer takes them. When the generation ends,
+/// ``finalizeGeneration()`` trims the fed tokens the consumer did not take, so the cache then
+/// holds the prompt and each emitted token, as the token ledger of a prompt cache expects.
 package struct ClusterDecodeTokenIterator: TokenIteratorProcessing {
 
     /// The steps of one op once the generation decodes: one round trip to the worker per this
@@ -60,17 +65,16 @@ package struct ClusterDecodeTokenIterator: TokenIteratorProcessing {
     /// no forward fed.
     private var nextFeed: [Int32] = []
 
-    /// The tokens of the last op that the consumer has yet to take, and the next to take. The
-    /// cache holds each of them but the last.
+    /// Whether ``nextFeed`` holds a sampled token, which the consumer takes once an op fed it,
+    /// rather than the tail of the prompt.
+    private var nextFeedIsSampled = false
+
+    /// The fed tokens of the last op that the consumer has yet to take, and the next to take.
     private var pendingTokens: [Int] = []
     private var pendingIndex = 0
 
     /// Whether an op failed, which ends the generation.
     private var failed = false
-
-    /// Whether the cache holds the token the most recent ``next()`` call returned: every token
-    /// of an op but its last.
-    package private(set) var hasCachedLastToken = false
 
     /// The cadence that returns the freed buffers of the MLX pool to the system.
     private var bufferPoolClearing = GenerationBufferPoolClearing()
@@ -188,7 +192,6 @@ package struct ClusterDecodeTokenIterator: TokenIteratorProcessing {
         }
         guard pendingIndex < pendingTokens.count else { return nil }
         let token = pendingTokens[pendingIndex]
-        hasCachedLastToken = pendingIndex < pendingTokens.count - 1
         pendingIndex += 1
         tokenCount += 1
         bufferPoolClearing.clearPoolIfDue(tokenCount: tokenCount)
@@ -200,17 +203,23 @@ package struct ClusterDecodeTokenIterator: TokenIteratorProcessing {
         tokenCount -= 1
     }
 
-    /// The steps of the next op: ``stepsPerOp``, no more than the token limit leaves, and one
-    /// while a layer of the cache waits to convert, so the caches convert after the same step
-    /// a local generation converts them after.
+    /// The steps of the next op: ``stepsPerOp``, no more than the token limit leaves. One while
+    /// a layer of the cache waits to convert, so the caches convert after the same step a local
+    /// generation converts them after; and one when the cache could not rewind the steps the
+    /// consumer may not take, as a recurrent layer cannot, so no op feeds a token the ledger
+    /// would not name.
     private var nextStepCount: Int {
         guard !remote.status.awaitsQuantization else { return 1 }
-        guard let maxTokens else { return stepsPerOp }
-        return Swift.max(1, Swift.min(stepsPerOp, maxTokens - tokenCount))
+        let steps =
+            maxTokens.map { Swift.max(1, Swift.min(stepsPerOp, $0 - tokenCount)) }
+            ?? stepsPerOp
+        guard steps > 1, remote.isTrimmable(after: nextFeed.count + steps - 1) else { return 1 }
+        return steps
     }
 
     /// Runs one op of `stepCount` steps on the worker, and fills the pending buffer with the
-    /// tokens it sampled.
+    /// tokens it fed: the sampled token it fed first, then each token it sampled but the last,
+    /// which the next op feeds.
     private mutating func runOp(stepCount: Int) {
         pendingTokens.removeAll(keepingCapacity: true)
         pendingIndex = 0
@@ -227,18 +236,18 @@ package struct ClusterDecodeTokenIterator: TokenIteratorProcessing {
         // A local generation converts its caches after each step.
         cacheStorage.plan.apply(to: cacheStorage)
         drawCount += UInt64(tokens.count)
-        pendingTokens = tokens.map(Int.init)
+        pendingTokens = ((nextFeedIsSampled ? nextFeed : []) + tokens.dropLast()).map(Int.init)
         nextFeed = [last]
+        nextFeedIsSampled = true
     }
 }
 
 extension ClusterDecodeTokenIterator: GenerationFinalizingTokenIterator {
 
-    /// Trims the sampled tokens the consumer did not take from the caches of every rank.
+    /// Trims the fed tokens the consumer did not take from the caches of every rank.
     mutating func finalizeGeneration() {
         defer { processor?.finalizeGeneration() }
-        let cachedCount = Swift.max(0, pendingTokens.count - 1)
-        let discarded = cachedCount - Swift.min(pendingIndex, cachedCount)
+        let discarded = pendingTokens.count - pendingIndex
         pendingTokens.removeLast(discarded)
         guard discarded > 0, !failed else { return }
         let trimmed = remote.trim(discarded)
