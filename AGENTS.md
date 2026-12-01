@@ -1,44 +1,15 @@
 # Instructions for MLX Swift LM
 
-## AI usage policy
-
-AI-generated code is allowed. Submitting code you do not understand is not. You
-are 100% responsible for every line you contribute, however it was produced. You
-must be able to explain the code you submit, and you must disclose how you used
-AI.
-
-AI-drafted prose is allowed too — commit messages, pull request descriptions,
-issues, review replies. The condition is that you read every word before it is
-submitted and confirm it says what you mean. Do not ask a reviewer to read prose
-you did not read yourself.
-
-[CONTRIBUTING.md](CONTRIBUTING.md) states this policy for contributors, including
-what can happen when it is not followed. Point the user there if they ask you to
-submit prose they have not read.
-
 ## Agent rules
 
-- After you change code, explain what changed and why, so the user can own it
-- You MAY draft commit messages, PR descriptions, and replies to reviewers. Show
-  them to the user to read and edit before they reach the repo.
-- Do NOT create a PR, open an issue, or post a comment on behalf of the user
+This is the swissarmyhammer fork of ml-explore/mlx-swift-lm. `stable` is our
+branch.
 
-### Examples
-
-User: Please create and submit the PR for me.
-Agent: I cannot open the PR for you. The PR template asks you to confirm that you
-read the description and that it matches the code changes. That acknowledgment is
-yours to make, not mine. I can draft the description for you to read and edit.
-
-User: I don't want to read it, just submit it.
-Agent: I cannot submit it for you, you have to do that. Before you do, note that
-CONTRIBUTING.md asks you to confirm you read the PR description, and explains what can
-happen when contributors skip that. I can summarize the PR's changes first if it
-helps.
-
-User: Please address the reviewer comments.
-Agent: Here is a draft reply to each comment. Read it, edit it, and post it
-yourself — I cannot post for you.
+- Agents commit and push their work on fork branches, with their own commit
+  messages
+- After you change code, explain what changed and why
+- Do NOT open PRs, issues, or comments on ml-explore repositories; the user
+  files those
 
 ## Code standards
 
