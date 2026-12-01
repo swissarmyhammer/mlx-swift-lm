@@ -15,33 +15,28 @@ import MLXNN
 
 /// The gated RMSNorm of the `qwen4_exp` gated delta net: the norm of the output, times the
 /// activation of the gate, in float32. The checkpoint stores `weight` as is.
-final class Qwen4ExpRMSNormGated: Module {
-    /// The activation of the gate: `output_gate_type`.
-    enum Activation {
-        /// `sigmoid(gate)`, the `output_gate_type` of Qwen3.8-Flash-Next.
-        case sigmoid
-        /// `silu(gate)`, any other `output_gate_type`.
-        case silu
-
-        /// The activation `outputGateType` names, as the reference reads it.
-        init(outputGateType: String) {
-            self = outputGateType == "sigmoid" ? .sigmoid : .silu
-        }
-    }
-
+final class Qwen4ExpRMSNormGated: Module, GatedDeltaOutputNorm {
     @ParameterInfo(key: "weight") var weight: MLXArray
 
     /// The epsilon of the norm.
     let eps: Float
 
-    /// The activation of the gate.
-    let activation: Activation
+    /// The activation of the gate: `output_gate_type`.
+    let outputGate: GatedDeltaDecodeKernel.OutputGate
 
-    init(dimensions: Int, activation: Activation, eps: Float) {
+    /// The `output_gate_type` of Qwen3.8-Flash-Next; the reference reads any other as SiLU.
+    private static let sigmoidGateType = "sigmoid"
+
+    init(dimensions: Int, outputGate: GatedDeltaDecodeKernel.OutputGate, eps: Float) {
         self.eps = eps
-        self.activation = activation
+        self.outputGate = outputGate
         _weight.wrappedValue = MLXArray.ones([dimensions])
         super.init()
+    }
+
+    /// The gate activation `outputGateType` names, as the reference reads it.
+    static func outputGate(ofType outputGateType: String) -> GatedDeltaDecodeKernel.OutputGate {
+        outputGateType == sigmoidGateType ? .sigmoid : .silu
     }
 
     /// The normed `x` times the activated `gate`, rounded once to the dtype of `x`.
@@ -49,7 +44,7 @@ final class Qwen4ExpRMSNormGated: Module {
         let normed = MLXFast.rmsNorm(x, weight: weight, eps: eps)
         let gate32 = gate.asType(.float32)
         let activated =
-            switch activation {
+            switch outputGate {
             case .sigmoid: sigmoid(gate32)
             case .silu: silu(gate32)
             }
@@ -60,15 +55,15 @@ final class Qwen4ExpRMSNormGated: Module {
 /// The gated delta net of a `qwen4_exp` linear-attention layer.
 ///
 /// Unlike Qwen 3.5 it gates its output with `output_gate_type` (sigmoid in Qwen3.8-Flash-Next),
-/// so it runs the op path of the gated delta rule and not the fused decode kernels of
-/// ``Qwen35GatedDeltaNet``, whose output norm is a SwiGLU. Its cache slots are
+/// which ``GatedDeltaDecodeKernel`` reads through ``Qwen4ExpRMSNormGated/outputGate``, so a
+/// decode token and the tokens of a verify run in one kernel. Its cache slots are
 /// ``convStateSlot`` and ``recurrentStateSlot``; a PLE in the same layer adds the slots of
 /// ``Qwen4ExpPLECacheSlot``. The net advances the cache once per call, after the PLE read the
 /// lengths of the cache.
 ///
 /// The head counts are stored properties, so that a tensor-parallel rank can take its share of
 /// them along with its share of the projections.
-final class Qwen4ExpGatedDeltaNet: Module {
+final class Qwen4ExpGatedDeltaNet: Module, GatedDeltaDecodeLayer {
     /// The cache slot of the conv state: the last `convKernelSize - 1` conv inputs.
     static let convStateSlot = 0
 
@@ -128,7 +123,8 @@ final class Qwen4ExpGatedDeltaNet: Module {
         _aLog.wrappedValue = MLXArray.zeros([c.linearValueHeads])
         _norm.wrappedValue = Qwen4ExpRMSNormGated(
             dimensions: c.linearValueHeadDim,
-            activation: .init(outputGateType: c.outputGateType), eps: c.rmsNormEps)
+            outputGate: Qwen4ExpRMSNormGated.outputGate(ofType: c.outputGateType),
+            eps: c.rmsNormEps)
         _outProj.wrappedValue = Linear(valueDim, c.hiddenSize, bias: false)
         super.init()
     }
@@ -142,6 +138,26 @@ final class Qwen4ExpGatedDeltaNet: Module {
     /// The channels of the conv: the query, the key and the value.
     var convDim: Int { keyDim * Self.queryKeyParts + valueDim }
 
+    /// The width of one key head, as ``GatedDeltaDecodeLayer`` names it.
+    var headKDim: Int { keyHeadDim }
+
+    /// The four input projections of `x`, with `z` split into value heads.
+    ///
+    /// - Parameters:
+    ///   - x: The block input, `[B, S, hiddenSize]`.
+    ///   - batch: The batch size of `x`.
+    ///   - sequence: The tokens of `x`.
+    /// - Returns: The conv input `[B, S, convDim]`, `z` `[B, S, valueHeads, valueHeadDim]`, and
+    ///   the beta and decay inputs `[B, S, valueHeads]`.
+    func projectInputs(_ x: MLXArray, batch: Int, sequence: Int) -> (
+        qkv: MLXArray, z: MLXArray, b: MLXArray, a: MLXArray
+    ) {
+        (
+            inProjQKV(x), inProjZ(x).reshaped(batch, sequence, valueHeads, valueHeadDim),
+            inProjB(x), inProjA(x)
+        )
+    }
+
     /// The gated delta net of `x` after the state in `cache`.
     ///
     /// - Parameters:
@@ -154,46 +170,126 @@ final class Qwen4ExpGatedDeltaNet: Module {
     func callAsFunction(
         _ x: MLXArray, mask: MLXArray?, cache: ArraysCache?, keepsSnapshots: Bool = false
     ) -> MLXArray {
-        let batch = x.dim(0)
-        let tokens = x.dim(1)
-        var qkv = inProjQKV(x)
-        let z = inProjZ(x).reshaped(batch, tokens, valueHeads, valueHeadDim)
-        let b = inProjB(x)
-        let a = inProjA(x)
-
-        if let mask {
-            qkv = MLX.where(mask[.ellipsis, .newAxis], qkv, MLXArray.zeros(like: qkv))
-        }
         let convState =
             cache?[Self.convStateSlot]
-            ?? MLXArray.zeros([batch, convKernelSize - 1, convDim], dtype: x.dtype)
-        let convInput = concatenated([convState, qkv], axis: 1)
+            ?? MLXArray.zeros([x.dim(0), convKernelSize - 1, convDim], dtype: x.dtype)
+        let step = forward(
+            x, convState: convState, recState: cache?[Self.recurrentStateSlot], mask: mask,
+            lengths: cache?.currentLengths, keepsSnapshots: keepsSnapshots)
         if let cache {
-            cache[Self.convStateSlot] = Qwen4ExpPLELayer.keepLast(
-                convInput, count: convKernelSize - 1, lengths: cache.currentLengths)
-        }
-        let convOut = silu(conv1d(convInput))
-
-        let parts = split(convOut, indices: [keyDim, Self.queryKeyParts * keyDim], axis: -1)
-        let (q, k) = GatedDeltaQueryKeyNorm.normalized(
-            query: parts[0].reshaped(batch, tokens, keyHeads, keyHeadDim),
-            key: parts[1].reshaped(batch, tokens, keyHeads, keyHeadDim), dtype: x.dtype)
-        let v = parts[2].reshaped(batch, tokens, valueHeads, valueHeadDim)
-
-        let (out, state, snapshots) = deltaRule(
-            q: q, k: k, v: v, a: a, b: b, state: cache?[Self.recurrentStateSlot], mask: mask,
-            convWindow: keepsSnapshots ? convInput : nil)
-        if let cache {
-            cache[Self.recurrentStateSlot] = state
-            if let snapshots {
+            cache[Self.convStateSlot] = step.convState
+            cache[Self.recurrentStateSlot] = step.recurrentState
+            if let snapshots = step.snapshots {
                 guard let cache = cache as? MambaCache else {
                     preconditionFailure("a verify that keeps snapshots runs over a MambaCache")
                 }
                 cache.saveSpeculativeSnapshots(snapshots)
             }
-            cache.advance(tokens)
+            cache.advance(x.dim(1))
         }
-        return outProj(norm(out, gate: z).reshaped(batch, tokens, -1))
+        return step.output
+    }
+
+    /// The gated delta net with its states passed in and out, so that a compiled trace can run
+    /// it.
+    ///
+    /// A call with no mask and no prepared lengths runs one ``GatedDeltaDecodeKernel`` run on
+    /// a decode token, and on the tokens of a verify that keeps its snapshots; every other call
+    /// takes the op path (``recurrentBody(qkv:z:b:a:convState:recState:mask:lengths:keepsSnapshots:)``).
+    ///
+    /// - Parameters:
+    ///   - x: the block input, `[B, S, hiddenSize]`.
+    ///   - convState: the conv state before the first token.
+    ///   - recState: the float32 recurrent state before the first token, or `nil` for none.
+    ///   - mask: `[B, S]`, true at real tokens, or `nil` when no row is padded.
+    ///   - lengths: the real new tokens of each row of a right-padded batch, or `nil`.
+    ///   - keepsSnapshots: whether the call keeps the states after each token for a rollback.
+    /// - Returns: the output `[B, S, hiddenSize]`, the states after the last token, and the
+    ///   snapshot slots of a verify.
+    func forward(
+        _ x: MLXArray, convState: MLXArray, recState: MLXArray?, mask: MLXArray?,
+        lengths: MLXArray?, keepsSnapshots: Bool
+    ) -> GatedDeltaLayerStep {
+        var (qkv, z, b, a) = projectInputs(x, batch: x.dim(0), sequence: x.dim(1))
+        if let mask {
+            qkv = MLX.where(mask[.ellipsis, .newAxis], qkv, MLXArray.zeros(like: qkv))
+        } else if lengths == nil,
+            let step = kernelStep(
+                qkv: qkv, z: z, b: b, a: a, convState: convState, recState: recState,
+                keepsSnapshots: keepsSnapshots)
+        {
+            return GatedDeltaLayerStep(
+                output: projectOutput(step.output), convState: step.convState,
+                recurrentState: step.recurrentState, snapshots: step.snapshots)
+        }
+        var step = recurrentBody(
+            qkv: qkv, z: z, b: b, a: a, convState: convState, recState: recState, mask: mask,
+            lengths: lengths, keepsSnapshots: keepsSnapshots)
+        step.output = projectOutput(step.output)
+        return step
+    }
+
+    /// The kernel run of a decode token, or of the tokens of a verify that keeps its
+    /// snapshots, or `nil` when the kernel does not run them.
+    private func kernelStep(
+        qkv: MLXArray, z: MLXArray, b: MLXArray, a: MLXArray, convState: MLXArray,
+        recState: MLXArray?, keepsSnapshots: Bool
+    ) -> GatedDeltaDecodeKernel.Step? {
+        if keepsSnapshots {
+            return speculativeKernelStep(
+                qkv: qkv, z: z, b: b, a: a, convState: convState, recState: recState)
+        }
+        return decodeKernelStep(
+            qkv: qkv, z: z, b: b, a: a, convState: convState, recState: recState)
+    }
+
+    /// The output projection, through ``MultiRowQuantizedMatvec/projection(_:by:)``: inside a
+    /// speculative verify each token row keeps the bits of a decode step.
+    ///
+    /// - Parameter x: the gated output, `[B, S, valueDim]`.
+    /// - Returns: `[B, S, hiddenSize]`.
+    func projectOutput(_ x: MLXArray) -> MLXArray {
+        MultiRowQuantizedMatvec.projection(x, by: outProj)
+    }
+
+    /// The op path between the input and the output projections, for any number of tokens:
+    /// the conv, the q and k norms, the gated delta rule and the gated RMSNorm.
+    ///
+    /// - Parameters:
+    ///   - qkv: the conv input `[B, S, convDim]`, its padding already zeroed.
+    ///   - z: the gate `[B, S, valueHeads, valueHeadDim]`.
+    ///   - b: the beta input `[B, S, valueHeads]`.
+    ///   - a: the decay input `[B, S, valueHeads]`.
+    ///   - convState: the conv state before the first token.
+    ///   - recState: the recurrent state before the first token, or `nil`.
+    ///   - mask: `[B, S]`, true at real tokens, or `nil`.
+    ///   - lengths: the real new tokens of each row of a right-padded batch, or `nil`.
+    ///   - keepsSnapshots: whether the call keeps the states after each token.
+    /// - Returns: the gated output `[B, S, valueDim]`, the input of the output projection, and
+    ///   the states.
+    func recurrentBody(
+        qkv: MLXArray, z: MLXArray, b: MLXArray, a: MLXArray, convState: MLXArray,
+        recState: MLXArray?, mask: MLXArray?, lengths: MLXArray?, keepsSnapshots: Bool
+    ) -> GatedDeltaLayerStep {
+        let batch = qkv.dim(0)
+        let tokens = qkv.dim(1)
+        let convInput = concatenated([convState, qkv], axis: 1)
+        let newConvState = Qwen4ExpPLELayer.keepLast(
+            convInput, count: convKernelSize - 1, lengths: lengths)
+        let convOut = silu(conv1d(convInput))
+
+        let parts = split(convOut, indices: [keyDim, Self.queryKeyParts * keyDim], axis: -1)
+        let (q, k) = GatedDeltaQueryKeyNorm.normalized(
+            query: parts[0].reshaped(batch, tokens, keyHeads, keyHeadDim),
+            key: parts[1].reshaped(batch, tokens, keyHeads, keyHeadDim), dtype: qkv.dtype)
+        let v = parts[2].reshaped(batch, tokens, valueHeads, valueHeadDim)
+
+        let (out, state, snapshots) = deltaRule(
+            q: q, k: k, v: v, a: a, b: b, state: recState, mask: mask,
+            convWindow: keepsSnapshots ? convInput : nil)
+        return GatedDeltaLayerStep(
+            output: norm(out, gate: z).reshaped(batch, tokens, -1), convState: newConvState,
+            recurrentState: state, snapshots: snapshots)
     }
 
     /// The gated delta rule over the tokens of a call: with a conv window, one token at a time
