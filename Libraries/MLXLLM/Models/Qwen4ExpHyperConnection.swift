@@ -5,6 +5,7 @@
 
 import Foundation
 import MLX
+import MLXLMCommon
 import MLXNN
 
 /// A `qwen4_exp` hyper connection: it mixes the streams into one block input and, with the
@@ -62,8 +63,16 @@ public final class Qwen4ExpGatedResidual: Module {
     /// - Parameter hyper: the streams, `[B, S, streamCount * hiddenSize]`.
     /// - Returns: `[B, S, hiddenSize]`.
     public func mixed(_ hyper: MLXArray) -> MLXArray {
-        let normed = hcNorm(hyper)
-        return mix(normed, down: inputMixWeightDown(normed))
+        mixed(normed: hcNorm(hyper))
+    }
+
+    /// The block input from streams that ``hcNorm`` already normed, as
+    /// ``Qwen4ExpHyperStreams/normed(by:)`` gives them.
+    ///
+    /// - Parameter normed: the normed streams, `[B, S, streamCount * hiddenSize]`.
+    /// - Returns: `[B, S, hiddenSize]`.
+    func mixed(normed: MLXArray) -> MLXArray {
+        mix(normed, down: inputMixWeightDown(normed))
     }
 
     /// The block input and the scale of the block output for each stream.
@@ -72,8 +81,17 @@ public final class Qwen4ExpGatedResidual: Module {
     /// - Returns: the block input, `[B, S, hiddenSize]`, and the inject scales,
     ///   `[B, S, streamCount]`, for ``inject(_:into:scales:)``.
     public func mixedWithInject(_ hyper: MLXArray) -> (mixed: MLXArray, inject: MLXArray) {
+        mixedWithInject(normed: hcNorm(hyper))
+    }
+
+    /// The block input and the inject scales from streams that ``hcNorm`` already normed, as
+    /// ``Qwen4ExpHyperStreams/normed(by:)`` gives them.
+    ///
+    /// - Parameter normed: the normed streams, `[B, S, streamCount * hiddenSize]`.
+    /// - Returns: the block input, `[B, S, hiddenSize]`, and the inject scales,
+    ///   `[B, S, streamCount]`.
+    func mixedWithInject(normed: MLXArray) -> (mixed: MLXArray, inject: MLXArray) {
         precondition(combinesBlock, "a hyper connection without the combine has no inject")
-        let normed = hcNorm(hyper)
         let down = inputMixWeightDown(normed)
         let inject = Self.injectGain * sigmoid(down[.ellipsis, lowRank...] / Float(streamCount))
         return (mix(normed, down: down), inject)
@@ -99,6 +117,84 @@ public final class Qwen4ExpGatedResidual: Module {
         let weights = sigmoid(inputMixWeightUp(low))
         return (weights.splitStreams(streamCount) * normed.splitStreams(streamCount)).mean(
             axis: -2)
+    }
+}
+
+/// The hyper-connection streams between two blocks: the streams, and the block output not yet
+/// injected into them.
+///
+/// A block output joins the streams in the `hc_norm` that reads them, one
+/// ``HyperConnectionInjectNormKernel`` dispatch, so a layer runs no inject of its own before a
+/// norm.
+struct Qwen4ExpHyperStreams {
+    /// The streams before the pending inject, `[B, S, streamCount * hiddenSize]`.
+    private let hyper: MLXArray
+
+    /// The block output not yet injected, `[B, S, hiddenSize]`, and its inject scales,
+    /// `[B, S, streamCount]`, or `nil`.
+    private let pending: (block: MLXArray, scales: MLXArray)?
+
+    /// The streams with no pending inject.
+    ///
+    /// - Parameter hyper: the streams, `[B, S, streamCount * hiddenSize]`.
+    init(_ hyper: MLXArray) {
+        self.hyper = hyper
+        self.pending = nil
+    }
+
+    /// The streams of ``Qwen4ExpGatedResidual/inject(_:into:scales:)``, whose inject the next
+    /// norm runs.
+    ///
+    /// - Parameters:
+    ///   - hyper: the streams, `[B, S, streamCount * hiddenSize]`.
+    ///   - block: the block output, `[B, S, hiddenSize]`.
+    ///   - scales: the inject scales, `[B, S, streamCount]`.
+    init(_ hyper: MLXArray, injecting block: MLXArray, scales: MLXArray) {
+        self.hyper = hyper
+        self.pending = (block, scales)
+    }
+
+    /// The tokens of the streams, `S`.
+    var tokenCount: Int { hyper.dim(1) }
+
+    /// The streams, with the pending inject applied.
+    var streams: MLXArray {
+        pending.map { Qwen4ExpGatedResidual.inject($0.block, into: hyper, scales: $0.scales) }
+            ?? hyper
+    }
+
+    /// The streams and their norm by `norm`, in one kernel when an inject is pending.
+    ///
+    /// - Parameter norm: the `hc_norm` that reads the streams.
+    /// - Returns: the streams and their norm.
+    func normed(by norm: Qwen4ExpGroupedRMSNorm) -> (streams: MLXArray, normed: MLXArray) {
+        guard let pending else { return (hyper, norm(hyper)) }
+        return norm.normalizingInject(of: pending.block, into: hyper, scales: pending.scales)
+    }
+}
+
+extension Qwen4ExpGroupedRMSNorm {
+    /// The streams after the inject of `block` and their norm, as
+    /// ``Qwen4ExpGatedResidual/inject(_:into:scales:)`` and this norm give them, in one
+    /// ``HyperConnectionInjectNormKernel`` dispatch when it can.
+    ///
+    /// Operands the kernel cannot read take the op path.
+    ///
+    /// - Parameters:
+    ///   - block: the block output, `[B, S, groupSize]`.
+    ///   - hyper: the streams, `[B, S, streamCount * groupSize]`.
+    ///   - scales: the inject scales, `[B, S, streamCount]`.
+    /// - Returns: the streams and their norm.
+    func normalizingInject(of block: MLXArray, into hyper: MLXArray, scales: MLXArray) -> (
+        streams: MLXArray, normed: MLXArray
+    ) {
+        if let kernel = HyperConnectionInjectNormKernel(streamWidth: groupSize, eps: eps),
+            let fused = kernel(block: block, into: hyper, scales: scales, weight: weight)
+        {
+            return fused
+        }
+        let streams = Qwen4ExpGatedResidual.inject(block, into: hyper, scales: scales)
+        return (streams, self(streams))
     }
 }
 
