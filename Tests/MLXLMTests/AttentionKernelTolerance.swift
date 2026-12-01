@@ -137,7 +137,7 @@ enum AttentionKernelTolerance {
     }
 }
 
-/// One attention kernel under test, with the mask of one causal flag. Each
+/// One attention kernel under test, with the mask of one mask kind. Each
 /// kernel suite gives its kernel to the shared checks through this value.
 struct AttentionKernelCall {
 
@@ -153,12 +153,30 @@ struct AttentionKernelCall {
     let canRun: Check
     /// The kernel output over some operands.
     let attention: Attention
-    /// Tells if the kernel applies a causal mask.
-    let causal: Bool
+    /// The mask kind that the kernel applies: the kernel builds the mask of
+    /// this kind over its operands.
+    let maskKind: AttentionMaskKind
 
-    /// The mask kind that the kernel applies.
-    var maskKind: AttentionMaskKind {
-        AttentionMaskKind(causal: causal)
+    /// A kernel with the mask of one mask kind.
+    ///
+    /// - Parameters:
+    ///   - canRun: Tells if the kernel runs over some operands.
+    ///   - attention: The kernel output over some operands.
+    ///   - maskKind: The mask kind that the kernel applies.
+    init(canRun: @escaping Check, attention: @escaping Attention, maskKind: AttentionMaskKind) {
+        self.canRun = canRun
+        self.attention = attention
+        self.maskKind = maskKind
+    }
+
+    /// A kernel with the mask of a causal flag: a causal mask, or no mask.
+    ///
+    /// - Parameters:
+    ///   - canRun: Tells if the kernel runs over some operands.
+    ///   - attention: The kernel output over some operands.
+    ///   - causal: Tells if the kernel applies a causal mask.
+    init(canRun: @escaping Check, attention: @escaping Attention, causal: Bool) {
+        self.init(canRun: canRun, attention: attention, maskKind: AttentionMaskKind(causal: causal))
     }
 
     /// Checks that the kernel runs over each of `read`, and does not run over
@@ -488,12 +506,27 @@ struct AttentionKernelOperands {
         }
     }
 
-    /// The SDPA of MLX over the operands, in float32.
+    /// The SDPA of MLX over the operands, in float32, with the mask of a
+    /// causal flag.
     func reference(causal: Bool) -> MLXArray {
-        let float32 = withQueries(queries.asType(.float32)).withKeysAndValues {
-            $0.asType(.float32)
-        }
-        return float32.sdpa(mask: float32.mask(AttentionMaskKind(causal: causal)))
+        reference(kind: AttentionMaskKind(causal: causal))
+    }
+
+    /// The SDPA of MLX over the operands, in float32, with the mask of one
+    /// kind, built over the operands in float32.
+    func reference(kind: AttentionMaskKind) -> MLXArray {
+        let float32 = inFloat32()
+        return float32.sdpa(mask: float32.mask(kind))
+    }
+
+    /// The SDPA of MLX over the operands, in float32, with `mask`.
+    func reference(mask: MLXFast.ScaledDotProductAttentionMaskMode) -> MLXArray {
+        inFloat32().sdpa(mask: mask)
+    }
+
+    /// The operands in float32.
+    private func inFloat32() -> AttentionKernelOperands {
+        withQueries(queries.asType(.float32)).withKeysAndValues { $0.asType(.float32) }
     }
 
     /// The output that a route must give over the operands with a mask of
@@ -558,8 +591,7 @@ struct AttentionKernelOperands {
         try #require(
             runs(by: call.canRun), "must run: \(testDescription)", sourceLocation: sourceLocation)
         let kernel = output(of: call.attention)
-        let causal = call.causal
-        let reference = reference(causal: causal)
+        let reference = reference(kind: call.maskKind)
         let dtype = queries.dtype
 
         #expect(kernel.shape == queries.shape, sourceLocation: sourceLocation)
@@ -573,7 +605,7 @@ struct AttentionKernelOperands {
         let gap = AttentionKernelTolerance.worstGap(kernel, reference)
         #expect(
             gap <= tolerance,
-            "\(dtype), causal \(causal), worst gap \(gap)", sourceLocation: sourceLocation)
+            "\(dtype), mask \(call.maskKind), worst gap \(gap)", sourceLocation: sourceLocation)
     }
 
     /// Checks that a kernel reads keys and values whose head numbers do not

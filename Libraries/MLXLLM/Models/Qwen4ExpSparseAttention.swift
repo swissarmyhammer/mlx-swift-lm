@@ -137,9 +137,8 @@ struct Qwen4ExpGatheredTokens {
 /// so the cost of the attention follows the budget and not the context. A decode step without
 /// padding needs no mask and takes the decode kernels of
 /// ``PrefillAttentionKernel/scaledDotProductAttention(queries:keys:values:scale:mask:)``, or of
-/// ``QuantizedKVAttentionKernel`` over a quantized cache. Over a quantized cache, a verify or a
-/// padded step also takes ``QuantizedKVAttentionKernel``: it reads the mask of the kept slots of
-/// each row as a boolean mask array.
+/// ``QuantizedKVAttentionKernel`` over a quantized cache. A verify or a padded step takes the
+/// same kernels: they read the mask of the kept slots of each row as a boolean mask array.
 enum Qwen4ExpGatheredAttention {
     /// The most queries of a call that gathers its keys: a speculative verify takes a few
     /// tokens, and a longer call keeps the masked attention, whose kernels read a long block of
@@ -237,7 +236,7 @@ enum Qwen4ExpGatheredAttention {
     ///   - cached: Every row of the cache, shape `[batch, kvHeads, keys, width]`.
     ///   - columns: The columns of each query, shape `[batch, tokens, slots]`.
     /// - Returns: The gathered rows, shape `[batch * tokens, kvHeads, slots, width]`.
-    private static func rows(_ cached: MLXArray, at columns: MLXArray) -> MLXArray {
+    static func rows(_ cached: MLXArray, at columns: MLXArray) -> MLXArray {
         let batch = columns.dim(0)
         let tokens = columns.dim(1)
         let slots = columns.dim(2)

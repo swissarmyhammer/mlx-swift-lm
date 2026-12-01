@@ -20,7 +20,10 @@
 //     and its online softmax: a threadgroup reads one block of the keys for
 //     the token rows of the query heads of one KV head, and gives, for each
 //     token row of each head, the largest score, the sum of the weights, and
-//     the weighted sum of the values, in float32.
+//     the weighted sum of the values, in float32. A verify with a mask array,
+//     as the QSA indexer of qwen4_exp gives one past its budget
+//     (``AttentionKeyMask``), takes the block pass that reads the mask and
+//     reads only the key tiles that hold a key the mask keeps.
 //  2. The combine pass of ``DecodeAttentionKernel``. Each threadgroup reads the
 //     blocks of one token row of one query head and gives its attention
 //     output.
@@ -100,22 +103,68 @@ package enum VerifyAttentionKernel {
 
         """
 
-    /// The block pass kernel. It reads the strides of the queries, the keys
-    /// and the values, so a cache slice reaches it with no copy.
-    private static let blockKernel = MLXFast.metalKernel(
-        name: "verify_attention_blocks",
-        inputNames: ["queries", "keys", "values", "scale", "blockKeys"],
-        outputNames: ["partials", "largestScores", "weightTotals"],
-        source: PrefillAttentionKernel.setupSource + blockRangeSource
-            + PrefillAttentionKernel.loopSource + resultSource,
-        header: PrefillAttentionKernel.header,
-        ensureRowContiguous: false)
+    /// The key mask part of a block pass with a mask array: the key mask
+    /// reader of the query heads and the token rows of the threadgroup.
+    private static let keyMaskSource = """
+
+        auto keyMask = key_mask(
+            mask, mask_strides, sequence, kvHead * GQA + (place % headGroups) * THREADGROUP_HEADS,
+            THREADGROUP_HEADS, firstToken, min(TOKENS, queryCount - firstToken));
+
+        """
+
+    /// The source of a block pass of one mask form, which
+    /// ``QuantizedKVAttentionKernel`` shares: the layout of
+    /// ``PrefillAttentionKernel``, a rows part, the key mask part of the
+    /// form, the queries, the key range of the block, the loop of the form
+    /// and the block results.
+    ///
+    /// - Parameters:
+    ///   - rows: The rows part, which sets the tile readers `keyRows` and
+    ///     `valueRows` and the flag `wide` of their loads.
+    ///   - form: The mask form of the kernel. A kernel of the
+    ///     ``AttentionMaskForm/array`` form reads its mask array from the
+    ///     input `mask`.
+    /// - Returns: The kernel source.
+    static func blockPassSource(rows: String, form: AttentionMaskForm) -> String {
+        PrefillAttentionKernel.layoutSource + rows + form.keyMaskSource(keyMaskSource)
+            + PrefillAttentionKernel.querySource + blockRangeSource + form.verifyLoopSource
+            + resultSource
+    }
+
+    /// The block pass kernel of a call with a causal mask or no mask.
+    private static let flagBlockKernel = makeBlockKernel(.flag)
+
+    /// The block pass kernel of a call with a mask array.
+    private static let maskedBlockKernel = makeBlockKernel(.array)
+
+    /// The block pass kernel of one mask form. It reads the strides of the
+    /// queries, the keys, the values and the mask, so a cache slice and a
+    /// broadcast mask reach it with no copy.
+    private static func makeBlockKernel(_ form: AttentionMaskForm) -> MLXFast.MLXFastKernel {
+        MLXFast.metalKernel(
+            name: "\(form.namePrefix)verify_attention_blocks",
+            inputNames: DecodeAttentionKernel.BlockPass.inputNames(
+                cache: ["keys", "values"], form: form),
+            outputNames: DecodeAttentionKernel.BlockPass.outputNames,
+            source: blockPassSource(rows: PrefillAttentionKernel.tileRowsSource, form: form),
+            header: PrefillAttentionKernel.header,
+            ensureRowContiguous: false)
+    }
+
+    /// The block pass kernel of one mask form.
+    private static func blockKernel(for form: AttentionMaskForm) -> MLXFast.MLXFastKernel {
+        switch form {
+        case .flag: flagBlockKernel
+        case .array: maskedBlockKernel
+        }
+    }
 
     /// Tells if the kernels run one attention call: the threadgroup layout of
     /// ``PrefillAttentionKernel`` holds its shapes, it has
     /// ``fewestQueries`` to ``mostQueries`` query tokens over at least
-    /// ``DecodeAttentionKernel/fewestKeys`` keys, and its mask is causal, or
-    /// there is no mask.
+    /// ``DecodeAttentionKernel/fewestKeys`` keys, and its mask is causal, no
+    /// mask, or a mask array that ``AttentionKeyMask`` reads.
     ///
     /// - Parameters:
     ///   - queries: The queries, shape `(batch, queryHeads, tokens, headDim)`.
@@ -130,7 +179,8 @@ package enum VerifyAttentionKernel {
         PrefillAttentionKernel.layoutHolds(queries: queries, keys: keys, values: values)
             && (fewestQueries ... mostQueries).contains(queries.dim(HeadRowsAxis.row))
             && keys.dim(HeadRowsAxis.row) >= DecodeAttentionKernel.fewestKeys
-            && PrefillAttentionKernel.causalFlag(of: mask) != nil
+            && AttentionCallMask(mask, queries: queries, keyCount: keys.dim(HeadRowsAxis.row))
+                != nil
     }
 
     /// The number of blocks the keys of one KV head make: the power of two
@@ -207,12 +257,46 @@ package enum VerifyAttentionKernel {
             "the verify attention kernel cannot read queries \(queries.shape) "
                 + "over keys \(keys.shape)")
         return blockResults(
-            blockKernel, queries: queries, keys: keys, cache: [keys, values], scale: scale,
+            flagBlockKernel, queries: queries, keys: keys, cache: [keys, values], scale: scale,
             causal: causal, blocks: blocks)
     }
 
-    /// The block pass of a kernel built from the parts of this kernel, which
-    /// ``QuantizedKVAttentionKernel`` shares.
+    /// The attention output of each query token over the keys that a mask
+    /// keeps.
+    ///
+    /// - Parameters:
+    ///   - queries: The queries, shape `(batch, queryHeads, tokens, headDim)`.
+    ///   - keys: The keys, shape `(batch, kvHeads, keys, headDim)`. A slice
+    ///     of the first rows of a larger cache buffer reaches the kernel with
+    ///     no copy.
+    ///   - values: The values, of the shape of `keys`.
+    ///   - scale: The factor each score takes before the softmax.
+    ///   - mask: A causal mask, no mask, or a mask array that
+    ///     ``AttentionKeyMask`` reads.
+    /// - Returns: The attention output, of the shape and the dtype of
+    ///   `queries`.
+    static func attention(
+        queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float,
+        mask: MLXFast.ScaledDotProductAttentionMaskMode
+    ) -> MLXArray {
+        guard canRun(queries: queries, keys: keys, values: values, mask: mask),
+            let callMask = AttentionCallMask(
+                mask, queries: queries, keyCount: keys.dim(HeadRowsAxis.row))
+        else {
+            preconditionFailure(
+                "the verify attention kernel cannot read queries \(queries.shape) "
+                    + "over keys \(keys.shape)")
+        }
+        return DecodeAttentionKernel.combine(
+            blockResults(
+                blockKernel(for: callMask.form), queries: queries, keys: keys,
+                cache: [keys, values] + callMask.arrays, scale: scale,
+                causal: callMask.isCausal, blocks: nil),
+            like: queries)
+    }
+
+    /// The block pass of a kernel built by ``blockPassSource(rows:form:)``,
+    /// which ``QuantizedKVAttentionKernel`` shares.
     ///
     /// - Parameters:
     ///   - kernel: The block pass kernel. Its inputs are the queries, the
@@ -220,8 +304,8 @@ package enum VerifyAttentionKernel {
     ///   - queries: The queries, shape `(batch, queryHeads, tokens, headDim)`.
     ///   - keys: The array whose first three axes give the sequences, the KV
     ///     heads and the keys of the cache.
-    ///   - cache: The arrays the rows part of the kernel reads, in the order
-    ///     of the kernel inputs.
+    ///   - cache: The arrays the rows part and the key mask part of the
+    ///     kernel read, in the order of the kernel inputs.
     ///   - scale: The factor each score takes before the softmax.
     ///   - causal: True for the causal mask of MLX.
     ///   - blocks: The block count; ``blockCount(keys:)`` when it is not
@@ -247,9 +331,9 @@ package enum VerifyAttentionKernel {
     }
 
     /// The scaled dot-product attention of a call: these kernels when they
-    /// run the call, else the route of ``DecodeAttentionKernel``, which reads
-    /// a decode step over a long cache and keeps the SDPA of MLX for every
-    /// other call.
+    /// run the call with its mask, else the route of
+    /// ``DecodeAttentionKernel``, which reads a decode step over a long cache
+    /// and keeps the SDPA of MLX for every other call.
     ///
     /// - Parameters:
     ///   - queries: The queries, shape `(batch, queryHeads, tokens, headDim)`.
@@ -263,12 +347,10 @@ package enum VerifyAttentionKernel {
         queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float,
         mask: MLXFast.ScaledDotProductAttentionMaskMode
     ) -> MLXArray {
-        guard canRun(queries: queries, keys: keys, values: values, mask: mask),
-            let causal = PrefillAttentionKernel.causalFlag(of: mask)
-        else {
+        guard canRun(queries: queries, keys: keys, values: values, mask: mask) else {
             return DecodeAttentionKernel.scaledDotProductAttention(
                 queries: queries, keys: keys, values: values, scale: scale, mask: mask)
         }
-        return attention(queries: queries, keys: keys, values: values, scale: scale, causal: causal)
+        return attention(queries: queries, keys: keys, values: values, scale: scale, mask: mask)
     }
 }

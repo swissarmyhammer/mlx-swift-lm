@@ -19,7 +19,9 @@
 //         -only-testing:IntegrationTestingTests/Qwen4ExpDecodeProfileTests
 //
 // Each measurement line starts with `QWEN4EXP DECODE PROFILE:`, `QWEN4EXP VERIFY PROFILE:` or
-// `QWEN4EXP PREFILL PROFILE:`.
+// `QWEN4EXP PREFILL PROFILE:`. The decode profile times the step after the prompt, and again
+// over a cache of 1500 keys, below the indexer budget, where the decode attention of the full
+// layer reads a cache of more than `DecodeAttentionKernel.fewestKeys` keys.
 //
 // The context sweep times the same step after a context of 2k, 8k, 32k and 64k tokens, on the
 // gathered QSA path and on the reference path of mlx-lm (`gathersSparseAttention`), and prints
@@ -89,6 +91,11 @@ struct Qwen4ExpDecodeProfileTests {
 
     /// The measurements; the median counts.
     private static let measurements = 5
+
+    /// The keys of each full-attention cache at the first timed step of the decode profile
+    /// below the indexer budget: past `DecodeAttentionKernel.fewestKeys`, and below the budget
+    /// of 2048 keys after the timed steps too.
+    private static let belowBudgetKeys = 1500
 
     /// The random seed of the weights and of the prompt.
     private static let seed: UInt64 = 2026_12_01
@@ -316,17 +323,36 @@ struct Qwen4ExpDecodeProfileTests {
         attentions.forEach { $0.gathersSparseAttention = true }
     }
 
-    @Test func greedyDecodeStep() throws {
-        let model = try Self.makeModel()
-        let times = try (0 ..< Self.measurements).map { _ in
-            try Self.decodeMilliseconds(model) / Double(Self.timedSteps)
+    /// Times ``measurements`` runs of ``timedSteps`` greedy decode steps after a context of
+    /// `context` tokens, and prints the median milliseconds of one step, after `label`.
+    ///
+    /// - Parameters:
+    ///   - label: The text after the prefix of the line, or nothing.
+    ///   - context: The random keys and values ``fillContext(_:cache:tokens:)`` appends after
+    ///     the prompt.
+    private static func profileGreedyDecodeStep(label: String, context: Int) throws {
+        let model = try makeModel()
+        let times = try (0 ..< measurements).map { _ in
+            try decodeMilliseconds(model, context: context) / Double(timedSteps)
         }.sorted()
         let median = times[times.count / 2]
         print(
-            "\(Self.prefix) \(String(format: "%.3f", median)) ms/token median, "
-                + "\(String(format: "%.1f", Self.millisecondsPerSecond / median)) tok/s, "
+            "\(prefix)\(label) \(String(format: "%.3f", median)) ms/token median, "
+                + "\(String(format: "%.1f", millisecondsPerSecond / median)) tok/s, "
                 + "runs \(times.map { String(format: "%.3f", $0) }.joined(separator: " "))")
         #expect(median > 0)
+    }
+
+    @Test func greedyDecodeStep() throws {
+        try Self.profileGreedyDecodeStep(label: "", context: 0)
+    }
+
+    /// The decode step over a cache of ``belowBudgetKeys`` keys: the prompt, the context and
+    /// the warm-up steps.
+    @Test func greedyDecodeStepBelowTheBudget() throws {
+        try Self.profileGreedyDecodeStep(
+            label: " \(Self.belowBudgetKeys) keys:",
+            context: Self.belowBudgetKeys - Self.promptTokens - Self.warmUpSteps)
     }
 
     /// The model state of an MTP verify that keeps the recurrent snapshots of an in-place

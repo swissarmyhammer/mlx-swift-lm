@@ -3,8 +3,9 @@
 // The router path loads Qwen3.8 as the Qwen 3.5 vision-language model. A
 // speculative verify of 3 to 8 tokens there must read its key cache through
 // ``VerifyAttentionKernel``, as it does in the text model: the decoder gives
-// each full-attention layer the causal mask mode, which the kernel reads, and
-// not a causal mask array, which only the SDPA of MLX reads.
+// each full-attention layer the causal mask mode, which the kernel reads as a
+// flag, and not a causal mask array, which the kernel reads only as a mask
+// input, one mask number for each key and token.
 //
 // The attention layer gives the kernel output bit for bit with the causal
 // mode, and stays inside the bfloat16 tolerance of the causal mask array it

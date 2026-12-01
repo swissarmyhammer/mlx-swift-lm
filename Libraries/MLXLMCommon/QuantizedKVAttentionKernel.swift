@@ -21,8 +21,9 @@
 //     SIMD groups read the packed key and value tiles and write them
 //     dequantized, in the dtype of the queries, to the threadgroup tiles that
 //     the SIMD-group matrices read. A decode step whose query heads do not
-//     fit the lanes of ``DecodeAttentionKernel``, as the 12 query heads of
-//     each KV head of qwen4_exp, takes this block pass for its one row.
+//     fit the lanes of ``DecodeAttentionKernel`` in 2 head groups, as the 12
+//     query heads of each KV head of qwen4_exp, takes this block pass for its
+//     one row.
 //  3. The combine pass of ``DecodeAttentionKernel`` for both.
 //
 // A call may also take a mask array, as the QSA indexer of qwen4_exp gives
@@ -298,188 +299,65 @@ package enum QuantizedKVAttentionKernel {
 
         """
 
-    /// The rows part of the masked decode block pass: the key mask reader of
-    /// the query heads of the head group of the SIMD group, over the one
-    /// query row.
-    private static let decodeMaskSource = """
-
-        auto keyMask = key_mask(mask, mask_strides, sequence, groupFirstHead, headsPerGroup, 0, 1);
-
-        """
-
-    /// The rows part of the masked verify block pass: the key mask reader of
-    /// the query heads and the token rows of the threadgroup.
-    private static let verifyMaskSource = """
-
-        auto keyMask = key_mask(
-            mask, mask_strides, sequence, kvHead * GQA + (place % headGroups) * THREADGROUP_HEADS,
-            THREADGROUP_HEADS, firstToken, min(TOKENS, queryCount - firstToken));
-
-        """
-
-    /// The mask forms of the block pass kernels.
-    private enum MaskForm {
-        /// A causal mask or no mask, which the kernel layout states.
-        case flag
-        /// A mask array, an input of the kernels.
-        case array
-
-        /// The names of the inputs of the block pass kernels: the queries,
-        /// the packed keys and values with their scales and biases, the mask
-        /// array of the form, the score factor and the keys of one block.
-        var inputNames: [String] {
-            let maskNames: [String] =
-                switch self {
-                case .flag: []
-                case .array: ["mask"]
-                }
-            return [
-                "queries", "keys", "keyScales", "keyBiases", "values", "valueScales",
-                "valueBiases",
-            ] + maskNames + ["scale", "blockKeys"]
-        }
-
-        /// The part of the kernel names that tells the form.
-        var namePart: String {
-            switch self {
-            case .flag: "quantized"
-            case .array: "quantized_masked"
-            }
-        }
-
-        /// The key mask reader of the decode block pass.
-        var decodeMaskSource: String {
-            switch self {
-            case .flag: AttentionKeyMask.unmaskedSource
-            case .array: QuantizedKVAttentionKernel.decodeMaskSource
-            }
-        }
-
-        /// The loop of the verify block pass: every tile of the block for a
-        /// causal mask or no mask, the tiles that hold a key the mask keeps
-        /// for a mask array.
-        var loopSource: String {
-            switch self {
-            case .flag: PrefillAttentionKernel.loopSource
-            case .array: PrefillAttentionKernel.windowedLoopSource
-            }
-        }
-
-        /// The key mask reader of the verify block pass.
-        var verifyMaskSource: String {
-            switch self {
-            case .flag: AttentionKeyMask.unmaskedSource
-            case .array: QuantizedKVAttentionKernel.verifyMaskSource
-            }
-        }
-
-        /// The block pass kernel of a decode step.
-        var decodeKernel: MLXFast.MLXFastKernel {
-            switch self {
-            case .flag: QuantizedKVAttentionKernel.decodeKernel
-            case .array: QuantizedKVAttentionKernel.maskedDecodeKernel
-            }
-        }
-
-        /// The block pass kernel of a verify.
-        var verifyKernel: MLXFast.MLXFastKernel {
-            switch self {
-            case .flag: QuantizedKVAttentionKernel.verifyKernel
-            case .array: QuantizedKVAttentionKernel.maskedVerifyKernel
-            }
-        }
-    }
-
-    /// The mask of one call, as the kernels read it.
-    private enum CallMask {
-        /// A causal mask, or no mask.
-        case flag(causal: Bool)
-        /// A mask array in the kernel layout.
-        case keys(AttentionKeyMask)
-
-        /// The mask of a call, or `nil` when the kernels do not read it.
-        ///
-        /// - Parameters:
-        ///   - mask: The mask of the call.
-        ///   - queries: The queries, shape `(batch, queryHeads, tokens, headDim)`.
-        ///   - keyCount: The number of cached keys.
-        init?(
-            _ mask: MLXFast.ScaledDotProductAttentionMaskMode, queries: MLXArray, keyCount: Int
-        ) {
-            if let causal = PrefillAttentionKernel.causalFlag(of: mask) {
-                self = .flag(causal: causal)
-                return
-            }
-            guard case .array(let array) = mask,
-                let keyMask = AttentionKeyMask(array, queries: queries, keyCount: keyCount)
-            else { return nil }
-            self = .keys(keyMask)
-        }
-
-        /// True for the causal mask of MLX.
-        var isCausal: Bool {
-            if case .flag(causal: true) = self { return true }
-            return false
-        }
-
-        /// The mask form of the kernels that read this mask.
-        var form: MaskForm {
-            switch self {
-            case .flag: .flag
-            case .keys: .array
-            }
-        }
-
-        /// The kernel inputs of the mask: the mask array, or none.
-        var arrays: [MLXArray] {
-            switch self {
-            case .flag: []
-            case .keys(let keyMask): [keyMask.array]
-            }
-        }
-    }
-
-    /// The names of the outputs of the block pass kernels, the block results
-    /// that the combine pass of ``DecodeAttentionKernel`` reads.
-    private static let outputNames = ["partials", "largestScores", "weightTotals"]
-
     /// The block pass kernel of a decode step with no mask array.
-    private static let decodeKernel = makeDecodeKernel(.flag)
+    private static let flagDecodeKernel = makeDecodeKernel(.flag)
 
     /// The block pass kernel of a decode step with a mask array.
     private static let maskedDecodeKernel = makeDecodeKernel(.array)
 
     /// The block pass kernel of a verify with a causal mask or no mask.
-    private static let verifyKernel = makeVerifyKernel(.flag)
+    private static let flagVerifyKernel = makeVerifyKernel(.flag)
 
     /// The block pass kernel of a verify with a mask array.
     private static let maskedVerifyKernel = makeVerifyKernel(.array)
 
+    /// The names of the inputs of a block pass kernel of one mask form: the
+    /// packed keys and values with their scales and biases in place of the
+    /// cache arrays of ``DecodeAttentionKernel/BlockPass``.
+    private static func inputNames(_ form: AttentionMaskForm) -> [String] {
+        DecodeAttentionKernel.BlockPass.inputNames(
+            cache: ["keys", "keyScales", "keyBiases", "values", "valueScales", "valueBiases"],
+            form: form)
+    }
+
     /// The block pass kernel of a decode step of one mask form. It reads the
     /// strides of each input, so a cache slice reaches it with no copy.
-    private static func makeDecodeKernel(_ form: MaskForm) -> MLXFast.MLXFastKernel {
+    private static func makeDecodeKernel(_ form: AttentionMaskForm) -> MLXFast.MLXFastKernel {
         MLXFast.metalKernel(
-            name: "\(form.namePart)_decode_attention_blocks",
-            inputNames: form.inputNames,
-            outputNames: outputNames,
-            source: DecodeAttentionKernel.blockSetupSource + laneRowsSource
-                + form.decodeMaskSource + DecodeAttentionKernel.blockSoftmaxSource,
+            name: "quantized_\(form.namePrefix)decode_attention_blocks",
+            inputNames: inputNames(form),
+            outputNames: DecodeAttentionKernel.BlockPass.outputNames,
+            source: DecodeAttentionKernel.blockPassSource(rows: laneRowsSource, form: form),
             header: decodeHeader,
             ensureRowContiguous: false)
     }
 
     /// The block pass kernel of a verify of one mask form. It reads the
     /// strides of each input, so a cache slice reaches it with no copy.
-    private static func makeVerifyKernel(_ form: MaskForm) -> MLXFast.MLXFastKernel {
+    private static func makeVerifyKernel(_ form: AttentionMaskForm) -> MLXFast.MLXFastKernel {
         MLXFast.metalKernel(
-            name: "\(form.namePart)_verify_attention_blocks",
-            inputNames: form.inputNames,
-            outputNames: outputNames,
-            source: PrefillAttentionKernel.layoutSource + tileRowsSource + form.verifyMaskSource
-                + PrefillAttentionKernel.querySource + VerifyAttentionKernel.blockRangeSource
-                + form.loopSource + VerifyAttentionKernel.resultSource,
+            name: "quantized_\(form.namePrefix)verify_attention_blocks",
+            inputNames: inputNames(form),
+            outputNames: DecodeAttentionKernel.BlockPass.outputNames,
+            source: VerifyAttentionKernel.blockPassSource(rows: tileRowsSource, form: form),
             header: verifyHeader,
             ensureRowContiguous: false)
+    }
+
+    /// The block pass kernel of a decode step of one mask form.
+    private static func decodeKernel(for form: AttentionMaskForm) -> MLXFast.MLXFastKernel {
+        switch form {
+        case .flag: flagDecodeKernel
+        case .array: maskedDecodeKernel
+        }
+    }
+
+    /// The block pass kernel of a verify of one mask form.
+    private static func verifyKernel(for form: AttentionMaskForm) -> MLXFast.MLXFastKernel {
+        switch form {
+        case .flag: flagVerifyKernel
+        case .array: maskedVerifyKernel
+        }
     }
 
     /// The packed numbers, the scales and the biases of the keys or of the
@@ -531,8 +409,8 @@ package enum QuantizedKVAttentionKernel {
     /// float dtype of the scales and the biases, and the call reads at least
     /// ``DecodeAttentionKernel/fewestKeys`` keys. A decode step of one query
     /// token takes no mask or a mask array, and its query heads fit the lanes
-    /// of ``DecodeAttentionKernel`` or make whole head groups of
-    /// ``PrefillAttentionKernel``. A verify of
+    /// of ``DecodeAttentionKernel`` in 2 head groups or make whole head groups
+    /// of ``PrefillAttentionKernel``. A verify of
     /// ``VerifyAttentionKernel/fewestQueries`` to
     /// ``VerifyAttentionKernel/mostQueries`` tokens takes a causal mask, no
     /// mask or a mask array, and its query heads make whole head groups of
@@ -557,7 +435,7 @@ package enum QuantizedKVAttentionKernel {
             let keyRows = AffineRows(keys), let valueRows = AffineRows(values),
             layoutHolds(queries: queries, keys: keyRows, values: valueRows),
             keyRows.count >= DecodeAttentionKernel.fewestKeys,
-            let callMask = CallMask(mask, queries: queries, keyCount: keyRows.count)
+            let callMask = AttentionCallMask(mask, queries: queries, keyCount: keyRows.count)
         else { return false }
         let queryHeads = queries.dim(HeadRowsAxis.head)
         let kvHeads = keyRows.words.dim(HeadRowsAxis.head)
@@ -573,15 +451,23 @@ package enum QuantizedKVAttentionKernel {
     }
 
     /// Tells if the decode block pass holds the query heads of a decode step
-    /// in the lanes of its SIMD groups.
+    /// in the lanes of its SIMD groups, in
+    /// ``DecodeAttentionKernel/fewestHeadGroups`` head groups.
+    ///
+    /// A head shape that needs more head groups, as the 12 query heads of
+    /// each KV head of qwen4_exp, keeps the verify block pass for its one
+    /// row: a decode block pass of more head groups dequantizes each packed
+    /// row in more SIMD groups, while the loaders of the verify block pass
+    /// dequantize each row once for every query head of the threadgroup.
     ///
     /// - Parameters:
     ///   - queryHeads: The number of query heads.
     ///   - kvHeads: The number of KV heads.
     /// - Returns: True when the decode block pass reads the step.
     private static func decodeLanesFit(queryHeads: Int, kvHeads: Int) -> Bool {
-        DecodeAttentionKernel.headShapeFits(
+        DecodeAttentionKernel.headGroups(
             queryHeads: queryHeads, kvHeads: kvHeads, headDim: PrefillAttentionKernel.headWidth)
+            == DecodeAttentionKernel.fewestHeadGroups
     }
 
     /// Tells if the shapes and the dtypes of a call hold the layout of the
@@ -621,7 +507,7 @@ package enum QuantizedKVAttentionKernel {
                 queries: queries, keys: keys, values: values, mask: mask, groupSize: groupSize,
                 bits: bits, mode: .affine),
             let keyRows = AffineRows(keys), let valueRows = AffineRows(values),
-            let callMask = CallMask(mask, queries: queries, keyCount: keyRows.count)
+            let callMask = AttentionCallMask(mask, queries: queries, keyCount: keyRows.count)
         else {
             preconditionFailure(
                 "the quantized attention kernels cannot read queries \(queries.shape) "
@@ -634,12 +520,12 @@ package enum QuantizedKVAttentionKernel {
         else {
             return DecodeAttentionKernel.combine(
                 VerifyAttentionKernel.blockResults(
-                    callMask.form.verifyKernel, queries: queries, keys: keyRows.words,
+                    verifyKernel(for: callMask.form), queries: queries, keys: keyRows.words,
                     cache: cache, scale: scale, causal: callMask.isCausal, blocks: nil),
                 like: queries)
         }
         return DecodeAttentionKernel.blockAttention(
-            callMask.form.decodeKernel, cache: cache, queries: queries, kvHeads: kvHeads,
+            decodeKernel(for: callMask.form), cache: cache, queries: queries, kvHeads: kvHeads,
             keyCount: keyRows.count, scale: scale)
     }
 

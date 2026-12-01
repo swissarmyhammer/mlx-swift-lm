@@ -6,13 +6,20 @@
 // The SDPA of MLX gives one SIMD group to each query head, thus each SIMD
 // group of a threadgroup reads the same key and value rows again. At a 32k
 // context it reads the cache of the Qwen3.8 shape (24 query heads, 4 KV heads,
-// head width 256) at about 465 GB/s. These kernels give each SIMD group its
-// own key rows and half of the query heads of one KV head, so two SIMD groups
-// share each row. They read the same cache at about 600 GB/s.
+// head width 256) at about 465 GB/s. These kernels give each SIMD group one
+// head group of the query heads of one KV head, and the SIMD groups of the
+// other head groups read the same key rows. The Qwen3.8 shape makes 2 head
+// groups of 3 heads, so two SIMD groups share each row, and each SIMD group
+// reads its own key rows: the kernels read its cache at about 600 GB/s. The 12
+// query heads of each KV head of qwen4_exp make 4 head groups of 3 heads, so
+// the four SIMD groups of a threadgroup share each row.
 //
 //  1. The block pass. Each threadgroup reads one block of the keys of one KV
 //     head and gives, for each query head of that KV head, the largest score,
 //     the sum of the weights, and the weighted sum of the values, in float32.
+//     A call with a mask array, as the QSA indexer of qwen4_exp gives one past
+//     its budget (``AttentionKeyMask``), takes the block pass that reads the
+//     mask and skips the rows of each key that no head of a head group keeps.
 //  2. The combine pass. Each threadgroup reads the blocks of one query head
 //     and gives the attention output.
 
@@ -30,13 +37,25 @@ package enum DecodeAttentionKernel {
     /// MLX is faster, because it reads the keys in one pass.
     static let fewestKeys = 1024
 
-    /// The number of groups the query heads of one KV head make. Each SIMD
-    /// group holds one group of heads, and the SIMD groups of the other
-    /// groups read the same key rows.
-    private static let headGroups = 2
-
     /// The number of SIMD groups of one threadgroup of the block pass.
     private static let blockSimdGroups = 4
+
+    /// The fewest groups the query heads of one KV head make: two SIMD
+    /// groups share each key row, and each key stream of a threadgroup reads
+    /// its own rows. The Qwen3.8 shape takes this count. The decode block
+    /// pass of ``QuantizedKVAttentionKernel`` reads only this count.
+    static let fewestHeadGroups = 2
+
+    /// The most groups the query heads of one KV head make: one for each
+    /// SIMD group of a threadgroup, which then reads each key row in every
+    /// SIMD group.
+    private static let mostHeadGroups = blockSimdGroups
+
+    /// The head group counts a call picks from, fewest first. Each SIMD
+    /// group holds one group of heads, and the SIMD groups of the other
+    /// groups read the same key rows. Each count divides
+    /// ``blockSimdGroups``.
+    private static let headGroupChoices = [fewestHeadGroups, mostHeadGroups]
 
     /// The number of SIMD groups of one threadgroup of the combine pass.
     private static let combineSimdGroups = 8
@@ -66,8 +85,9 @@ package enum DecodeAttentionKernel {
     ///
     /// The upper-case constants are the layout constants of this type and
     /// the ``HeadRowsAxis`` axes, written once here so that a kernel call
-    /// names only the template arguments that change with the shape. A short
-    /// call list keeps the graph build of a decode step cheap.
+    /// names only the template arguments that change with the shape, the
+    /// head group count `HEAD_GROUPS` among them. A short call list keeps the
+    /// graph build of a decode step cheap.
     ///
     /// `lowestScore` stands below every real score. `UNROLL_FULL` unrolls a
     /// loop with a count the compiler knows. Each loop that indexes the
@@ -89,7 +109,6 @@ package enum DecodeAttentionKernel {
     /// header ends in a line break. ``QuantizedKVAttentionKernel`` shares it.
     static let header =
         metalSimdWidthDeclaration + """
-            constexpr constant int HEAD_GROUPS = \(headGroups);
             constexpr constant int BLOCK_SIMD_GROUPS = \(blockSimdGroups);
             constexpr constant int COMBINE_SIMD_GROUPS = \(combineSimdGroups);
             constexpr constant int SEQUENCE_AXIS = \(HeadRowsAxis.batch);
@@ -168,16 +187,22 @@ package enum DecodeAttentionKernel {
     /// The first part of the block pass, which ``QuantizedKVAttentionKernel``
     /// shares: the threadgroup layout and the place of this lane.
     ///
-    /// SIMD group `g` holds the query heads of group `g % HEAD_GROUPS` and
-    /// reads key `first + g / HEAD_GROUPS` of the block, then each key
+    /// The template argument `HEAD_GROUPS` is the head group count of the
+    /// call (``headGroups(queryHeads:kvHeads:headDim:)``). SIMD group `g`
+    /// holds the query heads of group `g % HEAD_GROUPS` and reads key
+    /// `first + g / HEAD_GROUPS` of the block, then each key
     /// `BLOCK_SIMD_GROUPS / HEAD_GROUPS` rows further. One lane holds
     /// `DIM / SIMD_WIDTH` neighbouring numbers of each head, from number
     /// `laneFirstNumber`.
     ///
     /// A rows part follows it, which sets the readers `keyRows` and
-    /// `valueRows` of the KV head of the threadgroup and the key mask reader
-    /// `keyMask` of the heads of its head group, then ``blockSoftmaxSource``.
+    /// `valueRows` of the KV head of the threadgroup, then a key mask part,
+    /// which sets the key mask reader `keyMask` of the heads of its head
+    /// group, then ``blockSoftmaxSource``; see
+    /// ``blockPassSource(rows:form:)``.
     static let blockSetupSource = """
+        static_assert(BLOCK_SIMD_GROUPS % HEAD_GROUPS == 0 && GQA % HEAD_GROUPS == 0,
+            "whole head groups for the SIMD groups and for the query heads of each KV head");
         constexpr int numbersPerLane = DIM / SIMD_WIDTH;
         constexpr int headsPerGroup = GQA / HEAD_GROUPS;
         constexpr int keyStreams = BLOCK_SIMD_GROUPS / HEAD_GROUPS;
@@ -203,8 +228,7 @@ package enum DecodeAttentionKernel {
 
         """
 
-    /// The rows part of the block pass: readers of the plain keys and values,
-    /// and a key mask reader that keeps every key.
+    /// The rows part of the block pass: readers of the plain keys and values.
     private static let laneRowsSource = """
 
         LaneRows<T> keyRows = {
@@ -216,7 +240,29 @@ package enum DecodeAttentionKernel {
                 + laneFirstNumber * values_strides[WIDTH_AXIS],
             values_strides[ROW_AXIS], values_strides[WIDTH_AXIS]};
 
-        """ + AttentionKeyMask.unmaskedSource
+        """
+
+    /// The key mask part of a block pass with a mask array: the key mask
+    /// reader of the query heads of the head group of the SIMD group, over
+    /// the one query row.
+    private static let keyMaskSource = """
+
+        auto keyMask = key_mask(mask, mask_strides, sequence, groupFirstHead, headsPerGroup, 0, 1);
+
+        """
+
+    /// The source of a block pass of one mask form, which
+    /// ``QuantizedKVAttentionKernel`` shares: ``blockSetupSource``, a rows
+    /// part, the key mask part of the form, and ``blockSoftmaxSource``.
+    ///
+    /// - Parameters:
+    ///   - rows: The rows part, which sets `keyRows` and `valueRows`.
+    ///   - form: The mask form of the kernel. A kernel of the ``AttentionMaskForm/array``
+    ///     form reads its mask array from the input `mask`.
+    /// - Returns: The kernel source.
+    static func blockPassSource(rows: String, form: AttentionMaskForm) -> String {
+        blockSetupSource + rows + form.keyMaskSource(keyMaskSource) + blockSoftmaxSource
+    }
 
     /// The last part of the block pass, which ``QuantizedKVAttentionKernel``
     /// shares: the online softmax of the query heads over the rows of
@@ -345,15 +391,32 @@ package enum DecodeAttentionKernel {
         }
         """
 
-    /// The block pass kernel. It reads the strides of the queries, the keys
-    /// and the values, so a cache slice reaches it with no copy.
-    private static let blockKernel = MLXFast.metalKernel(
-        name: "decode_attention_blocks",
-        inputNames: ["queries", "keys", "values", "scale", "blockKeys"],
-        outputNames: ["partials", "largestScores", "weightTotals"],
-        source: blockSetupSource + laneRowsSource + blockSoftmaxSource,
-        header: header,
-        ensureRowContiguous: false)
+    /// The block pass kernel of a call with no mask, the flag form.
+    private static let flagBlockKernel = makeBlockKernel(.flag)
+
+    /// The block pass kernel of a call with a mask array.
+    private static let maskedBlockKernel = makeBlockKernel(.array)
+
+    /// The block pass kernel of one mask form. It reads the strides of the
+    /// queries, the keys, the values and the mask, so a cache slice and a
+    /// broadcast mask reach it with no copy.
+    private static func makeBlockKernel(_ form: AttentionMaskForm) -> MLXFast.MLXFastKernel {
+        MLXFast.metalKernel(
+            name: "\(form.namePrefix)decode_attention_blocks",
+            inputNames: BlockPass.inputNames(cache: ["keys", "values"], form: form),
+            outputNames: BlockPass.outputNames,
+            source: blockPassSource(rows: laneRowsSource, form: form),
+            header: header,
+            ensureRowContiguous: false)
+    }
+
+    /// The block pass kernel of one mask form.
+    private static func blockKernel(for form: AttentionMaskForm) -> MLXFast.MLXFastKernel {
+        switch form {
+        case .flag: flagBlockKernel
+        case .array: maskedBlockKernel
+        }
+    }
 
     /// The combine pass kernel.
     private static let combineKernel = MLXFast.metalKernel(
@@ -407,9 +470,25 @@ package enum DecodeAttentionKernel {
     /// verify and the quantized block passes share. Each caller keeps its own
     /// kernel dispatch and grid.
     struct BlockPass {
+        /// The names of the block results in each block pass kernel: the
+        /// weighted values, the largest scores and the weight sums.
+        static let outputNames = ["partials", "largestScores", "weightTotals"]
+
         /// The dtype of each block result: the weighted values, the largest
         /// scores and the weight sums.
         static let outputDTypes: [DType] = [.float32, .float32, .float32]
+
+        /// The names of the inputs of a block pass kernel of one mask form,
+        /// in the order of ``inputs``.
+        ///
+        /// - Parameters:
+        ///   - cache: The names of the arrays the rows part reads.
+        ///   - form: The mask form of the kernel.
+        /// - Returns: The queries, the cache arrays, the mask inputs of the
+        ///   form, the score factor and the keys of one block.
+        static func inputNames(cache: [String], form: AttentionMaskForm) -> [String] {
+            ["queries"] + cache + form.inputNames + ["scale", "blockKeys"]
+        }
 
         /// The kernel inputs: the queries, the arrays of the cache, the score
         /// factor and the keys of each block but the last.
@@ -470,10 +549,32 @@ package enum DecodeAttentionKernel {
             headDim: queries.dim(HeadRowsAxis.width))
     }
 
+    /// Tells if the kernels run one attention call with a mask: the kernels
+    /// run the call (``canRun(queries:keys:values:)``), and the mask is no
+    /// mask or a mask array that ``AttentionKeyMask`` reads. A causal mask
+    /// keeps the SDPA of MLX.
+    ///
+    /// - Parameters:
+    ///   - queries: The queries, shape `(batch, queryHeads, tokens, headDim)`.
+    ///   - keys: The cached keys, shape `(batch, kvHeads, keys, headDim)`.
+    ///   - values: The cached values, of the shape of `keys`.
+    ///   - mask: The mask of the call.
+    /// - Returns: True when the kernels run the call.
+    static func canRun(
+        queries: MLXArray, keys: MLXArray, values: MLXArray,
+        mask: MLXFast.ScaledDotProductAttentionMaskMode
+    ) -> Bool {
+        guard canRun(queries: queries, keys: keys, values: values),
+            let callMask = AttentionCallMask(
+                mask, queries: queries, keyCount: keys.dim(HeadRowsAxis.row))
+        else { return false }
+        return !callMask.isCausal
+    }
+
     /// Tells if one SIMD group holds the queries of one head group in
-    /// registers: the query heads make an even number for each KV head, and
-    /// the lanes share the head width evenly. ``QuantizedKVAttentionKernel``
-    /// shares the rule.
+    /// registers for some head group count
+    /// (``headGroups(queryHeads:kvHeads:headDim:)``).
+    /// ``QuantizedKVAttentionKernel`` shares the rule.
     ///
     /// - Parameters:
     ///   - queryHeads: The number of query heads.
@@ -481,12 +582,33 @@ package enum DecodeAttentionKernel {
     ///   - headDim: The width of one head.
     /// - Returns: True when the registers of one lane hold the queries.
     static func headShapeFits(queryHeads: Int, kvHeads: Int, headDim: Int) -> Bool {
+        headGroups(queryHeads: queryHeads, kvHeads: kvHeads, headDim: headDim) != nil
+    }
+
+    /// The number of groups the query heads of one KV head make in the block
+    /// pass: the fewest of ``headGroupChoices`` that splits them evenly, and
+    /// whose heads of one group times the numbers of one head that one lane
+    /// reads fit ``mostQueryNumbersPerLane``. The lanes share the head width
+    /// evenly.
+    ///
+    /// The Qwen3.8 shape (6 query heads of 256 for each KV head) makes 2
+    /// groups, and qwen4_exp (12 query heads of 256 for each KV head) makes
+    /// 4, each of 3 heads of 8 numbers for each lane.
+    ///
+    /// - Parameters:
+    ///   - queryHeads: The number of query heads.
+    ///   - kvHeads: The number of KV heads.
+    ///   - headDim: The width of one head.
+    /// - Returns: The head group count, or `nil` when no count fits.
+    static func headGroups(queryHeads: Int, kvHeads: Int, headDim: Int) -> Int? {
         guard kvHeads > 0, queryHeads % kvHeads == 0, headDim % metalSimdWidth == 0 else {
-            return false
+            return nil
         }
         let group = queryHeads / kvHeads
-        guard group % headGroups == 0 else { return false }
-        return (group / headGroups) * (headDim / metalSimdWidth) <= mostQueryNumbersPerLane
+        let numbersPerHead = headDim / metalSimdWidth
+        return headGroupChoices.first { groups in
+            group % groups == 0 && (group / groups) * numbersPerHead <= mostQueryNumbersPerLane
+        }
     }
 
     /// The attention output of one query token over every cached key, with
@@ -503,25 +625,49 @@ package enum DecodeAttentionKernel {
     static func attention(
         queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float
     ) -> MLXArray {
-        precondition(
-            canRun(queries: queries, keys: keys, values: values),
-            "the decode attention kernel cannot read queries \(queries.shape) "
-                + "over keys \(keys.shape)")
+        attention(queries: queries, keys: keys, values: values, scale: scale, mask: .none)
+    }
+
+    /// The attention output of one query token over the cached keys that a
+    /// mask keeps.
+    ///
+    /// - Parameters:
+    ///   - queries: The queries, shape `(batch, queryHeads, 1, headDim)`.
+    ///   - keys: The cached keys, shape `(batch, kvHeads, keys, headDim)`. A
+    ///     slice of a larger cache buffer reaches the kernel with no copy.
+    ///   - values: The cached values, of the shape of `keys`.
+    ///   - scale: The factor each score takes before the softmax.
+    ///   - mask: No mask, or a mask array that ``AttentionKeyMask`` reads.
+    /// - Returns: The attention output, of the shape and the dtype of
+    ///   `queries`.
+    static func attention(
+        queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float,
+        mask: MLXFast.ScaledDotProductAttentionMaskMode
+    ) -> MLXArray {
+        let keyCount = keys.dim(HeadRowsAxis.row)
+        guard canRun(queries: queries, keys: keys, values: values, mask: mask),
+            let callMask = AttentionCallMask(mask, queries: queries, keyCount: keyCount)
+        else {
+            preconditionFailure(
+                "the decode attention kernel cannot read queries \(queries.shape) "
+                    + "over keys \(keys.shape)")
+        }
         return blockAttention(
-            blockKernel, cache: [keys, values], queries: queries,
-            kvHeads: keys.dim(HeadRowsAxis.head), keyCount: keys.dim(HeadRowsAxis.row),
+            blockKernel(for: callMask.form), cache: [keys, values] + callMask.arrays,
+            queries: queries, kvHeads: keys.dim(HeadRowsAxis.head), keyCount: keyCount,
             scale: scale)
     }
 
-    /// The block pass of a kernel built from ``blockSetupSource``, a rows
-    /// part and ``blockSoftmaxSource``, then the combine pass, which
-    /// ``QuantizedKVAttentionKernel`` shares.
+    /// The block pass of a kernel built by ``blockPassSource(rows:form:)``,
+    /// then the combine pass, which ``QuantizedKVAttentionKernel`` shares.
+    /// The block pass takes the head group count of the head shape
+    /// (``headGroups(queryHeads:kvHeads:headDim:)``).
     ///
     /// - Parameters:
     ///   - kernel: The block pass kernel. Its inputs are the queries, the
     ///     arrays of `cache`, the score factor and the keys of one block.
-    ///   - cache: The arrays the rows part reads, in the order of the kernel
-    ///     inputs.
+    ///   - cache: The arrays the rows part and the key mask part read, in
+    ///     the order of the kernel inputs.
     ///   - queries: The queries, shape `(batch, queryHeads, 1, headDim)`.
     ///   - kvHeads: The number of KV heads of the cache.
     ///   - keyCount: The number of cached keys.
@@ -532,6 +678,14 @@ package enum DecodeAttentionKernel {
         _ kernel: MLXFast.MLXFastKernel, cache: [MLXArray], queries: MLXArray, kvHeads: Int,
         keyCount: Int, scale: Float
     ) -> MLXArray {
+        let queryHeads = queries.dim(HeadRowsAxis.head)
+        let headDim = queries.dim(HeadRowsAxis.width)
+        guard let groups = headGroups(queryHeads: queryHeads, kvHeads: kvHeads, headDim: headDim)
+        else {
+            preconditionFailure(
+                "the decode block pass cannot hold \(queryHeads) query heads of \(headDim) "
+                    + "over \(kvHeads) KV heads")
+        }
         let blocks = blockCount(keys: keyCount)
         let pass = BlockPass(
             queries: queries, cache: cache, scale: scale, keyCount: keyCount, blocks: blocks)
@@ -539,8 +693,8 @@ package enum DecodeAttentionKernel {
         let results = kernel(
             pass.inputs,
             template: [
-                ("T", queries.dtype), ("DIM", queries.dim(HeadRowsAxis.width)),
-                ("GQA", queries.dim(HeadRowsAxis.head) / kvHeads),
+                ("T", queries.dtype), ("DIM", headDim), ("GQA", queryHeads / kvHeads),
+                ("HEAD_GROUPS", groups),
             ],
             grid: (blockThreads, queries.dim(HeadRowsAxis.batch) * kvHeads, blocks),
             threadGroup: (blockThreads, 1, 1),
@@ -573,7 +727,8 @@ package enum DecodeAttentionKernel {
     }
 
     /// The scaled dot-product attention of a call: the kernels when they run
-    /// the call and it has no mask, else the SDPA of MLX.
+    /// the call with its mask, no mask or a mask array
+    /// (``canRun(queries:keys:values:mask:)``), else the SDPA of MLX.
     ///
     /// - Parameters:
     ///   - queries: The queries, shape `(batch, queryHeads, tokens, headDim)`.
@@ -587,10 +742,10 @@ package enum DecodeAttentionKernel {
         queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float,
         mask: MLXFast.ScaledDotProductAttentionMaskMode
     ) -> MLXArray {
-        guard case .none = mask, canRun(queries: queries, keys: keys, values: values) else {
+        guard canRun(queries: queries, keys: keys, values: values, mask: mask) else {
             return MLXFast.scaledDotProductAttention(
                 queries: queries, keys: keys, values: values, scale: scale, mask: mask)
         }
-        return attention(queries: queries, keys: keys, values: values, scale: scale)
+        return attention(queries: queries, keys: keys, values: values, scale: scale, mask: mask)
     }
 }
