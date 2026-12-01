@@ -116,6 +116,24 @@ struct Qwen4ExpSanitizeTests {
         #expect(prepared.weights["\(Self.ngramTables).0.weight"] != nil)
     }
 
+    @Test("a gap in the n-gram shard numbers throws instead of building short tables")
+    func rejectsAGapInTheShardNumbers() throws {
+        let model = Qwen4ExpModel(try Qwen4ExpTinyFixture.configuration())
+        var raw = try Qwen4ExpTinyFixture.rawCheckpoint()
+        let last = Self.tinyShardCount - 1
+        let lastShard = raw.weights.keys.filter { $0.contains(".shards.\(last).") }
+        try #require(!lastShard.isEmpty)
+        for key in lastShard {
+            let renamed = key.replacingOccurrences(
+                of: ".shards.\(last).", with: ".shards.\(last + 1).")
+            raw.weights[renamed] = raw.weights.removeValue(forKey: key)
+        }
+
+        #expect(throws: Qwen4ExpCheckpointError.self) {
+            try model.prepareCheckpoint(raw)
+        }
+    }
+
     @Test(
         "n-gram shards that split_ngram_parts does not state throw, as a split would misplace them")
     func rejectsAnotherShardCount() throws {

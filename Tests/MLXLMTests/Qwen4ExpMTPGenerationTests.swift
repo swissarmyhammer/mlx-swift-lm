@@ -103,8 +103,5 @@ struct Qwen4ExpMTPGenerationTests {
 
         #expect(iterator.passthroughReason == nil)
         #expect(iterator.proposedCount > 0)
-        print(
-            "qwen4_exp tiny MTP acceptance: \(iterator.acceptedCount)/\(iterator.proposedCount)"
-                + " drafts, block \(Self.blockSize)")
     }
 }

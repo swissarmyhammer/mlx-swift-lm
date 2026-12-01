@@ -185,6 +185,8 @@ EOF
     local status=0
     wait "$rank0" || status=$?
     wait "$rank1" || status=$?
+    # Kills the watchdog's sleep first: it would hold stdout open, and a `| tee` would wait for it.
+    pkill -P "$watchdog" sleep 2> /dev/null || true
     kill "$watchdog" 2> /dev/null || true
     # Reaps the watchdog without the shell's report of the job it killed.
     wait "$watchdog" 2> /dev/null || true

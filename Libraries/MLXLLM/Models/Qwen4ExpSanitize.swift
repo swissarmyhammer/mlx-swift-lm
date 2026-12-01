@@ -197,8 +197,12 @@ extension Qwen4ExpCheckpoint {
                 statedCount: shardCount)
             let sizes = hasher.headVocabularySizes
             for part in tableParts where weights["\(shardPrefix)0.\(part)"] != nil {
-                let shards = (0 ..< count).compactMap {
-                    weights.removeValue(forKey: "\(shardPrefix)\($0).\(part)")
+                let shards = try (0 ..< count).map { shard in
+                    let shardKey = "\(shardPrefix)\(shard).\(part)"
+                    guard let table = weights.removeValue(forKey: shardKey) else {
+                        throw Qwen4ExpCheckpointError.ngramShardMissing(key: shardKey)
+                    }
+                    return table
                 }
                 for (head, table) in splitRows(shards, sizes: sizes).enumerated() {
                     weights["\(tables)\(head).\(part)"] = table

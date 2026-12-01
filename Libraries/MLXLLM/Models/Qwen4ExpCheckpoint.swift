@@ -60,6 +60,10 @@ public enum Qwen4ExpCheckpointError: Error, Equatable, LocalizedError {
     case ngramShardLayoutMismatch(
         key: String, stated: Qwen4ExpNGramShardLayout, checkpoint: Qwen4ExpNGramShardLayout)
 
+    /// The n-gram shards of a table skip a number: the shards before and after it would build
+    /// tables shorter than the checkpoint's.
+    case ngramShardMissing(key: String)
+
     /// A description that names the constant and both values, or the tensor.
     public var errorDescription: String? {
         switch self {
@@ -71,6 +75,8 @@ public enum Qwen4ExpCheckpointError: Error, Equatable, LocalizedError {
             "\(constant.rawValue): the n-gram hash constants rebuilt from the config do not "
                 + "match the checkpoint (\(rebuilt) vs \(checkpoint)); check `seed` and the "
                 + "hash parameters"
+        case .ngramShardMissing(let key):
+            "\(key): an n-gram shard is missing, so the shard numbers have a gap"
         case .noPLELayer(let key):
             "\(key): an n-gram tensor of a layer that `ple_layer_ids` does not name"
         }
