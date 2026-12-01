@@ -52,21 +52,6 @@ import MLXNN
 /// bits of those two MLX operations.
 package struct ResidualRMSNormKernel {
 
-    /// The numbers one thread of the MLX RMS norm reads in one pass
-    /// (`RMS_N_READS`).
-    private static let numbersPerThread = 4
-
-    /// The widest row the MLX RMS norm reads in one pass of its threads
-    /// (`RMS_LOOPED_LIMIT`); a wider row takes its looped kernel.
-    private static let widestSinglePassRow = 4096
-
-    /// The threads of one threadgroup of the looped MLX RMS norm: the most
-    /// threads its pipeline takes in one threadgroup on an Apple GPU.
-    private static let loopedThreads = 1024
-
-    /// The dtypes the kernel reads.
-    private static let floatTypes: [DType] = [.float32, .float16, .bfloat16]
-
     /// The index of the sum among the outputs of the kernel.
     private static let sumOutput = 0
 
@@ -78,14 +63,10 @@ package struct ResidualRMSNormKernel {
         constexpr int passWidth = THREADS * perThread;
         constexpr int passes = (WIDTH + passWidth - 1) / passWidth;
 
-        threadgroup float simdSums[SIMD_WIDTH];
-        threadgroup float rowInverse[1];
-
         uint threadIndex = thread_position_in_threadgroup.x;
         uint simdLane = thread_index_in_simdgroup;
         uint simdGroup = simdgroup_index_in_threadgroup;
         size_t rowStart = size_t(threadgroup_position_in_grid.y) * WIDTH;
-        float eps = as_type<float>(EPS_BITS);
 
         T rowSums[passes][perThread];
         float squares = 0;
@@ -101,36 +82,20 @@ package struct ResidualRMSNormKernel {
                 }
             }
         }
-        squares = simd_sum(squares);
-        if (simdGroup == 0) {
-            simdSums[simdLane] = 0;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (simdLane == 0) {
-            simdSums[simdGroup] = squares;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (simdGroup == 0) {
-            float total = simd_sum(simdSums[simdLane]);
-            if (simdLane == 0) {
-                rowInverse[0] = metal::precise::rsqrt(total * (1.0f / WIDTH) + eps);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        """ + RMSNormRowKernel.inverseSource + """
 
-        float inverse = rowInverse[0];
-        for (int p = 0; p < passes; p++) {
-            for (int i = 0; i < perThread; i++) {
-                int d = p * passWidth + int(threadIndex) * perThread + i;
-                if (d < WIDTH) {
-                    float x = static_cast<float>(rowSums[p][i]);
-                    normed[rowStart + d] = LOOPED_ROW && metal::is_same_v<T, float>
-                        ? static_cast<T>(x * (static_cast<float>(weight[d]) * inverse))
-                        : weight[d] * static_cast<T>(x * inverse);
+            for (int p = 0; p < passes; p++) {
+                for (int i = 0; i < perThread; i++) {
+                    int d = p * passWidth + int(threadIndex) * perThread + i;
+                    if (d < WIDTH) {
+                        float x = static_cast<float>(rowSums[p][i]);
+                        normed[rowStart + d] = LOOPED_ROW && metal::is_same_v<T, float>
+                            ? static_cast<T>(x * (static_cast<float>(weight[d]) * inverse))
+                            : weight[d] * static_cast<T>(x * inverse);
+                    }
                 }
             }
-        }
-        """
+            """
 
     /// The numbers of one row.
     private let width: Int
@@ -151,34 +116,12 @@ package struct ResidualRMSNormKernel {
     package init?(width: Int, eps: Float) {
         guard width > 0 else { return nil }
         self.width = width
-        self.threads = Self.threads(width: width)
-        let counts: KeyValuePairs = [
-            "PER_THREAD": Self.numbersPerThread, "WIDTH": width, "THREADS": threads,
-            "LOOPED_ROW": width > Self.widestSinglePassRow ? 1 : 0,
-        ]
-        let header =
-            counts.map { "constexpr constant int \($0.key) = \($0.value);\n" }
-            + ["constexpr constant uint EPS_BITS = \(eps.bitPattern)u;\n"]
-        // MLX keeps one library for each kernel name, thus the name holds
-        // every constant of the header.
-        let name =
-            (["residual_rms_norm"] + counts.map { "\($0.value)" } + ["\(eps.bitPattern)"])
-            .joined(separator: "_")
+        self.threads = RMSNormRowKernel.threads(width: width)
         self.kernel = MLXFast.metalKernel(
-            name: name, inputNames: ["residual", "addend", "weight"],
+            name: RMSNormRowKernel.name("residual_rms_norm", width: width, eps: eps),
+            inputNames: ["residual", "addend", "weight"],
             outputNames: ["sum", "normed"], source: Self.source,
-            header: metalSimdWidthDeclaration + header.joined())
-    }
-
-    /// The threads the MLX RMS norm dispatches for one row of `width`
-    /// numbers: the fewest whole SIMD groups that hold a thread for each
-    /// ``numbersPerThread`` numbers, or ``loopedThreads`` for a row wider
-    /// than ``widestSinglePassRow``.
-    private static func threads(width: Int) -> Int {
-        guard width <= widestSinglePassRow else { return loopedThreads }
-        let threadsNeeded = (width + numbersPerThread - 1) / numbersPerThread
-        let simdGroups = (threadsNeeded + metalSimdWidth - 1) / metalSimdWidth
-        return simdGroups * metalSimdWidth
+            header: RMSNormRowKernel.header(width: width, eps: eps))
     }
 
     /// The sum of `residual` and `addend` and its RMS norm, with the bits of
@@ -198,7 +141,7 @@ package struct ResidualRMSNormKernel {
         residual: MLXArray, addend: MLXArray, weight: MLXArray
     ) -> (sum: MLXArray, normed: MLXArray)? {
         let dtype = residual.dtype
-        guard Device.defaultDevice().deviceType == .gpu, Self.floatTypes.contains(dtype),
+        guard RMSNormRowKernel.runs(dtype),
             residual.ndim > 0, residual.shape == addend.shape, residual.shape.last == width,
             weight.shape == [width],
             [addend, weight].allSatisfy({ $0.dtype == dtype })
@@ -212,6 +155,117 @@ package struct ResidualRMSNormKernel {
             outputShapes: [residual.shape, residual.shape],
             outputDTypes: [dtype, dtype])
         return (results[Self.sumOutput], results[Self.normedOutput])
+    }
+}
+
+/// The thread layout and the reduction of the MLX RMS norm of one row, which
+/// a kernel that norms the rows it writes shares to give the bits of
+/// `MLXFast.rmsNorm`; see the notes at the head of this file.
+package enum RMSNormRowKernel {
+
+    /// The numbers one thread of the MLX RMS norm reads in one pass
+    /// (`RMS_N_READS`).
+    private static let numbersPerThread = 4
+
+    /// The widest row the MLX RMS norm reads in one pass of its threads
+    /// (`RMS_LOOPED_LIMIT`); a wider row takes its looped kernel.
+    private static let widestSinglePassRow = 4096
+
+    /// The threads of one threadgroup of the looped MLX RMS norm: the most
+    /// threads its pipeline takes in one threadgroup on an Apple GPU.
+    private static let loopedThreads = 1024
+
+    /// The dtypes the kernels read.
+    private static let floatTypes: [DType] = [.float32, .float16, .bfloat16]
+
+    /// The Metal source that turns the sum of squares of each thread,
+    /// `squares`, into the inverse RMS of the row, `inverse`, as the MLX RMS
+    /// norm does: a `simd_sum` over each SIMD group, a second `simd_sum` over
+    /// the sums of the SIMD groups, and `precise::rsqrt(sum * (1 / width) +
+    /// eps)`. It reads `simdLane` and `simdGroup`, and every thread of the
+    /// threadgroup runs it.
+    package static let inverseSource = """
+
+        threadgroup float simdSums[SIMD_WIDTH];
+        threadgroup float rowInverse[1];
+        float eps = as_type<float>(EPS_BITS);
+        squares = simd_sum(squares);
+        if (simdGroup == 0) {
+            simdSums[simdLane] = 0;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simdLane == 0) {
+            simdSums[simdGroup] = squares;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simdGroup == 0) {
+            float total = simd_sum(simdSums[simdLane]);
+            if (simdLane == 0) {
+                rowInverse[0] = metal::precise::rsqrt(total * (1.0f / WIDTH) + eps);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inverse = rowInverse[0];
+        """
+
+    /// The threads the MLX RMS norm dispatches for one row of `width`
+    /// numbers: the fewest whole SIMD groups that hold a thread for each
+    /// ``numbersPerThread`` numbers, or ``loopedThreads`` for a row wider
+    /// than ``widestSinglePassRow``.
+    ///
+    /// - Parameter width: The numbers of one row.
+    /// - Returns: The threads of one threadgroup.
+    package static func threads(width: Int) -> Int {
+        guard width <= widestSinglePassRow else { return loopedThreads }
+        let threadsNeeded = (width + numbersPerThread - 1) / numbersPerThread
+        let simdGroups = (threadsNeeded + metalSimdWidth - 1) / metalSimdWidth
+        return simdGroups * metalSimdWidth
+    }
+
+    /// The integer constants of a kernel header for rows of `width` numbers:
+    /// `PER_THREAD`, `WIDTH`, `THREADS` and `LOOPED_ROW`.
+    private static func counts(width: Int) -> KeyValuePairs<String, Int> {
+        [
+            "PER_THREAD": numbersPerThread, "WIDTH": width, "THREADS": threads(width: width),
+            "LOOPED_ROW": width > widestSinglePassRow ? 1 : 0,
+        ]
+    }
+
+    /// The header of a kernel for rows of `width` numbers and the epsilon
+    /// `eps`.
+    ///
+    /// - Parameters:
+    ///   - width: The numbers of one row.
+    ///   - eps: The epsilon of the norm.
+    /// - Returns: The Metal declarations of the constants of the kernel.
+    package static func header(width: Int, eps: Float) -> String {
+        let constants =
+            counts(width: width).map { "constexpr constant int \($0.key) = \($0.value);\n" }
+            + ["constexpr constant uint EPS_BITS = \(eps.bitPattern)u;\n"]
+        return metalSimdWidthDeclaration + constants.joined()
+    }
+
+    /// The name of a kernel for rows of `width` numbers and the epsilon
+    /// `eps`. MLX keeps one library for each kernel name, thus the name holds
+    /// every constant of the header.
+    ///
+    /// - Parameters:
+    ///   - stem: The name of the kernel without its constants.
+    ///   - width: The numbers of one row.
+    ///   - eps: The epsilon of the norm.
+    /// - Returns: The name of the kernel.
+    package static func name(_ stem: String, width: Int, eps: Float) -> String {
+        ([stem] + counts(width: width).map { "\($0.value)" } + ["\(eps.bitPattern)"])
+            .joined(separator: "_")
+    }
+
+    /// Whether a kernel runs for operands of `dtype`: the default device is
+    /// the GPU, and `dtype` is a float dtype.
+    ///
+    /// - Parameter dtype: The dtype of the operands.
+    /// - Returns: `true` when the kernel can run.
+    package static func runs(_ dtype: DType) -> Bool {
+        Device.defaultDevice().deviceType == .gpu && floatTypes.contains(dtype)
     }
 }
 

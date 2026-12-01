@@ -203,14 +203,14 @@ extension Qwen4ExpModelInner {
         typealias Argument = Qwen4ExpDecodeSchedule.Argument
         let segment = decodeSchedule.segments[index]
         let ids = arguments[Argument.ids]
-        var hyper =
-            index == 0
-            ? tiled(embedTokens(arguments[Argument.carry]), repetitions: [1, 1, streamCount])
-            : arguments[Argument.carry]
+        let carry = arguments[Argument.carry]
+        // Each block output stays pending until the `hc_norm` after it injects it.
+        var hyper = Qwen4ExpHyperStreams(
+            index == 0 ? tiled(embedTokens(carry), repetitions: [1, 1, streamCount]) : carry)
         var position = Argument.firstSlot
         if let tail = segment.attentionPostLayer {
             hyper = layers[tail].attentionTail(
-                hyper, inject: arguments[Argument.inject],
+                hyper.streams, inject: arguments[Argument.inject],
                 attention: arguments[Argument.attention], gate: arguments[Argument.gate])
             position = Argument.firstSlotAfterTail
         }
@@ -224,10 +224,11 @@ extension Qwen4ExpModelInner {
             position += count
         }
         guard let head = segment.attentionPreLayer else {
-            return [hyper] + slots + [hyperConnectionMixer.mixed(hyper)]
+            let (streams, normed) = hyper.normed(by: hyperConnectionMixer.hcNorm)
+            return [streams] + slots + [hyperConnectionMixer.mixed(normed: normed)]
         }
-        let (inject, projections) = layers[head].attentionHead(hyper)
-        return [hyper] + slots + [
+        let (streams, inject, projections) = layers[head].attentionHead(hyper)
+        return [streams] + slots + [
             inject, projections.queries, projections.gate, projections.keys,
             projections.values, projections.indexer,
         ]

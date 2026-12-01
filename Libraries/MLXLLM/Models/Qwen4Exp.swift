@@ -557,20 +557,41 @@ final class Qwen4ExpDecoderLayer: Module {
         cache: KVCache?, ids: MLXArray, keepsSnapshots: Bool = false,
         leftPadding: MLXArray? = nil
     ) -> MLXArray {
-        var h = hyper
+        forward(
+            Qwen4ExpHyperStreams(hyper), mask: mask, convMask: convMask, cache: cache, ids: ids,
+            keepsSnapshots: keepsSnapshots, leftPadding: leftPadding
+        ).streams
+    }
+
+    /// The streams after this layer, with the inject of the MoE output left to the norm that
+    /// reads them; see ``callAsFunction(_:mask:convMask:cache:ids:keepsSnapshots:leftPadding:)``
+    /// for the other parameters.
+    ///
+    /// - Parameter input: the hyper-connection streams before the layer, whose pending inject
+    ///   the attention `hc_norm` runs, unless a PLE reads the streams first.
+    /// - Returns: the streams after the layer.
+    func forward(
+        _ input: Qwen4ExpHyperStreams, mask: MLXFast.ScaledDotProductAttentionMaskMode,
+        convMask: MLXArray?, cache: KVCache?, ids: MLXArray, keepsSnapshots: Bool = false,
+        leftPadding: MLXArray? = nil
+    ) -> Qwen4ExpHyperStreams {
+        var input = input
         // One verify token keeps no slot: no rollback rejects the bonus token of a round.
         let keepsSnapshots =
-            keepsSnapshots && cache != nil && hyper.dim(1) > GatedDeltaDecodeKernel.decodeTokens
+            keepsSnapshots && cache != nil && input.tokenCount > GatedDeltaDecodeKernel.decodeTokens
         // The PLE reads the cache lengths before the gated delta net advances the cache.
         if let ple {
-            h =
+            let h = input.streams
+            input = Qwen4ExpHyperStreams(
                 h
-                + ple(
-                    h, ids: ids, cache: cache as? ArraysCache, mask: convMask,
-                    keepsSnapshots: keepsSnapshots)
+                    + ple(
+                        h, ids: ids, cache: cache as? ArraysCache, mask: convMask,
+                        keepsSnapshots: keepsSnapshots))
         }
 
-        let (attentionInput, attentionInject) = attnHyperConnection.mixedWithInject(h)
+        let (h, normed) = input.normed(by: attnHyperConnection.hcNorm)
+        let (attentionInput, attentionInject) = attnHyperConnection.mixedWithInject(
+            normed: normed)
         let mixed: MLXArray
         if let linearAttn {
             mixed = linearAttn(
@@ -582,18 +603,19 @@ final class Qwen4ExpDecoderLayer: Module {
         } else {
             preconditionFailure("a qwen4_exp decoder layer has a token mixer")
         }
-        h = Qwen4ExpGatedResidual.inject(mixed, into: h, scales: attentionInject)
-        return feedForward(h)
+        return feedForward(Qwen4ExpHyperStreams(h, injecting: mixed, scales: attentionInject))
     }
 
     /// The MoE block read from and written back into the streams by the MLP hyper connection:
     /// the end of every layer.
     ///
-    /// - Parameter hyper: the streams after the token mixer.
-    /// - Returns: the streams after the layer.
-    func feedForward(_ hyper: MLXArray) -> MLXArray {
-        let (mlpInput, mlpInject) = mlpHyperConnection.mixedWithInject(hyper)
-        return Qwen4ExpGatedResidual.inject(mlp(mlpInput), into: hyper, scales: mlpInject)
+    /// - Parameter input: the streams after the token mixer, with its output pending, which
+    ///   the MLP `hc_norm` injects.
+    /// - Returns: the streams after the layer, with the MoE output pending.
+    func feedForward(_ input: Qwen4ExpHyperStreams) -> Qwen4ExpHyperStreams {
+        let (hyper, normed) = input.normed(by: mlpHyperConnection.hcNorm)
+        let (mlpInput, mlpInject) = mlpHyperConnection.mixedWithInject(normed: normed)
+        return Qwen4ExpHyperStreams(hyper, injecting: mlp(mlpInput), scales: mlpInject)
     }
 
     // MARK: - Compiled decode pieces
@@ -602,49 +624,58 @@ final class Qwen4ExpDecoderLayer: Module {
     /// the body a compiled decode trace runs.
     ///
     /// - Parameters:
-    ///   - hyper: the streams, `[B, 1, streamCount * hiddenSize]`.
+    ///   - input: the streams, `[B, 1, streamCount * hiddenSize]`, with the output of the
+    ///     layer before pending.
     ///   - ids: the token ids, `[B, 1]`, for the PLE.
     ///   - slots: the cache slots of the layer before the token, in slot order: the gated
     ///     delta net's two, then the PLE's two for a layer with a PLE.
-    /// - Returns: the streams after the layer, and the slots after the token.
-    func linearDecodeBody(_ hyper: MLXArray, ids: MLXArray, slots: [MLXArray]) -> (
-        hyper: MLXArray, slots: [MLXArray]
-    ) {
-        var h = hyper
+    /// - Returns: the streams after the layer, with the MoE output pending, and the slots
+    ///   after the token.
+    func linearDecodeBody(_ input: Qwen4ExpHyperStreams, ids: MLXArray, slots: [MLXArray])
+        -> (hyper: Qwen4ExpHyperStreams, slots: [MLXArray])
+    {
+        var input = input
         var pleSlots: [MLXArray] = []
         if let ple {
+            let h = input.streams
             let step = ple.forward(
                 h, ids: ids, convState: slots[Qwen4ExpPLECacheSlot.convState],
                 ngramContext: slots[Qwen4ExpPLECacheSlot.ngramContext], mask: nil,
                 lengths: nil)
-            h = h + step.update
+            input = Qwen4ExpHyperStreams(h + step.update)
             pleSlots = [step.convState, step.ngramContext]
         }
         guard let linearAttn else {
             preconditionFailure("only a linear layer has a gated delta net")
         }
-        let (input, inject) = attnHyperConnection.mixedWithInject(h)
+        let (h, normed) = input.normed(by: attnHyperConnection.hcNorm)
+        let (mixerInput, inject) = attnHyperConnection.mixedWithInject(normed: normed)
         let step = linearAttn.forward(
-            input, convState: slots[Qwen4ExpGatedDeltaNet.convStateSlot],
+            mixerInput, convState: slots[Qwen4ExpGatedDeltaNet.convStateSlot],
             recState: slots[Qwen4ExpGatedDeltaNet.recurrentStateSlot], mask: nil, lengths: nil,
             keepsSnapshots: false)
-        h = Qwen4ExpGatedResidual.inject(step.output, into: h, scales: inject)
-        return (feedForward(h), [step.convState, step.recurrentState] + pleSlots)
+        return (
+            feedForward(Qwen4ExpHyperStreams(h, injecting: step.output, scales: inject)),
+            [step.convState, step.recurrentState] + pleSlots
+        )
     }
 
     /// The head of a full-attention layer over one decode token: the attention hyper
     /// connection and the projections before RoPE and the KV write.
     ///
-    /// - Parameter hyper: the streams, `[B, 1, streamCount * hiddenSize]`.
-    /// - Returns: the inject scales of the attention output, and the projections.
-    func attentionHead(_ hyper: MLXArray) -> (
-        inject: MLXArray, projections: Qwen4ExpAttentionProjections
+    /// - Parameter input: the streams, `[B, 1, streamCount * hiddenSize]`, with the output of
+    ///   the layer before pending.
+    /// - Returns: the streams before the layer, the inject scales of the attention output, and
+    ///   the projections.
+    func attentionHead(_ input: Qwen4ExpHyperStreams) -> (
+        hyper: MLXArray, inject: MLXArray, projections: Qwen4ExpAttentionProjections
     ) {
         guard let selfAttn else {
             preconditionFailure("only a full-attention layer has an attention")
         }
-        let (input, inject) = attnHyperConnection.mixedWithInject(hyper)
-        return (inject, selfAttn.project(input))
+        let (hyper, normed) = input.normed(by: attnHyperConnection.hcNorm)
+        let (mixerInput, inject) = attnHyperConnection.mixedWithInject(normed: normed)
+        return (hyper, inject, selfAttn.project(mixerInput))
     }
 
     /// The tail of a full-attention layer after the attention over the cache: the gated merge
@@ -655,15 +686,15 @@ final class Qwen4ExpDecoderLayer: Module {
     ///   - inject: the inject scales of ``attentionHead(_:)``.
     ///   - attention: the output of the heads over the cache.
     ///   - gate: the output gate of ``attentionHead(_:)``.
-    /// - Returns: the streams after the layer.
+    /// - Returns: the streams after the layer, with the MoE output pending.
     func attentionTail(_ hyper: MLXArray, inject: MLXArray, attention: MLXArray, gate: MLXArray)
-        -> MLXArray
+        -> Qwen4ExpHyperStreams
     {
         guard let selfAttn else {
             preconditionFailure("only a full-attention layer has an attention")
         }
         let mixed = selfAttn.mergeHeadsAndProject(attention, gate: gate)
-        return feedForward(Qwen4ExpGatedResidual.inject(mixed, into: hyper, scales: inject))
+        return feedForward(Qwen4ExpHyperStreams(hyper, injecting: mixed, scales: inject))
     }
 
     /// The cache slots of this layer: two for a gated delta net, four with a PLE, none for a
@@ -788,13 +819,13 @@ public final class Qwen4ExpModelInner: Module {
                     tokens: embedded.dim(1), cache: attentionCache, leftPadding: $0)
             } ?? createAttentionMask(h: embedded, cache: attentionCache)
         let convMask = linearCache?.makeMask(N: embedded.dim(1))
-        var hyper = tiled(embedded, repetitions: [1, 1, streamCount])
+        var hyper = Qwen4ExpHyperStreams(tiled(embedded, repetitions: [1, 1, streamCount]))
         for (index, layer) in layers.enumerated() {
-            hyper = layer(
+            hyper = layer.forward(
                 hyper, mask: mask, convMask: convMask, cache: cache?[index], ids: ids,
                 keepsSnapshots: keepsSnapshots, leftPadding: leftPadding)
         }
-        return hyper
+        return hyper.streams
     }
 
     /// The attention mask of a left-padded batch: causal, and blind to the padding of each row,
