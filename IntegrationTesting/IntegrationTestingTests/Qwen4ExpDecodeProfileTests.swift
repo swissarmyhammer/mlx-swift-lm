@@ -1,7 +1,7 @@
 // Copyright © 2026 Apple Inc.
 //
-// A profile of one greedy decode step of a `qwen4_exp` (Qwen3.8-Flash-Next) model on random
-// weights: four decoder layers (three gated delta net layers, then one QSA attention layer, a
+// A profile of one greedy decode step, of one MTP verify forward of each length, and of a
+// prompt prefill of a `qwen4_exp` (Qwen3.8-Flash-Next) model on random weights: four decoder layers (three gated delta net layers, then one QSA attention layer, a
 // PLE on the third layer) at the real widths — hidden 2560, 16 key and 48 value GDN heads of
 // 128, 24 query and 2 key-value heads of 256, 512 experts of 640 with 10 per token, a shared
 // expert of 640, 4 hyper-connection streams of rank 320, and the real vocabulary — quantized
@@ -18,7 +18,8 @@
 //         -configuration Release ENABLE_TESTABILITY=YES ONLY_ACTIVE_ARCH=YES \
 //         -only-testing:IntegrationTestingTests/Qwen4ExpDecodeProfileTests
 //
-// Each measurement line starts with `QWEN4EXP DECODE PROFILE:`.
+// Each measurement line starts with `QWEN4EXP DECODE PROFILE:`, `QWEN4EXP VERIFY PROFILE:` or
+// `QWEN4EXP PREFILL PROFILE:`.
 //
 // The context sweep times the same step after a context of 2k, 8k, 32k and 64k tokens, on the
 // gathered QSA path and on the reference path of mlx-lm (`gathersSparseAttention`), and prints
@@ -98,6 +99,41 @@ struct Qwen4ExpDecodeProfileTests {
     /// The prefix of each measurement line.
     private static let prefix = "QWEN4EXP DECODE PROFILE:"
 
+    /// The prefix of each verify measurement line.
+    private static let verifyPrefix = "QWEN4EXP VERIFY PROFILE:"
+
+    /// The prefix of each prefill measurement line.
+    private static let prefillPrefix = "QWEN4EXP PREFILL PROFILE:"
+
+    /// The tokens of each timed verify: the bonus token and one to five drafts, up to the most
+    /// tokens the gated delta kernel holds in one run.
+    private static let verifyTokenCounts = 2 ... GatedDeltaDecodeKernel.mostTokens
+
+    /// The tokens of a verify that its rewind keeps: the bonus token, which no rollback rejects.
+    private static let keptVerifyTokens = 1
+
+    /// The untimed verifies of each length before its timed ones.
+    private static let verifyWarmUps = 4
+
+    /// The timed verifies of one verify measurement.
+    private static let timedVerifies = 16
+
+    /// The prompt lengths of the prefill profile: a typical agent follow-up turn, below the
+    /// indexer budget of 2048 keys, and a prompt past it.
+    private static let prefillPromptTokens = [1536, 8192]
+
+    /// The prefill steps of the prefill profile: the generic step and the step of Qwen 3.5.
+    private static let prefillStepSizes = [512, 2048]
+
+    /// The measurements of each prefill; the median counts.
+    private static let prefillMeasurements = 3
+
+    /// The bytes of one gibibyte.
+    private static let bytesPerGiB = Double(1 << 30)
+
+    /// The attoseconds of one millisecond.
+    private static let attosecondsPerMillisecond = 1e15
+
     /// The model on random weights, quantized as the checkpoint is, one layer at a time so that
     /// the float32 expert weights of only one layer stand at once.
     private static func makeModel() throws -> Qwen4ExpModel {
@@ -156,6 +192,26 @@ struct Qwen4ExpDecodeProfileTests {
     private static func decodeMilliseconds(
         _ model: Qwen4ExpModel, timedSteps: Int = Self.timedSteps, context: Int = 0
     ) throws -> Double {
+        let warmed = try warmedUpCache(model, context: context)
+        var token = warmed.token
+        return milliseconds {
+            for _ in 0 ..< timedSteps {
+                token = step(model, token, cache: warmed.cache)
+            }
+        }
+    }
+
+    /// A cache that holds the prompt, `context` random keys and values, and `warmUpSteps`
+    /// greedy decode steps, and the token the last of those steps chose, `[1, 1]`.
+    ///
+    /// - Parameters:
+    ///   - model: The model.
+    ///   - context: The random keys and values ``fillContext(_:cache:tokens:)`` appends after
+    ///     the prompt.
+    /// - Returns: The cache and the last token.
+    private static func warmedUpCache(_ model: Qwen4ExpModel, context: Int = 0) throws -> (
+        cache: [KVCache], token: MLXArray
+    ) {
         let cache = try model.newCache(parameters: nil)
         let prompt = MLXRandom.randInt(
             low: 0, high: model.vocabularySize, [1, promptTokens], key: MLXRandom.key(seed))
@@ -166,14 +222,17 @@ struct Qwen4ExpDecodeProfileTests {
         for _ in 0 ..< warmUpSteps {
             token = step(model, token, cache: cache)
         }
+        return (cache, token)
+    }
+
+    /// The milliseconds that `body` takes.
+    private static func milliseconds(_ body: () throws -> Void) rethrows -> Double {
         let clock = ContinuousClock()
         let start = clock.now
-        for _ in 0 ..< timedSteps {
-            token = step(model, token, cache: cache)
-        }
+        try body()
         let elapsed = (clock.now - start).components
         return Double(elapsed.seconds) * millisecondsPerSecond
-            + Double(elapsed.attoseconds) / 1e15
+            + Double(elapsed.attoseconds) / attosecondsPerMillisecond
     }
 
     /// One greedy step: the argmax of the last logits, `[1, 1]`, evaluated.
@@ -268,5 +327,128 @@ struct Qwen4ExpDecodeProfileTests {
                 + "\(String(format: "%.1f", Self.millisecondsPerSecond / median)) tok/s, "
                 + "runs \(times.map { String(format: "%.3f", $0) }.joined(separator: " "))")
         #expect(median > 0)
+    }
+
+    /// The model state of an MTP verify that keeps the recurrent snapshots of an in-place
+    /// rewind, as the MTP iterator asks for it.
+    private static var verifyState: LMOutput.State {
+        var state = LMOutput.State()
+        state[mtpEmitFlagKey] = true
+        state[mtpVerifyKeepsSnapshotsKey] = true
+        return state
+    }
+
+    /// One verify forward of `tokens`, `[1, T]`, evaluated with its hyper streams, then the
+    /// rewind of its `T - 1` drafts.
+    ///
+    /// No rollback rejects the bonus token at the head of a verify, so the rewind leaves the
+    /// cache one token past where the verify found it, as a round that rejects every draft.
+    ///
+    /// - Returns: The milliseconds of the forward and its evaluation, without the rewind, and
+    ///   whether the rewind left each layer cache one token past its offset before the verify.
+    private static func verify(_ model: Qwen4ExpModel, _ tokens: MLXArray, cache: [KVCache])
+        throws -> (milliseconds: Double, keptBonusToken: Bool)
+    {
+        let offsets = cache.map(\.offset)
+        let drafts = tokens.dim(1) - keptVerifyTokens
+        let elapsed = try milliseconds {
+            let output = model(LMInput.Text(tokens: tokens), cache: cache, state: verifyState)
+            let streams = try #require(output.state?[mtpLastHiddenStatesKey])
+            eval(output.logits, streams)
+        }
+        let rewound = rewindSpeculativePromptCache(cache, numTokens: drafts)
+        eval(cache)
+        let kept = cache.map(\.offset) == offsets.map { $0 + keptVerifyTokens }
+        return (elapsed, rewound == drafts && kept)
+    }
+
+    /// The mean milliseconds of `timedVerifies` verifies of `tokenCount` tokens after
+    /// `verifyWarmUps` untimed ones, and whether each of them kept the bonus token only.
+    private static func verifyMilliseconds(
+        _ model: Qwen4ExpModel, tokenCount: Int, cache: [KVCache]
+    ) throws -> (milliseconds: Double, keptBonusToken: Bool) {
+        let tokens = MLXRandom.randInt(
+            low: 0, high: model.vocabularySize, [1, tokenCount], key: MLXRandom.key(seed))
+        let runs = try (0 ..< verifyWarmUps + timedVerifies).map { _ in
+            try verify(model, tokens, cache: cache)
+        }
+        let timed = runs.dropFirst(verifyWarmUps).map(\.milliseconds)
+        return (timed.reduce(0, +) / Double(timedVerifies), runs.allSatisfy(\.keptBonusToken))
+    }
+
+    @Test func verifyForward() throws {
+        let model = try Self.makeModel()
+        let (cache, _) = try Self.warmedUpCache(model)
+        for tokenCount in Self.verifyTokenCounts {
+            let runs = try (0 ..< Self.measurements).map { _ in
+                try Self.verifyMilliseconds(model, tokenCount: tokenCount, cache: cache)
+            }
+            let times = runs.map(\.milliseconds).sorted()
+            let median = times[times.count / 2]
+            print(
+                "\(Self.verifyPrefix) T=\(tokenCount) \(String(format: "%.3f", median)) ms median, "
+                    + "runs \(times.map { String(format: "%.3f", $0) }.joined(separator: " "))")
+            #expect(
+                runs.allSatisfy { $0.keptBonusToken },
+                "each verify of \(tokenCount) tokens and its rewind keep the bonus token only")
+        }
+    }
+
+    /// One prefill of a random prompt of `promptTokens` tokens into a new cache, through
+    /// `prepare(_:cache:state:prefill:)` in steps of `stepSize`, then `nextTokenLogits` over the
+    /// tokens it leaves, as `TokenIterator` runs them, with the argmax of the last row evaluated.
+    ///
+    /// - Returns: The milliseconds of the prefill, the peak bytes of the memory it used, and the
+    ///   offset of each layer cache after it.
+    private static func prefill(_ model: Qwen4ExpModel, promptTokens: Int, stepSize: Int)
+        throws -> (milliseconds: Double, peakBytes: Int, offsets: [Int])
+    {
+        let cache = try model.newCache(parameters: nil)
+        let prompt = MLXRandom.randInt(
+            low: 0, high: model.vocabularySize, [promptTokens], key: MLXRandom.key(seed))
+        eval(prompt)
+        Memory.clearCache()
+        Memory.peakMemory = 0
+        let elapsed = try milliseconds {
+            let prepared = try model.prepare(
+                LMInput(tokens: prompt), cache: cache, state: nil,
+                prefill: PrefillParameters(stepSize: stepSize))
+            let output: LMOutput
+            switch prepared {
+            case .tokens(let remainder):
+                output = model.nextTokenLogits(
+                    remainder[text: .newAxis], cache: cache, state: nil)
+            case .logits(let logits):
+                output = logits
+            }
+            eval(argMax(output.logits[0..., -1, 0...], axis: -1), cache)
+        }
+        return (elapsed, Memory.peakMemory, cache.map(\.offset))
+    }
+
+    @Test func prefill() throws {
+        let model = try Self.makeModel()
+        for promptTokens in Self.prefillPromptTokens {
+            for stepSize in Self.prefillStepSizes {
+                let runs = try (0 ..< Self.prefillMeasurements).map { _ in
+                    try Self.prefill(model, promptTokens: promptTokens, stepSize: stepSize)
+                }
+                let times = runs.map(\.milliseconds).sorted()
+                let median = times[times.count / 2]
+                let peakBytes = runs.map(\.peakBytes).max() ?? 0
+                let tokensPerSecond = Double(promptTokens) * Self.millisecondsPerSecond / median
+                print(
+                    "\(Self.prefillPrefix) prompt \(promptTokens) step \(stepSize): "
+                        + "\(String(format: "%.1f", tokensPerSecond)) tok/s, "
+                        + "\(String(format: "%.1f", median)) ms median, peak \(peakBytes) bytes "
+                        + "(\(String(format: "%.2f", Double(peakBytes) / Self.bytesPerGiB)) GiB), "
+                        + "runs \(times.map { String(format: "%.1f", $0) }.joined(separator: " "))")
+                for run in runs {
+                    #expect(
+                        run.offsets.allSatisfy { $0 == promptTokens },
+                        "prompt \(promptTokens) step \(stepSize): offsets \(run.offsets)")
+                }
+            }
+        }
     }
 }

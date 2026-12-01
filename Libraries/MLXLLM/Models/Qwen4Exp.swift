@@ -928,8 +928,29 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
 
     /// The logits of the streams of ``Qwen4ExpModelInner/forward(_:cache:keepsSnapshots:compiledDecode:)``:
     /// their mix when the call gave it, else the mix of the streams.
-    private func logits(of output: (streams: MLXArray, merged: MLXArray?)) -> MLXArray {
-        output.merged.map(logits(ofMerged:)) ?? logits(ofStreams: output.streams)
+    ///
+    /// - Parameters:
+    ///   - output: The streams and, for a compiled decode step, their mix.
+    ///   - lastTokenOnly: True to project only the rows of ``lastTokenProjectionInput(_:)``.
+    private func logits(
+        of output: (streams: MLXArray, merged: MLXArray?), lastTokenOnly: Bool = false
+    ) -> MLXArray {
+        let merged = output.merged ?? model.hyperConnectionMixer.mixed(output.streams)
+        return logits(ofMerged: lastTokenOnly ? lastTokenProjectionInput(merged) : merged)
+    }
+
+    /// The rows of the mix that a call for the last token's logits projects: the last
+    /// 64-row-aligned tile of a quantized LM head (`quantizedVocabularyProjectionInput`), so the
+    /// last row keeps the bits of the full projection, or every row.
+    ///
+    /// The trim follows the mixer, not the streams: MLX picks the kernel and the K split of the
+    /// mixer's quantized projections by row count, and only the LM head's partitions are held
+    /// equal here.
+    ///
+    /// - Parameter merged: The mix of the streams, `[B, S, hiddenSize]`.
+    /// - Returns: The rows to project, `[B, S', hiddenSize]` with `S' <= S`.
+    func lastTokenProjectionInput(_ merged: MLXArray) -> MLXArray {
+        quantizedVocabularyProjectionInput(merged, projection: lmHead ?? model.embedTokens)
     }
 
     /// The LM head over the mix of the streams.
@@ -949,18 +970,61 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
     public func callAsFunction(
         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
     ) -> LMOutput {
+        forward(input, cache: cache, state: state, lastTokenOnly: false)
+    }
+
+    /// The logits of the last token of `input`: the LM head projects only the rows of
+    /// ``lastTokenProjectionInput(_:)``, whose last row has the bits of the last row of
+    /// ``callAsFunction(_:cache:state:)``. A call that asks for the drafter state projects
+    /// every row, as the MTP prefill feed reads every row's streams.
+    public func nextTokenLogits(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput {
+        forward(input, cache: cache, state: state, lastTokenOnly: true)
+    }
+
+    /// The logits of `input` and, when `state` asks for it, the drafter state.
+    ///
+    /// - Parameters:
+    ///   - input: The tokens, `[B, S]`.
+    ///   - cache: The cache of each layer, or `nil`.
+    ///   - state: The model state of the call; its MTP keys ask for the drafter state and for
+    ///     the snapshot slots of a verify.
+    ///   - lastTokenOnly: True to project only the rows the last token's logits need, when the
+    ///     call emits no drafter state.
+    /// - Returns: The logits, with the drafter state when `state` asks for it.
+    private func forward(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?, lastTokenOnly: Bool
+    ) -> LMOutput {
         let emitsDrafterState = state?[mtpEmitFlagKey] ?? false
         let output = model.forward(
             input.tokens, cache: cache,
             keepsSnapshots: emitsDrafterState && (state?[mtpVerifyKeepsSnapshotsKey] ?? false))
         let streams = output.streams
-        let logits = logits(of: output)
+        let logits = logits(of: output, lastTokenOnly: lastTokenOnly && !emitsDrafterState)
         guard emitsDrafterState else { return LMOutput(logits: logits) }
         var emitted = state ?? LMOutput.State()
         emitted[mtpLastHiddenStatesKey] = streams
         // The MTP head keeps a cache of its own and reads no target K/V: the target shares none.
         emitted[mtpSharedKVSourceIndicesKey] = [:]
         return LMOutput(logits: logits, state: emitted)
+    }
+
+    /// The prefill step when the caller sets none: the 2048-token step of Qwen 3.5
+    /// (`MLXLMCommon.Qwen35PrefillPolicy.defaultStepSize`). Past the indexer budget a step
+    /// passes the indexer's boolean mask to the attention; once its block scores pass
+    /// `Qwen4ExpIndexer.scoreBufferBudgetBytes` the indexer scores its rows in chunks of
+    /// `Qwen4ExpIndexer.scoredRowsPerChunk`, so its score buffer stays that of a step of 512.
+    public var defaultPrefillStepSize: Int { Qwen35PrefillPolicy.defaultStepSize }
+
+    /// The largest prefill step, also when the caller sets a step:
+    /// `MLXLMCommon.Qwen35PrefillPolicy.maximumStepSize(queryHeads:kvHeads:headDimension:)` of
+    /// the attention shape. Qwen3.8-Flash-Next (24 query heads, 2 KV heads of 256) makes whole
+    /// head groups, so it has none.
+    public var maximumPrefillStepSize: Int? {
+        let text = configuration.textConfiguration
+        return Qwen35PrefillPolicy.maximumStepSize(
+            queryHeads: text.attentionHeads, kvHeads: text.kvHeads, headDimension: text.headDim)
     }
 
     /// One cache per layer: an `ArraysCache` for a linear layer (four slots with a PLE), and a

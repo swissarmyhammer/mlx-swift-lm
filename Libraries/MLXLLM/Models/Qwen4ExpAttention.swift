@@ -332,6 +332,14 @@ struct Qwen4ExpPositions {
     func padding(rows: Int) -> MLXArray {
         leftPadding?.asType(.int32) ?? MLXArray.zeros([rows], dtype: .int32)
     }
+
+    /// The positions of the tokens of the call from its token `tokens` on.
+    ///
+    /// - Parameter tokens: The tokens of the call before the first one of the result.
+    /// - Returns: The positions of a call that starts `tokens` tokens later.
+    func advanced(by tokens: Int) -> Qwen4ExpPositions {
+        Qwen4ExpPositions(cacheOffset: cacheOffset + tokens, leftPadding: leftPadding)
+    }
 }
 
 /// The QSA indexer of qwen4_exp: it picks, for each query, a budget of compressed key blocks of
@@ -366,6 +374,36 @@ final class Qwen4ExpIndexer: Module {
 
     /// The axis of the tokens of one block in the pooled tensor `[batch, blocks, ratio, dim]`.
     private static let tokensOfBlockAxis = 2
+
+    /// The most query rows the indexer scores at once when a call's block scores pass
+    /// ``scoreBufferBudgetBytes``: the generic prefill step. The float32 block scores of a call
+    /// hold `rows * keys / compressRatio * heads` numbers, so a prefill step of 2048 rows at 100k
+    /// keys scores its rows in chunks of this many and keeps the score buffer of a step of 512
+    /// (about 0.2 GB per layer, not 0.8 GB).
+    static let scoredRowsPerChunk = PrefillParameters.defaultStepSize
+
+    /// The bytes of float32 block scores up to which a call scores every row at once: those of
+    /// a step of 2048 rows at 32k keys. Each chunk is evaluated before the next, a sync that
+    /// cost a step of 2048 rows at 8k keys about a fifth of its time, so a call below the
+    /// budget keeps one chunk.
+    static let scoreBufferBudgetBytes = 256 << 20
+
+    /// The bytes of one float32 block score.
+    private static let scoreBytes = MemoryLayout<Float>.size
+
+    /// The query rows of each chunk of a call: every row while its block scores fit in
+    /// ``scoreBufferBudgetBytes``, else ``scoredRowsPerChunk``.
+    ///
+    /// - Parameters:
+    ///   - batch: The rows of the batch.
+    ///   - tokens: The queries of the call.
+    ///   - keyCount: The keys of the cache.
+    /// - Returns: The query rows of each chunk.
+    private func rowsPerChunk(batch: Int, tokens: Int, keyCount: Int) -> Int {
+        let bytesPerRow = batch * (keyCount / compressRatio) * heads * Self.scoreBytes
+        return tokens * bytesPerRow > Self.scoreBufferBudgetBytes
+            ? Self.scoredRowsPerChunk : tokens
+    }
 
     init(_ configuration: Qwen4ExpAttentionConfiguration) {
         let c = configuration
@@ -456,6 +494,11 @@ final class Qwen4ExpIndexer: Module {
     /// The blocks that each query of a call picks, with what the mask and the gather of their
     /// tokens read.
     ///
+    /// A call whose block scores pass ``scoreBufferBudgetBytes``, a long prefill step, scores
+    /// its rows ``scoredRowsPerChunk`` at a time and evaluates the top blocks of each chunk
+    /// before the next, so the float32 block scores of only one chunk are alive. Any other call,
+    /// a decode step or a verify among them, is one chunk and evaluates nothing here.
+    ///
     /// - Parameters:
     ///   - queries: The queries of the call, shape `[batch, tokens, heads, headDim]`.
     ///   - pooled: Every pooled block, shape `[batch, blocks, headDim]`.
@@ -465,6 +508,74 @@ final class Qwen4ExpIndexer: Module {
     private func selection(
         queries: MLXArray, pooled: MLXArray, keyCount: Int, positions: Qwen4ExpPositions
     ) -> Qwen4ExpBlockSelection {
+        selection(
+            queries: queries, pooled: pooled, keyCount: keyCount, positions: positions,
+            chunkRows: rowsPerChunk(
+                batch: queries.dim(0), tokens: queries.dim(1), keyCount: keyCount))
+    }
+
+    /// The selection of ``selection(queries:pooled:keyCount:positions:)``, scored `chunkRows`
+    /// query rows at a time.
+    ///
+    /// - Parameters:
+    ///   - queries: The queries of the call, shape `[batch, tokens, heads, headDim]`.
+    ///   - pooled: Every pooled block, shape `[batch, blocks, headDim]`.
+    ///   - keyCount: The keys of the cache.
+    ///   - positions: The positions of the call.
+    ///   - chunkRows: The query rows of each chunk; each chunk of a call of several is
+    ///     evaluated before the next.
+    /// - Returns: The selection of the call.
+    func selection(
+        queries: MLXArray, pooled: MLXArray, keyCount: Int, positions: Qwen4ExpPositions,
+        chunkRows: Int
+    ) -> Qwen4ExpBlockSelection {
+        let tokens = queries.dim(1)
+        let starts = Array(stride(from: 0, to: tokens, by: chunkRows))
+        let chunks = starts.map { start in
+            let chunk = chunkSelection(
+                queries: queries[0..., start ..< min(start + chunkRows, tokens)],
+                pooled: pooled, positions: positions.advanced(by: start))
+            // MLX evaluates one graph of every chunk at once, which holds the scores of all of
+            // them; each chunk is evaluated before the next is built, so only one is alive.
+            if starts.count > 1 {
+                eval(chunk.top, chunk.picked, chunk.completeBlocks)
+            }
+            return chunk
+        }
+        /// One part of every chunk, joined along the query rows.
+        func joined(_ part: (ChunkSelection) -> MLXArray) -> MLXArray {
+            chunks.count == 1 ? part(chunks[0]) : concatenated(chunks.map(part), axis: 1)
+        }
+        return Qwen4ExpBlockSelection(
+            top: joined { $0.top }, picked: joined { $0.picked },
+            completeBlocks: joined { $0.completeBlocks },
+            padding: positions.padding(rows: queries.dim(0)),
+            isPadded: positions.leftPadding != nil, keyCount: keyCount,
+            compressRatio: compressRatio)
+    }
+
+    /// The blocks that the queries of one chunk pick: the parts of a
+    /// ``Qwen4ExpBlockSelection`` that follow the rows of the chunk.
+    private struct ChunkSelection {
+        /// The top blocks of each query, shape `[batch, rows, picks]`, int32.
+        let top: MLXArray
+        /// Whether each block of ``top`` is complete before its query, shape
+        /// `[batch, rows, picks]`.
+        let picked: MLXArray
+        /// The complete blocks before each query, shape `[batch, rows]`, int32.
+        let completeBlocks: MLXArray
+    }
+
+    /// The blocks that each query of one chunk picks.
+    ///
+    /// - Parameters:
+    ///   - queries: The queries of the chunk, shape `[batch, rows, heads, headDim]`.
+    ///   - pooled: Every pooled block, shape `[batch, blocks, headDim]`.
+    ///   - positions: The positions of the first row of the chunk.
+    /// - Returns: The top blocks of the chunk.
+    private func chunkSelection(
+        queries: MLXArray, pooled: MLXArray, positions: Qwen4ExpPositions
+    ) -> ChunkSelection {
         let batch = queries.dim(0)
         let tokens = queries.dim(1)
         let blockCount = pooled.dim(1)
@@ -485,11 +596,9 @@ final class Qwen4ExpIndexer: Module {
             -which(visible, scores, MLXArray(-Float.infinity)), kth: topCount - 1,
             axis: Self.blockAxis
         )[.ellipsis, ..<topCount].asType(.int32)
-        return Qwen4ExpBlockSelection(
+        return ChunkSelection(
             top: top, picked: takeAlong(visible, top, axis: Self.blockAxis),
-            completeBlocks: completeBlocks, padding: positions.padding(rows: batch),
-            isPadded: positions.leftPadding != nil, keyCount: keyCount,
-            compressRatio: compressRatio)
+            completeBlocks: completeBlocks)
     }
 
     /// Every pooled block of `keys`, from the blocks `cache` keeps: the call pools only the
