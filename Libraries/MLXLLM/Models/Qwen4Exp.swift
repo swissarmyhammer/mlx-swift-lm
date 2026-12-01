@@ -671,13 +671,17 @@ final class Qwen4ExpDecoderLayer: Module {
     }
 
     /// The head of a full-attention layer over the tokens of a decode step or of a speculative
-    /// verify: the attention hyper connection and the projections before RoPE and the KV write.
+    /// verify: the attention hyper connection, and the projections with RoPE before the KV
+    /// write.
     ///
-    /// - Parameter input: the streams, `[B, S, streamCount * hiddenSize]`, with the output of
-    ///   the layer before pending.
+    /// - Parameters:
+    ///   - input: the streams, `[B, S, streamCount * hiddenSize]`, with the output of the layer
+    ///     before pending.
+    ///   - ropeOffset: the position of the first token of each row, `[B]` int32: an argument of
+    ///     the trace, so the trace holds as the cache grows.
     /// - Returns: the streams before the layer, the inject scales of the attention output, and
-    ///   the projections.
-    func attentionHead(_ input: Qwen4ExpHyperStreams) -> (
+    ///   the projections with rotated queries and keys.
+    func attentionHead(_ input: Qwen4ExpHyperStreams, ropeOffset: MLXArray) -> (
         hyper: MLXArray, inject: MLXArray, projections: Qwen4ExpAttentionProjections
     ) {
         guard let selfAttn else {
@@ -685,7 +689,9 @@ final class Qwen4ExpDecoderLayer: Module {
         }
         let (hyper, normed) = input.normed(by: attnHyperConnection.hcNorm)
         let (mixerInput, inject) = attnHyperConnection.mixedWithInject(normed: normed)
-        return (hyper, inject, selfAttn.project(mixerInput))
+        let projections = selfAttn.rotated(
+            selfAttn.project(mixerInput), offset: .batch(ropeOffset))
+        return (hyper, inject, projections)
     }
 
     /// The tail of a full-attention layer after the attention over the cache: the gated merge

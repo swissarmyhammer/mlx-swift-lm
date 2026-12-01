@@ -19,10 +19,11 @@ import MLXNN
 ///
 /// Each segment runs, in one compiled trace, the tail of the full-attention layer before it,
 /// its linear layers with their cache slots passed in and out, and the head of the
-/// full-attention layer after it. Between two segments the runner runs the attention of that
-/// layer over its cache: RoPE, the indexer, the KV write and the attention, which no trace can
-/// hold because the cache grows at each token. The last segment ends with the final mixer of the
-/// streams.
+/// full-attention layer after it, RoPE included: the runner passes the RoPE offsets of the head
+/// in as an argument, so the trace holds as the offset moves. Between two segments the runner
+/// runs the attention of that layer over its cache: the indexer, the KV write and the
+/// attention, which no trace can hold because the cache grows at each token. The last segment
+/// ends with the final mixer of the streams.
 ///
 /// A verify of a ``CompiledVerifyShape`` runs the same segments over all of its tokens, in a
 /// trace of its own; each linear layer then also gives back what a rollback of its rejected
@@ -36,7 +37,9 @@ struct Qwen4ExpDecodeSchedule: Sendable {
     /// full-attention layer.
     let slotCounts: [Int]
 
-    /// The places of the leading arguments of a segment.
+    /// The places of the leading arguments of a segment. A segment that closes with an attention
+    /// head takes the RoPE offsets of that head last, after its slots: `[B]` int32, the offset
+    /// of the attention cache of the head (``ropeOffsets(of:rows:)``).
     enum Argument {
         /// The streams, or for the first segment the token ids it embeds.
         static let carry = 0
@@ -59,11 +62,11 @@ struct Qwen4ExpDecodeSchedule: Sendable {
     enum HeadOutput {
         /// The inject scales of the attention output.
         static let inject = 0
-        /// The normed queries before RoPE.
+        /// The normed queries after RoPE.
         static let queries = 1
         /// The output gate.
         static let gate = 2
-        /// The normed keys before RoPE.
+        /// The normed keys after RoPE.
         static let keys = 3
         /// The values.
         static let values = 4
@@ -237,17 +240,30 @@ struct Qwen4ExpDecodeSchedule: Sendable {
             GatedDeltaDecodeKernel.Snapshots(traceArrays: Array(snapshots)))
     }
 
+    /// The RoPE offsets of the head of the full-attention layer whose cache is `cache`: the
+    /// position of the first token of the step in each row, the offset of the attention cache.
+    ///
+    /// - Parameters:
+    ///   - cache: The cache of the full-attention layer.
+    ///   - rows: The rows of the batch.
+    /// - Returns: The offsets, `[rows]` int32.
+    static func ropeOffsets(of cache: CacheList, rows: Int) -> MLXArray {
+        let offset = Int32(cache[Qwen4ExpAttentionCacheChild.attention].offset)
+        return MLXArray(Array(repeating: offset, count: rows))
+    }
+
     /// Runs the segments of a step in order: each linear layer writes its slots (and for a
     /// verify its rollback arrays) into its cache and advances it by the tokens, and each
-    /// full-attention layer runs `attention` between two segments.
+    /// full-attention layer runs `attention` between two segments over the projections its
+    /// head rotated.
     ///
     /// - Parameters:
     ///   - ids: The token ids of the step, `[B, S]`.
     ///   - caches: The caches of the step, from ``caches(_:ids:verify:)``.
     ///   - verify: The shape of a verify, or `nil` for a decode step.
     ///   - runSegment: Runs segment `index` over its flat argument list.
-    ///   - attention: Runs the attention of a full-attention layer over its cache, and gives
-    ///     back the output of its heads.
+    ///   - attention: Runs the attention of a full-attention layer over its cache, from the
+    ///     projections after RoPE, and gives back the output of its heads.
     /// - Returns: The streams after the last layer, and their mix.
     func run(
         _ ids: MLXArray, caches: Caches, verify: CompiledVerifyShape?,
@@ -262,7 +278,10 @@ struct Qwen4ExpDecodeSchedule: Sendable {
             let slots = linear.flatMap { layer, cache in
                 (0 ..< slotCounts[layer]).compactMap { cache[$0] }
             }
-            outputs = runSegment(index, [carry, ids] + pendingTail + slots)
+            let headOffsets =
+                caches.attention[index].map { [Self.ropeOffsets(of: $0, rows: ids.dim(0))] }
+                ?? []
+            outputs = runSegment(index, [carry, ids] + pendingTail + slots + headOffsets)
             carry = outputs[Argument.carry]
             var position = Argument.carry + 1
             for (layer, cache) in linear {
@@ -297,10 +316,12 @@ extension Qwen4ExpModelInner {
     /// Runs segment `index` of a decode step or of a verify of `verify`, as the body of its
     /// trace.
     ///
-    /// In: ``Qwen4ExpDecodeSchedule/Argument``, then the slots of each linear layer. Out: the
-    /// streams, the slots of each linear layer after the tokens (followed, for a verify, by its
-    /// rollback arrays), then the ``Qwen4ExpDecodeSchedule/HeadOutput`` arrays of a segment that
-    /// closes with an attention head, or the mix of the streams for the last segment.
+    /// In: ``Qwen4ExpDecodeSchedule/Argument``, then the slots of each linear layer, then the
+    /// RoPE offsets of a segment that closes with an attention head. Out: the streams, the slots
+    /// of each linear layer after the tokens (followed, for a verify, by its rollback arrays),
+    /// then the ``Qwen4ExpDecodeSchedule/HeadOutput`` arrays of a segment that closes with an
+    /// attention head, its queries and keys rotated, or the mix of the streams for the last
+    /// segment.
     ///
     /// - Parameters:
     ///   - index: The segment.
@@ -334,11 +355,12 @@ extension Qwen4ExpModelInner {
             slots += step.slots + step.rollback
             position += count
         }
-        guard let head = segment.attentionPreLayer else {
+        guard let head = segment.attentionPreLayer, let ropeOffsets = arguments.last else {
             let (streams, normed) = hyper.normed(by: hyperConnectionMixer.hcNorm)
             return [streams] + slots + [hyperConnectionMixer.mixed(normed: normed)]
         }
-        let (streams, inject, projections) = layers[head].attentionHead(hyper)
+        let (streams, inject, projections) = layers[head].attentionHead(
+            hyper, ropeOffset: ropeOffsets)
         return [streams] + slots + [
             inject, projections.queries, projections.gate, projections.keys,
             projections.values, projections.indexer,
@@ -391,8 +413,9 @@ extension Qwen4ExpModelInner {
     /// One decode step, or one verify of `verify`, through the compiled segments of its shape,
     /// or `nil` when the caches do not suit the schedule.
     ///
-    /// Each attention layer runs its projections over the cache with the mask of the general
-    /// path: none for a decode step, the causal mask of the first attention cache for a verify.
+    /// Each attention layer runs its rotated projections over the cache with the mask of the
+    /// general path: none for a decode step, the causal mask of the first attention cache for a
+    /// verify.
     ///
     /// - Parameters:
     ///   - ids: The token ids of the step.
@@ -415,7 +438,7 @@ extension Qwen4ExpModelInner {
                 guard let attention = layers[layer].selfAttn else {
                     preconditionFailure("only a full-attention layer has an attention")
                 }
-                return attention.attend(projections, mask: mask, cache: cache)
+                return attention.attend(rotated: projections, mask: mask, cache: cache)
             })
     }
 
