@@ -730,17 +730,26 @@ final class LFM3Tests: XCTestCase {
             for chunkSize in [1, 2, 5, 11] {
                 let cache = MambaCache()
                 var outputs = [MLXArray]()
+                // The gated inputs of each chunk, from the projection of that
+                // chunk alone, as the cache sees them: MLX may give a
+                // projection of fewer rows another matmul kernel, which sums
+                // in another order.
+                var chunkBx = [MLXArray]()
                 for start in stride(from: 0, to: 11, by: chunkSize) {
-                    outputs.append(
-                        conv(x[0..., start ..< min(start + chunkSize, 11)], cache: cache))
-                    eval(outputs.last!)
+                    let chunk = x[0..., start ..< min(start + chunkSize, 11)]
+                    outputs.append(conv(chunk, cache: cache))
+                    let chunkParts = conv.inProj(chunk).split(parts: 3, axis: -1)
+                    chunkBx.append(chunkParts[0] * chunkParts[2])
+                    eval(outputs.last!, chunkBx.last!)
                 }
                 assertClose(concatenated(outputs, axis: 1), expected, atol: 1e-5, reducedAtol: 5e-4)
                 let state = try XCTUnwrap(cache[0])
                 XCTAssertEqual(state.shape, [2, width - 1, 32])
                 if width > 1 {
+                    let seenBx = concatenated(chunkBx, axis: 1)
                     XCTAssertEqual(
-                        abs(state - bx[0..., (11 - (width - 1))..., 0...]).max().item(Float.self), 0
+                        abs(state - seenBx[0..., (11 - (width - 1))..., 0...]).max().item(
+                            Float.self), 0
                     )
                 }
             }
