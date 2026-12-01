@@ -342,11 +342,20 @@ final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
     }
 
     /// The MoE output of `x`, `[B, S, hiddenSize]`.
+    ///
+    /// The router weights stay float32, and the routed experts reduce through
+    /// `SwitchGLU.callAndWeightedReduce`: a sorted prefill of quantized experts reads its
+    /// sorted rows straight into the float32 weighted sum, without the unsorted
+    /// `[tokens, topK, hidden]` tensor; any other call takes the established sum.
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         let logits = gate(x.asType(.float32))
         let indices = argPartition(-logits, kth: topK - 1, axis: -1)[.ellipsis, ..<topK]
         let weights = softmax(takeAlong(logits, indices, axis: -1), axis: -1, precise: true)
-        let routed = (switchMLP(x, indices) * weights[.ellipsis, .newAxis]).sum(axis: -2)
+        let tokenCount = x.size / x.dim(-1)
+        let routed = switchMLP.callAndWeightedReduce(
+            x.reshaped(tokenCount, x.dim(-1)), indices.reshaped(tokenCount, topK),
+            weights: weights.reshaped(tokenCount, topK), fuseSortedReduction: true
+        ).reshaped(x.shape)
         let sum = routed.asType(x.dtype) + sigmoid(sharedExpertGate(x)) * sharedExpert(x)
         return group.map { MLXDistributed.allSum(sum, group: $0) } ?? sum
     }
