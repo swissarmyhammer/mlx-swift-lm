@@ -1,14 +1,15 @@
 // Copyright © 2026 Apple Inc.
 //
 // The router path loads Qwen3.8 as the Qwen 3.5 vision-language model. A
-// speculative verify of 3 to 8 tokens there must read its key cache through
-// ``VerifyAttentionKernel``, as it does in the text model: the decoder gives
-// each full-attention layer the causal mask mode, which the kernel reads, and
-// not a causal mask array, which only the SDPA of MLX reads.
+// speculative verify of 2 to 8 tokens there must read its key cache through
+// the verify route of ``VerifyAttentionKernel``, as it does in the text model:
+// the decoder gives each full-attention layer the causal mask mode, which the
+// kernel and the split SDPA of MLX read, and not a causal mask array, which
+// keeps the other kernels of MLX.
 //
-// The attention layer gives the kernel output bit for bit with the causal
-// mode, and stays inside the bfloat16 tolerance of the causal mask array it
-// read before. The verify forward of the whole model still gives the logits
+// The attention layer gives the output of the path the route picks bit for
+// bit with the causal mode, and stays inside the bfloat16 tolerance of the
+// causal mask array it read before. The verify forward of the whole model still gives the logits
 // that plain decode gives for the same tokens, one at a time, inside the
 // bfloat16 tolerance, and the same greedy token in each row up to a near tie.
 
@@ -119,10 +120,11 @@ struct Qwen35VLMVerifyAttentionTests {
 
     // MARK: - The attention layer
 
-    /// A verify of each size the kernel reads gives the kernel output with
-    /// the causal mask mode, bit for bit.
+    /// A verify of each size the kernel reads gives, with the causal mask
+    /// mode, bit for bit the output of the path the verify route picks on
+    /// this GPU: the kernel, or the split SDPA of MLX where it runs faster.
     @Test(arguments: kernelVerifyTokenCounts)
-    func theAttentionLayerGivesTheVerifyKernelOutputWithTheCausalMode(tokens: Int) throws {
+    func theAttentionLayerGivesTheVerifyRouteOutputWithTheCausalMode(tokens: Int) throws {
         let attention = try Self.attention()
         let cache = Self.filledCache()
         let step = Self.step(attention, tokens: tokens, cache: cache)
@@ -135,9 +137,13 @@ struct Qwen35VLMVerifyAttentionTests {
             operands.runs {
                 VerifyAttentionKernel.canRun(queries: $0, keys: $1, values: $2, mask: .causal)
             }, "the verify kernel must read \(operands.testDescription)")
+        let splitIsFaster = VerifyAttentionKernel.splitSDPAIsFaster(
+            tokens: tokens, queryHeads: Self.queryHeads, kvHeads: Self.kvHeads,
+            keys: operands.keys.dim(AttentionKernelOperands.rowAxis), dtype: Self.dtype,
+            gpu: GPUArchitecture.current)
         let expected = attention.mergeHeadsAndProject(
             attention: operands.expectedRouteOutput(
-                with: .causal, picksFrom: VerifyAttentionKernelTests.kernels),
+                with: .causal, picksFrom: splitIsFaster ? [:] : VerifyAttentionKernelTests.kernels),
             gate: step.gate)
 
         Qwen35AttentionLayerFixture.expectTheStep(
