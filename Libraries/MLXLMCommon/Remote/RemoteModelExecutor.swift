@@ -26,7 +26,11 @@ import MLX
 ///
 /// Rank 0 can hold the MTP drafter of the model. Its executor then keeps a drafter state beside
 /// each handle and feeds it every forward of the handle, so the state stands where the cache
-/// stands across the turns of a prompt cache. A ``RemoteModelOp/speculate(_:)`` round drafts on
+/// stands across the turns of a prompt cache. A plain forward runs no drafter: rank 0 keeps the
+/// target hidden rows of its tokens, and the next round that drafts feeds them to the drafter in
+/// one pass, so a session that never speculates pays no drafter on its decode, and one that
+/// turns speculation on later drafts as if the drafter had followed every forward. A
+/// ``RemoteModelOp/speculate(_:)`` round drafts on
 /// rank 0 alone, and hands the drafts to every rank through the ``RemoteDraftExchange`` each
 /// executor was given, the one collective an op runs outside its forward pass. Every rank runs
 /// the exchange of a round whose draft limit is above zero, a rank with no drafter too, and no
@@ -232,7 +236,7 @@ public final class RemoteModelExecutor {
         RemoteCacheHandle(
             layers: try model.newCache(
                 parameters: quantization.map { GenerateParameters(kvCache: $0) }),
-            quantization: quantization, drafter: drafting.map(RemoteDrafterTrack.init))
+            quantization: quantization, drafter: drafting.map { RemoteDrafterTrack(drafting: $0) })
     }
 
     /// Converts each layer of the caches of `id` that passed the compression start of their
