@@ -101,6 +101,10 @@ final class Qwen4ExpGatedDeltaNet: Module, GatedDeltaDecodeLayer {
     @ModuleInfo(key: "norm") var norm: Qwen4ExpRMSNormGated
     @ModuleInfo(key: "out_proj") var outProj: Linear
 
+    /// The four input projections as one matmul for every call, once the loader prepares them;
+    /// `MLX_QWEN_FOUR_GDN=0` keeps them separate.
+    private let fusedInputProjection = Qwen35GatedDeltaInputProjection.makeGroup()
+
     init(_ configuration: Qwen4ExpTextConfiguration) {
         let c = configuration
         hiddenSize = c.hiddenSize
@@ -152,10 +156,58 @@ final class Qwen4ExpGatedDeltaNet: Module, GatedDeltaDecodeLayer {
     func projectInputs(_ x: MLXArray, batch: Int, sequence: Int) -> (
         qkv: MLXArray, z: MLXArray, b: MLXArray, a: MLXArray
     ) {
-        (
-            inProjQKV(x), inProjZ(x).reshaped(batch, sequence, valueHeads, valueHeadDim),
-            inProjB(x), inProjA(x)
-        )
+        Qwen35GatedDeltaInputProjection.project(
+            x, by: fusedInputProjection, inputProjections, batch: batch, sequence: sequence,
+            heads: valueHeads, headWidth: valueHeadDim)
+    }
+
+    /// The four input projections, in the order of the fused rows.
+    private var inputProjections: [Linear] {
+        Qwen35GatedDeltaInputProjection.ordered(
+            qkv: inProjQKV, z: inProjZ, b: inProjB, a: inProjA)
+    }
+
+    @discardableResult
+    override func update(
+        parameters: ModuleParameters, verify: VerifyUpdate, path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        try fusedInputProjection.invalidating(afterUpdating: parameters) {
+            try super.update(
+                parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+        }
+    }
+
+    override func updateModule(key: String, _ value: Any) throws {
+        try fusedInputProjection.invalidating(afterReplacing: key) {
+            try super.updateModule(key: key, value)
+        }
+    }
+
+    /// Whether the four input projections run as one matmul; see
+    /// ``FusedQuantizedProjectionGroup/isEnabled``.
+    var fusedInputProjectionEnabled: Bool {
+        get { fusedInputProjection.isEnabled }
+        set { fusedInputProjection.isEnabled = newValue }
+    }
+
+    /// Whether one matmul computes the four input projections.
+    var hasFusedInputProjection: Bool { fusedInputProjection.isPrepared }
+
+    /// Fuses the four input projections; see ``FusedQuantizedProjectionGroup``. The model
+    /// loader calls this before it publishes the model, after any tensor-parallel split; a
+    /// forward never does.
+    ///
+    /// - Returns: Whether one matmul computes the four projections.
+    @discardableResult
+    func prepareFusedInputProjection() throws -> Bool {
+        try fusedInputProjection.prepare(inputProjections, in: self)
+    }
+
+    /// The fused input projection as compile state of `trace`; see
+    /// ``FusedQuantizedProjectionGroup/traceState(of:)``.
+    func fusedProjectionTraceState(of trace: any CompiledTraceInvalidating) -> [Module] {
+        fusedInputProjection.traceState(of: trace)
     }
 
     /// The gated delta net of `x` after the state in `cache`.
@@ -440,6 +492,24 @@ final class Qwen4ExpDecoderLayer: Module {
             lowRank: c.hyperConnectionLowRank, eps: c.rmsNormEps, combinesBlock: true)
     }
 
+    /// Fuses the projections of this layer that read one input: the four input projections of
+    /// the gated delta net, or the query, key, value and indexer projections of the attention.
+    /// The model loader calls this before it publishes the model.
+    func prepareFusedProjections() throws {
+        _ = try linearAttn?.prepareFusedInputProjection()
+        _ = try selfAttn?.prepareFusedProjection()
+    }
+
+    /// The fused projections of this layer as compile state of `trace`, which they drop when
+    /// their fusion turns off.
+    ///
+    /// - Parameter trace: The trace that runs this layer.
+    /// - Returns: The fused projections the layer holds.
+    func fusedProjectionTraceState(of trace: any CompiledTraceInvalidating) -> [Module] {
+        (linearAttn?.fusedProjectionTraceState(of: trace) ?? [])
+            + (selfAttn?.fusedProjectionTraceState(of: trace) ?? [])
+    }
+
     /// A new cache for this layer.
     func makeCache() -> KVCache {
         switch kind {
@@ -641,6 +711,15 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
     /// `CacheList` of the attention and the indexer `KVCacheSimple` for a full-attention layer.
     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
         model.layers.map { $0.makeCache() }
+    }
+
+    /// Fuses the projections of each decoder layer that read one input; see
+    /// ``Qwen4ExpDecoderLayer/prepareFusedProjections()``. The loader calls this after the
+    /// checkpoint and any tensor-parallel split, so the fusion holds the rows of this process.
+    public func prepare() throws {
+        for layer in model.layers {
+            try layer.prepareFusedProjections()
+        }
     }
 
     /// The MTP head and the vision tower, which this text model never reads.
