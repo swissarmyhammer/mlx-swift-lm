@@ -598,20 +598,26 @@ final class Qwen4ExpDecoderLayer: Module {
 
     // MARK: - Compiled decode pieces
 
-    /// The whole linear layer over one decode token with its cache slots passed in and out,
-    /// the body a compiled decode trace runs.
+    /// The whole linear layer over the tokens of a decode step or of a speculative verify with
+    /// its cache slots passed in and out, the body a compiled decode trace runs.
     ///
     /// - Parameters:
-    ///   - hyper: the streams, `[B, 1, streamCount * hiddenSize]`.
-    ///   - ids: the token ids, `[B, 1]`, for the PLE.
-    ///   - slots: the cache slots of the layer before the token, in slot order: the gated
+    ///   - hyper: the streams, `[B, S, streamCount * hiddenSize]`.
+    ///   - ids: the token ids, `[B, S]`, for the PLE.
+    ///   - slots: the cache slots of the layer before the tokens, in slot order: the gated
     ///     delta net's two, then the PLE's two for a layer with a PLE.
-    /// - Returns: the streams after the layer, and the slots after the token.
-    func linearDecodeBody(_ hyper: MLXArray, ids: MLXArray, slots: [MLXArray]) -> (
-        hyper: MLXArray, slots: [MLXArray]
-    ) {
+    ///   - keepsSnapshots: whether the call is a speculative verify, which keeps what a rollback
+    ///     of its rejected tokens restores.
+    /// - Returns: the streams after the layer, the slots after the tokens, and for a verify the
+    ///   rollback arrays: the snapshot slots of
+    ///   ``GatedDeltaDecodeKernel/Snapshots/traceArrays``, then the input window of each PLE
+    ///   slot, in slot order; none for a decode step.
+    func linearDecodeBody(
+        _ hyper: MLXArray, ids: MLXArray, slots: [MLXArray], keepsSnapshots: Bool
+    ) -> (hyper: MLXArray, slots: [MLXArray], rollback: [MLXArray]) {
         var h = hyper
         var pleSlots: [MLXArray] = []
+        var pleWindows: [MLXArray] = []
         if let ple {
             let step = ple.forward(
                 h, ids: ids, convState: slots[Qwen4ExpPLECacheSlot.convState],
@@ -619,6 +625,7 @@ final class Qwen4ExpDecoderLayer: Module {
                 lengths: nil)
             h = h + step.update
             pleSlots = [step.convState, step.ngramContext]
+            pleWindows = [step.convWindow, step.ngramWindow]
         }
         guard let linearAttn else {
             preconditionFailure("only a linear layer has a gated delta net")
@@ -627,15 +634,20 @@ final class Qwen4ExpDecoderLayer: Module {
         let step = linearAttn.forward(
             input, convState: slots[Qwen4ExpGatedDeltaNet.convStateSlot],
             recState: slots[Qwen4ExpGatedDeltaNet.recurrentStateSlot], mask: nil, lengths: nil,
-            keepsSnapshots: false)
+            keepsSnapshots: keepsSnapshots)
         h = Qwen4ExpGatedResidual.inject(step.output, into: h, scales: inject)
-        return (feedForward(h), [step.convState, step.recurrentState] + pleSlots)
+        let slotsAfter = [step.convState, step.recurrentState] + pleSlots
+        guard keepsSnapshots else { return (feedForward(h), slotsAfter, []) }
+        guard let snapshots = step.snapshots else {
+            preconditionFailure("a verify of two tokens or more keeps its snapshot slots")
+        }
+        return (feedForward(h), slotsAfter, snapshots.traceArrays + pleWindows)
     }
 
-    /// The head of a full-attention layer over one decode token: the attention hyper
-    /// connection and the projections before RoPE and the KV write.
+    /// The head of a full-attention layer over the tokens of a decode step or of a speculative
+    /// verify: the attention hyper connection and the projections before RoPE and the KV write.
     ///
-    /// - Parameter hyper: the streams, `[B, 1, streamCount * hiddenSize]`.
+    /// - Parameter hyper: the streams, `[B, S, streamCount * hiddenSize]`.
     /// - Returns: the inject scales of the attention output, and the projections.
     func attentionHead(_ hyper: MLXArray) -> (
         inject: MLXArray, projections: Qwen4ExpAttentionProjections
@@ -705,6 +717,12 @@ public final class Qwen4ExpModelInner: Module {
     /// The compiled trace of each segment of a decode step.
     let compiledSegments: CompiledDecodeSegmentCache<Qwen4ExpModelInner>
 
+    /// The same segments for a speculative verify, one schedule for each
+    /// ``CompiledVerifyShape``: the segments run every token of the verify, and each linear
+    /// layer also gives back what a rollback restores.
+    let compiledVerifySegments:
+        KeyedCompiledDecodeSegmentCaches<Qwen4ExpModelInner, CompiledVerifyShape>
+
     init(_ configuration: Qwen4ExpTextConfiguration) {
         let c = configuration
         _embedTokens.wrappedValue = Embedding(
@@ -722,7 +740,17 @@ public final class Qwen4ExpModelInner: Module {
             state: { inner, index in
                 inner.decodeSegmentTraceState(at: index, of: inner.compiledSegments)
             },
-            body: { inner, index, arguments in inner.decodeSegmentBody(at: index, arguments) })
+            body: { inner, index, arguments in
+                inner.decodeSegmentBody(at: index, arguments, verify: nil)
+            })
+        compiledVerifySegments = KeyedCompiledDecodeSegmentCaches(
+            count: decodeSchedule.segments.count,
+            state: { inner, index in
+                inner.decodeSegmentTraceState(at: index, of: inner.compiledVerifySegments)
+            },
+            body: { inner, shape, index, arguments in
+                inner.decodeSegmentBody(at: index, arguments, verify: shape)
+            })
         super.init()
     }
 
@@ -745,12 +773,13 @@ public final class Qwen4ExpModelInner: Module {
         ).streams
     }
 
-    /// The streams after the last decoder layer and, for a decode step through the compiled
-    /// schedule, their mix.
+    /// The streams after the last decoder layer and, for a step through the compiled schedule,
+    /// their mix.
     ///
-    /// A decode step of one token over caches that hold their states runs through the
-    /// compiled segments of ``decodeSchedule``; every other call takes the general path, which
-    /// leaves the mix to the caller.
+    /// A decode step of one token, and a speculative verify of
+    /// ``CompiledVerifyShape/tokenRange`` tokens that keeps its snapshots, over caches that hold
+    /// their states, run through the compiled segments of ``decodeSchedule``; every other call
+    /// takes the general path, which leaves the mix to the caller.
     ///
     /// - Parameters:
     ///   - ids: the token ids, `[B, S]`.
@@ -763,8 +792,8 @@ public final class Qwen4ExpModelInner: Module {
         _ ids: MLXArray, cache: [KVCache]?, keepsSnapshots: Bool = false,
         compiledDecode: Bool = true
     ) -> (streams: MLXArray, merged: MLXArray?) {
-        if compiledDecode, !keepsSnapshots, let cache,
-            let step = compiledDecodeStep(ids, cache: cache)
+        if compiledDecode, let cache,
+            let step = compiledStep(ids, cache: cache, keepsSnapshots: keepsSnapshots)
         {
             return (step.streams, step.merged)
         }

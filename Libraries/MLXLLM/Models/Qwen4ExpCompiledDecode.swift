@@ -1,20 +1,21 @@
 // Copyright © 2026 Apple Inc.
 
-// The compiled decode schedule of `qwen4_exp`: the decode step of the model as compiled
-// segments, split at the KV write of each full-attention layer, as Qwen 3.5 runs its step
-// (`CompiledDecodeSchedule`). A `qwen4_exp` layer reads its cache slots differently from a
-// Qwen 3.5 layer — the hyper-connection streams, the PLE slots and token ids of a linear layer,
-// and the indexer of a full-attention layer — so this schedule keeps the segment layout of
-// ``CompiledDecodeSegment`` and the trace cache of ``CompiledDecodeSegmentCache``, and runs
-// its own segment bodies and its own attention step.
+// The compiled decode schedule of `qwen4_exp`: the decode step and the speculative verify of the
+// model as compiled segments, split at the KV write of each full-attention layer, as Qwen 3.5
+// runs its step and its verify (`CompiledDecodeSchedule`). A `qwen4_exp` layer reads its cache
+// slots differently from a Qwen 3.5 layer — the hyper-connection streams, the PLE slots and token
+// ids of a linear layer, and the indexer of a full-attention layer — so this schedule keeps the
+// segment layout of ``CompiledDecodeSegment`` and the trace caches of
+// ``CompiledDecodeSegmentCache`` and ``KeyedCompiledDecodeSegmentCaches``, and runs its own
+// segment bodies and its own attention step.
 
 import Foundation
 import MLX
 import MLXLMCommon
 import MLXNN
 
-/// The segments of a `qwen4_exp` decode step, and the runner that steps the caches of the model
-/// through them.
+/// The segments of a `qwen4_exp` decode step or speculative verify, and the runner that steps
+/// the caches of the model through them.
 ///
 /// Each segment runs, in one compiled trace, the tail of the full-attention layer before it,
 /// its linear layers with their cache slots passed in and out, and the head of the
@@ -22,6 +23,10 @@ import MLXNN
 /// layer over its cache: RoPE, the indexer, the KV write and the attention, which no trace can
 /// hold because the cache grows at each token. The last segment ends with the final mixer of the
 /// streams.
+///
+/// A verify of a ``CompiledVerifyShape`` runs the same segments over all of its tokens, in a
+/// trace of its own; each linear layer then also gives back what a rollback of its rejected
+/// tokens restores, which the runner keeps in its `MambaCache`.
 struct Qwen4ExpDecodeSchedule: Sendable {
 
     /// The segments of a step, in order.
@@ -83,25 +88,32 @@ struct Qwen4ExpDecodeSchedule: Sendable {
         let attention: [CacheList?]
     }
 
-    /// The caches of a decode step over `ids`, or `nil` when the step takes the general path:
-    /// a step of more than one token, a cache list that does not hold one cache for each layer,
-    /// a linear cache without every slot (a first token) or with a batch mask, or an attention
-    /// cache that needs a mask or does not fit (``fitsCompiledDecodeSchedule(_:)``).
+    /// The caches of a decode step or of a verify of `verify` over `ids`, or `nil` when the step
+    /// takes the general path: a step of other tokens than the shape holds, a cache list that
+    /// does not hold one cache for each layer, a linear cache without every slot (a first
+    /// token), with a batch mask or, for a verify, without rollback slots (not a `MambaCache`),
+    /// or an attention cache that does not fit (``fitsCompiledDecodeSchedule(_:)``) or, for a
+    /// decode step, needs a mask.
     ///
     /// Cache kinds can change mid-generation, so a model asks again on every step.
     ///
     /// - Parameters:
     ///   - cache: The cache of each decoder layer.
     ///   - ids: The token ids of the step, `[B, S]`.
+    ///   - verify: The shape of a verify, or `nil` for a decode step.
     /// - Returns: The caches of the step, or `nil`.
-    func caches(_ cache: [KVCache], ids: MLXArray) -> Caches? {
-        guard ids.dim(1) == GatedDeltaDecodeKernel.decodeTokens, cache.count == slotCounts.count
+    func caches(_ cache: [KVCache], ids: MLXArray, verify: CompiledVerifyShape?) -> Caches? {
+        guard ids.dim(1) == Self.tokens(of: verify), cache.count == slotCounts.count
         else { return nil }
         let linear = segments.map { segment in
-            segment.linearLayers.compactMap { linearCache(cache[$0], layer: $0, ids: ids) }
+            segment.linearLayers.compactMap {
+                linearCache(cache[$0], layer: $0, ids: ids, verify: verify)
+            }
         }
         let attention = segments.map { segment in
-            segment.attentionPreLayer.flatMap { attentionCache(cache[$0], ids: ids) }
+            segment.attentionPreLayer.flatMap {
+                attentionCache(cache[$0], ids: ids, verify: verify)
+            }
         }
         let linearFit = zip(segments, linear).allSatisfy {
             $0.linearLayers.count == $1.count
@@ -113,39 +125,133 @@ struct Qwen4ExpDecodeSchedule: Sendable {
         return Caches(linear: linear, attention: attention)
     }
 
-    /// The cache of linear layer `layer` when it holds every slot and no batch mask.
-    private func linearCache(_ cache: KVCache, layer: Int, ids: MLXArray) -> ArraysCache? {
-        guard let cache = cache as? ArraysCache, cache.makeMask(N: ids.dim(1)) == nil,
+    /// The tokens of a step: one for a decode step, the tokens of the shape for a verify.
+    ///
+    /// - Parameter verify: The shape of a verify, or `nil` for a decode step.
+    /// - Returns: The tokens of the step.
+    static func tokens(of verify: CompiledVerifyShape?) -> Int {
+        verify?.tokens ?? GatedDeltaDecodeKernel.decodeTokens
+    }
+
+    /// The cache of linear layer `layer` when it holds every slot and no batch mask, and for a
+    /// verify keeps rollback slots.
+    private func linearCache(
+        _ cache: KVCache, layer: Int, ids: MLXArray, verify: CompiledVerifyShape?
+    ) -> ArraysCache? {
+        guard let cache = cache as? ArraysCache, verify == nil || cache is MambaCache,
+            cache.makeMask(N: ids.dim(1)) == nil,
             (0 ..< slotCounts[layer]).allSatisfy({ cache[$0] != nil })
         else { return nil }
         return cache
     }
 
-    /// The cache of a full-attention layer when its children fit the schedule and the step
-    /// needs no attention mask.
-    private func attentionCache(_ cache: KVCache, ids: MLXArray) -> CacheList? {
+    /// The cache of a full-attention layer when its children fit the schedule and, for a
+    /// decode step, the step needs no attention mask. A verify takes the mask of
+    /// ``attentionMask(_:ids:)``.
+    private func attentionCache(_ cache: KVCache, ids: MLXArray, verify: CompiledVerifyShape?)
+        -> CacheList?
+    {
         guard let list = cache as? CacheList,
             [Qwen4ExpAttentionCacheChild.attention, Qwen4ExpAttentionCacheChild.indexer]
-                .allSatisfy({ fitsCompiledDecodeSchedule(list[$0]) }),
+                .allSatisfy({ fitsCompiledDecodeSchedule(list[$0]) })
+        else { return nil }
+        guard verify == nil else { return list }
+        guard
             case .none = createAttentionMask(
                 h: ids, cache: list[Qwen4ExpAttentionCacheChild.attention])
         else { return nil }
         return list
     }
 
-    /// Runs the segments of a step in order: each linear layer writes its slots into its cache
-    /// and advances it by the token, and each full-attention layer runs `attention` between two
-    /// segments.
+    /// The attention mask of a step over `ids`, the same for each full-attention layer, as the
+    /// general path makes it: the mask the attention cache of the first full-attention layer
+    /// makes, or `.none` for a model with no such layer.
     ///
     /// - Parameters:
-    ///   - ids: The token ids of the step, `[B, 1]`.
-    ///   - caches: The caches of the step, from ``caches(_:ids:)``.
+    ///   - caches: The caches of the step, from ``caches(_:ids:verify:)``.
+    ///   - ids: The token ids of the step, `[B, S]`.
+    /// - Returns: The mask mode of the step.
+    func attentionMask(_ caches: Caches, ids: MLXArray)
+        -> MLXFast.ScaledDotProductAttentionMaskMode
+    {
+        caches.attention.lazy.compactMap { $0 }.first.map {
+            createAttentionMask(h: ids, cache: $0[Qwen4ExpAttentionCacheChild.attention])
+        } ?? .none
+    }
+
+    /// The outputs of linear layer `layer` in a segment: its slots and, for a verify, its
+    /// rollback arrays: the snapshot slots, then one window for each slot past the two of the
+    /// gated delta net.
+    private func outputCount(ofLayer layer: Int, verify: CompiledVerifyShape?) -> Int {
+        guard verify != nil else { return slotCounts[layer] }
+        let windows = slotCounts[layer] - Qwen4ExpGatedDeltaNet.cacheSlotCount
+        return slotCounts[layer] + GatedDeltaDecodeKernel.Snapshots.traceArrayCount + windows
+    }
+
+    /// Writes what linear layer `layer` gave back into its cache: its slots, then, for a verify,
+    /// the windows of its PLE slots and the snapshot slots of its gated delta net, as the
+    /// general path of the layer saves them. The cache advances by the tokens of the step.
+    ///
+    /// - Parameters:
+    ///   - outputs: The outputs of the layer, ``outputCount(ofLayer:verify:)`` of them.
+    ///   - layer: The decoder layer.
+    ///   - cache: The cache of the layer.
+    ///   - verify: The shape of a verify, or `nil` for a decode step.
+    private func commit(
+        _ outputs: ArraySlice<MLXArray>, layer: Int, to cache: ArraysCache,
+        verify: CompiledVerifyShape?
+    ) {
+        let slots = outputs.prefix(slotCounts[layer])
+        for (slot, state) in slots.enumerated() {
+            cache[slot] = state
+        }
+        if let verify {
+            keepRollback(outputs.dropFirst(slots.count), of: cache, verify: verify)
+        }
+        cache.advance(Self.tokens(of: verify))
+    }
+
+    /// Keeps the rollback arrays of a linear layer in its cache, before the cache advances: the
+    /// window of each PLE slot (``MambaCache/saveSpeculativeWindow(_:ofSlot:stateRows:)``),
+    /// then the snapshot slots of the gated delta net, which take the windows.
+    ///
+    /// - Parameters:
+    ///   - rollback: The snapshot slots of ``GatedDeltaDecodeKernel/Snapshots/traceArrays``,
+    ///     then one window for each PLE slot, in slot order.
+    ///   - cache: The cache of the layer.
+    ///   - verify: The shape of the verify.
+    private func keepRollback(
+        _ rollback: ArraySlice<MLXArray>, of cache: ArraysCache, verify: CompiledVerifyShape
+    ) {
+        guard let cache = cache as? MambaCache else {
+            preconditionFailure("a verify that keeps snapshots runs over a MambaCache")
+        }
+        let snapshots = rollback.prefix(GatedDeltaDecodeKernel.Snapshots.traceArrayCount)
+        let windows = rollback.dropFirst(snapshots.count)
+        // A window holds the state of its slot, then one row per token of the verify.
+        for (slot, window) in zip(Qwen4ExpGatedDeltaNet.cacheSlotCount..., windows) {
+            cache.saveSpeculativeWindow(
+                window, ofSlot: slot, stateRows: window.dim(1) - verify.tokens)
+        }
+        cache.saveSpeculativeSnapshots(
+            GatedDeltaDecodeKernel.Snapshots(traceArrays: Array(snapshots)))
+    }
+
+    /// Runs the segments of a step in order: each linear layer writes its slots (and for a
+    /// verify its rollback arrays) into its cache and advances it by the tokens, and each
+    /// full-attention layer runs `attention` between two segments.
+    ///
+    /// - Parameters:
+    ///   - ids: The token ids of the step, `[B, S]`.
+    ///   - caches: The caches of the step, from ``caches(_:ids:verify:)``.
+    ///   - verify: The shape of a verify, or `nil` for a decode step.
     ///   - runSegment: Runs segment `index` over its flat argument list.
     ///   - attention: Runs the attention of a full-attention layer over its cache, and gives
     ///     back the output of its heads.
     /// - Returns: The streams after the last layer, and their mix.
     func run(
-        _ ids: MLXArray, caches: Caches, segment runSegment: (Int, [MLXArray]) -> [MLXArray],
+        _ ids: MLXArray, caches: Caches, verify: CompiledVerifyShape?,
+        segment runSegment: (Int, [MLXArray]) -> [MLXArray],
         attention: (Int, CacheList, Qwen4ExpAttentionProjections) -> MLXArray
     ) -> (streams: MLXArray, merged: MLXArray) {
         var carry = ids
@@ -160,11 +266,11 @@ struct Qwen4ExpDecodeSchedule: Sendable {
             carry = outputs[Argument.carry]
             var position = Argument.carry + 1
             for (layer, cache) in linear {
-                for slot in 0 ..< slotCounts[layer] {
-                    cache[slot] = outputs[position + slot]
-                }
-                position += slotCounts[layer]
-                cache.advance(GatedDeltaDecodeKernel.decodeTokens)
+                let count = outputCount(ofLayer: layer, verify: verify)
+                commit(
+                    outputs[position ..< position + count], layer: layer, to: cache,
+                    verify: verify)
+                position += count
             }
             pendingTail = []
             if let layer = segment.attentionPreLayer, let cache = caches.attention[index] {
@@ -188,18 +294,22 @@ struct Qwen4ExpDecodeSchedule: Sendable {
 
 extension Qwen4ExpModelInner {
 
-    /// Runs segment `index` of a decode step, as the body of its trace.
+    /// Runs segment `index` of a decode step or of a verify of `verify`, as the body of its
+    /// trace.
     ///
     /// In: ``Qwen4ExpDecodeSchedule/Argument``, then the slots of each linear layer. Out: the
-    /// streams, the slots of each linear layer after the token, then the
-    /// ``Qwen4ExpDecodeSchedule/HeadOutput`` arrays of a segment that closes with an attention
-    /// head, or the mix of the streams for the last segment.
+    /// streams, the slots of each linear layer after the tokens (followed, for a verify, by its
+    /// rollback arrays), then the ``Qwen4ExpDecodeSchedule/HeadOutput`` arrays of a segment that
+    /// closes with an attention head, or the mix of the streams for the last segment.
     ///
     /// - Parameters:
     ///   - index: The segment.
     ///   - arguments: The flat argument list.
+    ///   - verify: The shape of a verify, or `nil` for a decode step.
     /// - Returns: The flat output list.
-    func decodeSegmentBody(at index: Int, _ arguments: [MLXArray]) -> [MLXArray] {
+    func decodeSegmentBody(at index: Int, _ arguments: [MLXArray], verify: CompiledVerifyShape?)
+        -> [MLXArray]
+    {
         typealias Argument = Qwen4ExpDecodeSchedule.Argument
         let segment = decodeSchedule.segments[index]
         let ids = arguments[Argument.ids]
@@ -218,9 +328,10 @@ extension Qwen4ExpModelInner {
         for layer in segment.linearLayers {
             let count = decodeSchedule.slotCounts[layer]
             let step = layers[layer].linearDecodeBody(
-                hyper, ids: ids, slots: Array(arguments[position ..< position + count]))
+                hyper, ids: ids, slots: Array(arguments[position ..< position + count]),
+                keepsSnapshots: verify != nil)
             hyper = step.hyper
-            slots += step.slots
+            slots += step.slots + step.rollback
             position += count
         }
         guard let head = segment.attentionPreLayer else {
@@ -256,28 +367,60 @@ extension Qwen4ExpModelInner {
         return modules
     }
 
-    /// One decode step through the compiled segments, or `nil` when the step takes the general
-    /// path; see ``Qwen4ExpDecodeSchedule/caches(_:ids:)``.
+    /// One step through a compiled schedule, or `nil` when the step takes the general path: a
+    /// decode step that keeps no snapshots, or a speculative verify of
+    /// ``CompiledVerifyShape/tokenRange`` tokens that keeps them; see
+    /// ``Qwen4ExpDecodeSchedule/caches(_:ids:verify:)``.
     ///
     /// - Parameters:
     ///   - ids: The token ids of the step.
     ///   - cache: The cache of each layer.
+    ///   - keepsSnapshots: Whether the step is a speculative verify whose rejected tokens a
+    ///     rollback rewinds in place.
     /// - Returns: The streams after the last layer and their mix, or `nil`.
-    func compiledDecodeStep(_ ids: MLXArray, cache: [KVCache]) -> (
+    func compiledStep(_ ids: MLXArray, cache: [KVCache], keepsSnapshots: Bool) -> (
         streams: MLXArray, merged: MLXArray
     )? {
-        guard !training, let caches = decodeSchedule.caches(cache, ids: ids) else { return nil }
+        guard keepsSnapshots else { return compiledStep(ids, cache: cache, verify: nil) }
+        return CompiledVerifyShape(tokens: ids.dim(1)).flatMap {
+            compiledStep(ids, cache: cache, verify: $0)
+        }
+    }
+
+    /// One decode step, or one verify of `verify`, through the compiled segments of its shape,
+    /// or `nil` when the caches do not suit the schedule.
+    ///
+    /// Each attention layer runs its projections over the cache with the mask of the general
+    /// path: none for a decode step, the causal mask of the first attention cache for a verify.
+    ///
+    /// - Parameters:
+    ///   - ids: The token ids of the step.
+    ///   - cache: The cache of each layer.
+    ///   - verify: The shape of a verify, or `nil` for a decode step.
+    /// - Returns: The streams after the last layer and their mix, or `nil`.
+    private func compiledStep(_ ids: MLXArray, cache: [KVCache], verify: CompiledVerifyShape?)
+        -> (streams: MLXArray, merged: MLXArray)?
+    {
+        guard !training, let caches = decodeSchedule.caches(cache, ids: ids, verify: verify)
+        else { return nil }
+        let mask = decodeSchedule.attentionMask(caches, ids: ids)
         return decodeSchedule.run(
-            ids, caches: caches,
-            segment: { index, arguments in compiledSegments(self, at: index, arguments) },
+            ids, caches: caches, verify: verify,
+            segment: { index, arguments in
+                guard let verify else { return compiledSegments(self, at: index, arguments) }
+                return compiledVerifySegments(self, key: verify, at: index, arguments)
+            },
             attention: { layer, cache, projections in
                 guard let attention = layers[layer].selfAttn else {
                     preconditionFailure("only a full-attention layer has an attention")
                 }
-                return attention.attend(projections, mask: .none, cache: cache)
+                return attention.attend(projections, mask: mask, cache: cache)
             })
     }
 
     /// The compiled segment traces of a decode step that have run.
     var compiledDecodeSegmentCount: Int { compiledSegments.compiledCount }
+
+    /// The compiled segment traces of every verify shape that has run.
+    var compiledVerifySegmentCount: Int { compiledVerifySegments.compiledCount }
 }
