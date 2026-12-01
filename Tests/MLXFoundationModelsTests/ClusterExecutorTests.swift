@@ -147,6 +147,34 @@ struct ClusterExecutorTests {
         #expect((clustered[1].usage.first?.cachedPromptTokenCount ?? 0) > 0)
     }
 
+    /// The quantization each new cache of an 8-bit clustered model carries to its worker: the
+    /// affine 8-bit configuration of the model, from the `Executor.kvCache` task-local through
+    /// `Executor.makeParameters` and `ClusterLanguageModel.newCache(parameters:)`.
+    private static let eightBitQuantization = RemoteKVCacheQuantization(
+        bits: AffineKVCacheConfiguration.eightBit.bits,
+        groupSize: AffineKVCacheConfiguration.eightBit.groupSize,
+        compressionStart: AffineKVCacheConfiguration.eightBit.compressionStart,
+        compatibility: .requireAtLeastOneLayer)
+
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    @Test
+    func aTurnUnderAnEightBitKVCacheCarriesTheQuantizationToTheWorker() async throws {
+        let weights = try makeScriptedWeightsDirectory()
+        defer { try? FileManager.default.removeItem(at: weights) }
+        let models = try Self.eightBitModels(weights: weights)
+
+        _ = try await Self.respond(
+            models.clustered, to: [models.fixture.text(for: Self.prompt)])
+
+        // A new cache of no quantization stays in the list as nil, and fails the check.
+        let quantizations = models.worker.requests.compactMap {
+            request -> RemoteKVCacheQuantization?? in
+            guard case .newCache(_, let quantization) = request.op else { return nil }
+            return .some(quantization)
+        }
+        #expect(Set(quantizations) == [Self.eightBitQuantization])
+    }
+
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     @Test
     func anAllowedToolTurnWritesTheLocalText() async throws {

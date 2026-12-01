@@ -307,9 +307,15 @@ struct QuantizedAttentionOperands {
     /// The SDPA of MLX over the queries and the dequantized keys and values,
     /// in float32.
     func dequantizedReference(causal: Bool) -> MLXArray {
+        dequantizedReference(mask: causal ? .causal : .none)
+    }
+
+    /// The SDPA of MLX over the queries and the dequantized keys and values,
+    /// in float32, with `mask`.
+    func dequantizedReference(mask: MLXFast.ScaledDotProductAttentionMaskMode) -> MLXArray {
         MLXFast.scaledDotProductAttention(
             queries: queries.asType(.float32), keys: dequantizedRows(keys),
-            values: dequantizedRows(values), scale: scale, mask: causal ? .causal : .none)
+            values: dequantizedRows(values), scale: scale, mask: mask)
     }
 
     /// Checks that the kernels run over the operands, that their output has

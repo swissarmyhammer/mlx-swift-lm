@@ -29,8 +29,12 @@ import MLXVLM
 /// `ShardCheck tiny-families` and `ShardCheck tiny-checkpoint <family> <directory>` write tiny
 /// checkpoints instead; see ``TinyCheckpointCommand``.
 ///
+/// With `--kv-bits <bits>` (and `--kv-group-size <size>`, 64 by default) every run quantizes
+/// its attention KV caches from the first position, as a generation with `kvBits` does: each
+/// rank quantizes the caches of its own heads.
+///
 /// Usage: `ShardCheck <model-directory> <output.npy> [--tokens 1,2,3] [--decode-steps 8]
-/// [--teacher-forcing reference.json | --announce]`
+/// [--kv-bits 8 [--kv-group-size 64]] [--teacher-forcing reference.json | --announce]`
 @main
 struct ShardCheck {
 
@@ -85,7 +89,7 @@ struct ShardCheck {
         let forcedTokens = try reference?.forcedTokens(decodeSteps: arguments.decodeSteps)
         let run = try GreedyRun.run(
             model: context.model, prompt: prompt, decodeSteps: arguments.decodeSteps,
-            forcedTokens: forcedTokens)
+            forcedTokens: forcedTokens, kvCache: arguments.kvCacheParameters)
         guard rank == 0 else { return }
 
         try NumpyFile.write(run.logits, to: arguments.output)
@@ -156,11 +160,12 @@ struct ShardCheck {
             let transport = AnnouncingTransport(executor: executor, group: group)
             run = try GenerationRun(
                 model: ClusterLanguageModel.connect(over: transport), prompt: prompt,
-                decodeSteps: arguments.decodeSteps)
+                decodeSteps: arguments.decodeSteps, kvCache: arguments.kvCacheParameters)
             try transport.endRun()
         } else {
             run = try GenerationRun(
-                model: model, prompt: prompt, decodeSteps: arguments.decodeSteps)
+                model: model, prompt: prompt, decodeSteps: arguments.decodeSteps,
+                kvCache: arguments.kvCacheParameters)
         }
         try writeReport(
             arguments, groupSize: rankCount, prompt: prompt, tokens: run.tokens,
@@ -235,6 +240,16 @@ struct Arguments {
     let decodeSteps: Int
     /// What the run feeds and records.
     let mode: Mode
+    /// The bits of the quantized KV caches, or nil for full precision.
+    let kvBits: Int?
+    /// The elements that share one scale of the quantized KV caches.
+    let kvGroupSize: Int
+
+    /// The KV-cache fields of the generate parameters of every run: the quantization of
+    /// ``kvBits`` in groups of ``kvGroupSize`` from the first position, or none.
+    var kvCacheParameters: GenerateParameters {
+        GenerateParameters(kvBits: kvBits, kvGroupSize: kvGroupSize, quantizedKVStart: 0)
+    }
 
     /// What a ``ShardCheck`` run feeds and records.
     enum Mode {
@@ -252,21 +267,24 @@ struct Arguments {
         var tokens: [Int]?
         var decodeSteps = Self.defaultDecodeSteps
         var mode = Mode.freeRunning
+        var kvBits: Int?
+        var kvGroupSize = GenerateParameters().kvGroupSize
         var remaining = arguments[...]
         while let argument = remaining.popFirst() {
             switch argument {
             case "--tokens":
                 tokens = try Self.parseTokens(remaining.popFirst())
             case "--decode-steps":
-                guard let value = remaining.popFirst().flatMap(Int.init), value > 0 else {
-                    throw ShardCheckError.usage
-                }
-                decodeSteps = value
+                decodeSteps = try Self.parsePositive(remaining.popFirst())
             case "--teacher-forcing":
                 guard let path = remaining.popFirst() else { throw ShardCheckError.usage }
                 try mode.choose(.teacherForced(reference: URL(fileURLWithPath: path)))
             case "--announce":
                 try mode.choose(.announce)
+            case "--kv-bits":
+                kvBits = try Self.parsePositive(remaining.popFirst())
+            case "--kv-group-size":
+                kvGroupSize = try Self.parsePositive(remaining.popFirst())
             default:
                 positional.append(argument)
             }
@@ -277,6 +295,18 @@ struct Arguments {
         self.tokens = tokens
         self.decodeSteps = decodeSteps
         self.mode = mode
+        self.kvBits = kvBits
+        self.kvGroupSize = kvGroupSize
+    }
+
+    /// The positive integer of `value`.
+    ///
+    /// - Throws: ``ShardCheckError/usage`` for a missing value or one that is not positive.
+    private static func parsePositive(_ value: String?) throws -> Int {
+        guard let number = value.flatMap(Int.init), number > 0 else {
+            throw ShardCheckError.usage
+        }
+        return number
     }
 
     private static func parseTokens(_ value: String?) throws -> [Int] {
@@ -314,6 +344,7 @@ enum ShardCheckError: Error, CustomStringConvertible {
         switch self {
         case .usage:
             "usage: ShardCheck <model-directory> <output.npy> [--tokens 1,2,3] [--decode-steps 8] "
+                + "[--kv-bits 8 [--kv-group-size 64]] "
                 + "[--teacher-forcing reference.json | --announce]\n"
                 + "       ShardCheck tiny-families\n"
                 + "       ShardCheck tiny-checkpoint <family> <directory>"
@@ -350,12 +381,16 @@ struct GreedyRun {
     ///   - prompt: The prompt token ids.
     ///   - decodeSteps: The decode steps after the prefill.
     ///   - forcedTokens: The input after each step but the last, or nil to feed the argmax.
+    ///   - kvCache: The KV-cache fields of the run: the caches quantize under their plan after
+    ///     each step, as a generation quantizes them.
     /// - Returns: The logits, the tokens and the times of the steps.
     static func run(
-        model: any LanguageModel, prompt: [Int], decodeSteps: Int, forcedTokens: [Int]?
+        model: any LanguageModel, prompt: [Int], decodeSteps: Int, forcedTokens: [Int]?,
+        kvCache: GenerateParameters
     ) throws -> GreedyRun {
         let clock = ContinuousClock()
-        let cache = try model.newCache(parameters: nil)
+        var cache = try model.newCache(parameters: kvCache)
+        let plan = try kvCache.kvCachePlan()
         var rows: [MLXArray] = []
         var tokens: [Int] = []
         var input = prompt
@@ -366,6 +401,7 @@ struct GreedyRun {
             let row = model(text, cache: cache, state: nil).logits[0, -1].asType(.float32)
             let next = argMax(row)
             eval(row, next)
+            try plan.applyAndValidate(to: &cache)
             rows.append(row)
             tokens.append(next.item(Int.self))
             // After the last step the input goes unused, and the forced tokens have ended.

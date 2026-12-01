@@ -44,7 +44,11 @@
 # Env: SHARD_CHECK_WORK (output directory), SHARD_CHECK_PORT (first ring port),
 #      SHARD_CHECK_TOKENS (comma-separated prompt ids; default: an English sentence
 #      pre-tokenized per model family; ignored by --tiny), SHARD_CHECK_DECODE_STEPS (decode
-#      steps after the prefill; default: ShardCheck's 8), SHARD_CHECK_SKIP_BUILD=1,
+#      steps after the prefill; default: ShardCheck's 8), SHARD_CHECK_KV_BITS (quantize the
+#      attention KV caches of every run to these bits from the first position, each rank the
+#      caches of its own heads; default: full precision), SHARD_CHECK_KV_GROUP_SIZE (the group
+#      size of that quantization; default: ShardCheck's 64; the tiny qwen4_exp heads take 32),
+#      SHARD_CHECK_SKIP_BUILD=1,
 #      SHARD_CHECK_RING_TIMEOUT (seconds the ring processes of one check may run; default 3600,
 #      and 300 for --tiny).
 
@@ -143,6 +147,12 @@ check_model() {
     fi
     if [[ -n "${SHARD_CHECK_DECODE_STEPS:-}" ]]; then
         common_args+=(--decode-steps "$SHARD_CHECK_DECODE_STEPS")
+    fi
+    if [[ -n "${SHARD_CHECK_KV_BITS:-}" ]]; then
+        common_args+=(--kv-bits "$SHARD_CHECK_KV_BITS")
+    fi
+    if [[ -n "${SHARD_CHECK_KV_GROUP_SIZE:-}" ]]; then
+        common_args+=(--kv-group-size "$SHARD_CHECK_KV_GROUP_SIZE")
     fi
     local sharded_args=("${common_args[@]+"${common_args[@]}"}")
     if [[ "$mode" == teacher-forced || "$mode" == eval-order ]]; then

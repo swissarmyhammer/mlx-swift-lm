@@ -149,13 +149,19 @@ struct GenerationRun {
     /// The time of every later token together.
     let decodeTime: Duration
 
-    /// Generates `decodeSteps + 1` tokens greedily after `prompt`.
-    init(model: any LanguageModel, prompt: [Int], decodeSteps: Int) throws {
+    /// Generates `decodeSteps + 1` tokens greedily after `prompt`, with the KV-cache fields of
+    /// `kvCache`.
+    init(
+        model: any LanguageModel, prompt: [Int], decodeSteps: Int, kvCache: GenerateParameters
+    ) throws {
         let clock = ContinuousClock()
         let start = clock.now
         var iterator = try TokenIterator(
             input: LMInput(tokens: MLXArray(prompt.map(Int32.init))), model: model,
-            parameters: GenerateParameters(maxTokens: decodeSteps + 1, temperature: 0))
+            parameters: GenerateParameters(
+                maxTokens: decodeSteps + 1, kvBits: kvCache.kvBits,
+                kvGroupSize: kvCache.kvGroupSize, quantizedKVStart: kvCache.quantizedKVStart,
+                temperature: 0))
         var tokens: [Int] = []
         var prefillTime = Duration.zero
         while let token = iterator.next() {
