@@ -6,7 +6,7 @@
 // head of 256, the whole indexer of 4 heads of 128, a budget of 2048 keys in blocks of 4) over an
 // 8-bit KV cache, on random weights and random cached keys.
 //
-// It downloads nothing and holds nothing of the times: it prints them. Build for Release, or
+// It downloads nothing and holds nothing of the times: it logs them. Build for Release, or
 // the numbers measure the debug build:
 //
 //     xcodebuild test -skipPackagePluginValidation \
@@ -21,15 +21,24 @@
 // after the projections (`attend(rotated:mask:cache:leftPadding:)`), and the indexer selection
 // alone. Each call is trimmed away after it, so the context stays put.
 //
+// Every line goes to the unified log, in the subsystem `com.apple.FoundationModels-MLX` under the
+// category `Qwen4ExpIndexerContextProfile`. Read the lines after a run with:
+// `log show --info --last 1h --predicate 'subsystem == "com.apple.FoundationModels-MLX"'`
+//
 // `swift test` is BLIND to this file. No SwiftPM target holds `IntegrationTesting/`.
 
 import Foundation
 import MLX
 import MLXNN
 import Testing
+import os
 
 @testable import MLXLLM
 @testable import MLXLMCommon
+
+/// The log every measurement line of this suite goes to.
+private let measurementLog = Logger(
+    subsystem: "com.apple.FoundationModels-MLX", category: "Qwen4ExpIndexerContextProfile")
 
 @Suite(.serialized)
 struct Qwen4ExpIndexerContextProfileTests {
@@ -161,7 +170,12 @@ struct Qwen4ExpIndexerContextProfileTests {
                             attentions[index].attend(
                                 rotated: projections, mask: .causal, cache: caches[index])
                         ]
-                    }, reset: { caches.forEach { _ = $0.trim(tokens) } })
+                    },
+                    reset: {
+                        for cache in caches {
+                            _ = cache.trim(tokens)
+                        }
+                    })
                 var selected = true
                 let select = Self.stepMilliseconds(
                     { index in
@@ -177,15 +191,16 @@ struct Qwen4ExpIndexerContextProfileTests {
                         return [selection.top, selection.picked]
                     },
                     reset: {
-                        caches.forEach {
-                            _ = $0[Qwen4ExpAttentionCacheChild.indexer].trim(tokens)
+                        for cache in caches {
+                            _ = cache[Qwen4ExpAttentionCacheChild.indexer].trim(tokens)
                         }
                     })
-                print(
+                let measurement =
                     "\(Self.prefix) context \(context) tokens \(tokens): "
-                        + "attention \(String(format: "%.3f", attend)) ms, "
-                        + "indexer \(String(format: "%.3f", select)) ms per step of "
-                        + "\(Self.layers) layers")
+                    + "attention \(String(format: "%.3f", attend)) ms, "
+                    + "indexer \(String(format: "%.3f", select)) ms per step of "
+                    + "\(Self.layers) layers"
+                measurementLog.info("\(measurement, privacy: .public)")
                 #expect(selected, "a call past the budget selects blocks")
                 #expect(caches.allSatisfy { $0.offset == context })
             }
