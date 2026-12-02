@@ -206,13 +206,15 @@ package struct ClusterDecodeTokenIterator: TokenIteratorProcessing {
         tokenCount -= 1
     }
 
-    /// The steps of the next op: ``stepsPerOp``, no more than the token limit leaves. One while
+    /// The steps of the next op: ``stepsPerOp``, no more than the token limit leaves. One for the
+    /// op that feeds the first token, which the consumer waits on: the op returns its tokens
+    /// together, thus each step after its first would delay the first token. One while
     /// a layer of the cache waits to convert, so the caches convert after the same step a local
     /// generation converts them after; and no more than the cache can rewind all but the first
     /// of, so that ``finalizeGeneration()`` can rewind the steps the consumer does not take and
     /// no op leaves a token the ledger would not name.
     private var nextStepCount: Int {
-        guard !remote.status.awaitsQuantization else { return 1 }
+        guard tokenCount > 0, !remote.status.awaitsQuantization else { return 1 }
         let steps =
             maxTokens.map { Swift.max(1, Swift.min(stepsPerOp, $0 - tokenCount)) }
             ?? stepsPerOp

@@ -287,6 +287,32 @@ struct ClusterDecodeTests {
         #expect(Self.decodeStepCounts(worker).contains { $0 > 1 })
     }
 
+    /// The step counts of the op that carries the prompt and of the op that feeds the first
+    /// token: one step each, so the first token waits on one decode step only.
+    private static let promptAndFirstTokenStepCounts = [1, 1]
+
+    @Test(
+        "the op that gives the first token runs one step, so the first token waits on one step",
+        arguments: TargetKind.allCases)
+    func theOpThatGivesTheFirstTokenRunsOneStep(kind: TargetKind) throws {
+        let stream = try Self.stoppedStream(kind)
+
+        #expect(
+            Array(
+                Self.decodeStepCounts(stream.worker).prefix(
+                    Self.promptAndFirstTokenStepCounts.count))
+                == Self.promptAndFirstTokenStepCounts)
+    }
+
+    @Test("the op after the first token on a hybrid cache runs every step its checkpoints rewind")
+    func theOpAfterTheFirstTokenOnAHybridCacheRunsEveryStepItsCheckpointsRewind() throws {
+        let stream = try Self.stoppedStream(.hybrid)
+
+        #expect(
+            Self.decodeStepCounts(stream.worker).dropFirst(Self.promptAndFirstTokenStepCounts.count)
+                .first == MambaCache.mostStepCheckpoints + 1)
+    }
+
     @Test("a decode on a hybrid cache of a worker of the decode version runs one step an op")
     func aDecodeOnAHybridCacheOfAWorkerOfTheDecodeVersionRunsOneStepAnOp() async throws {
         let fixture = try Qwen35MTPFixture()

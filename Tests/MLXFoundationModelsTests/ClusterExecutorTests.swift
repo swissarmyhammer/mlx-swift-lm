@@ -460,10 +460,10 @@ struct ClusterExecutorTests {
     private static let forwardsBeforeLoss = 8
 
     /// The decode ops a worker runs after the prompt before it loses a member: the decode op
-    /// that carries the tail of the prompt and samples the first token, and the decode op of
-    /// several steps after it, thus the loss strikes the next decode op, in the middle of the
-    /// answer.
-    private static let decodeOpsBeforeLoss = 2
+    /// that carries the tail of the prompt and samples the first token, the decode op of one
+    /// step that feeds it, and the decode op of several steps after it, thus the loss strikes the
+    /// next decode op, in the middle of the answer.
+    private static let decodeOpsBeforeLoss = 3
 
     /// The member the worker loses.
     private static let lostMember = "m5u2.local"

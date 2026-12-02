@@ -574,9 +574,10 @@ struct ClusterLanguageModelTests {
         let fixture = try Qwen35MTPFixture()
         let worker = fixture.makeWorker()
         let context = try fixture.makeClusteredModelContext(worker: worker)
-        let decodeOpsAfterThePrompt = 1
-        // newCache, begin, the decode op that carries the prompt and the decode op of several
-        // steps after it succeed; the next decode op fails in the middle of the answer.
+        let decodeOpsAfterThePrompt = 2
+        // newCache, begin, the decode op that carries the prompt, the decode op of one step that
+        // feeds the first token and the decode op of several steps after it succeed; the next
+        // decode op fails in the middle of the answer.
         worker.failOps(after: 3 + decodeOpsAfterThePrompt)
 
         let decode = try await Self.decode(Self.prompt, context: context)
