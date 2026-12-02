@@ -154,7 +154,8 @@ final class Qwen3NextMLP: Module, UnaryLayer {
     @ModuleInfo(key: "up_proj") var upProj: Linear
 
     /// The gate and up projections as one matmul, once the loader of a
-    /// Qwen3.5 model prepares them.
+    /// Qwen3.5 model, or of a `qwen4_exp` model for its shared experts,
+    /// prepares them.
     private let fusedGateUp = FusedQuantizedProjectionGroup(keys: ["gate_proj", "up_proj"])
 
     /// The place of the gate projection among the gate/up outputs.
@@ -183,6 +184,13 @@ final class Qwen3NextMLP: Module, UnaryLayer {
         try fusedGateUp.invalidating(afterReplacing: key) {
             try super.updateModule(key: key, value)
         }
+    }
+
+    /// Whether the fused projection runs the call of a decode step; see
+    /// ``FusedQuantizedProjectionGroup/isEnabled``.
+    var fusedProjectionEnabled: Bool {
+        get { fusedGateUp.isEnabled }
+        set { fusedGateUp.isEnabled = newValue }
     }
 
     /// Whether one matmul computes the gate and up projections.

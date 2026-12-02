@@ -9,8 +9,9 @@ import Testing
 @testable import MLXLMCommon
 
 /// The fused input projections of the tiny `qwen4_exp` model: the four input projections of
-/// each gated delta net, and the query, key, value and indexer projections of each QSA
-/// attention, which the load prepares as one quantized matmul each.
+/// each gated delta net, the query, key, value and indexer projections of each QSA attention,
+/// and the gate and up projections of each shared expert, which the load prepares as one
+/// quantized matmul each.
 @Suite(.serialized)
 struct Qwen4ExpFusedProjectionTests {
     /// The largest difference of a prefill logit with and without the fusion: the fused
@@ -26,6 +27,38 @@ struct Qwen4ExpFusedProjectionTests {
             layer.linearAttn?.fusedInputProjectionEnabled = enabled
             layer.selfAttn?.fusedProjectionEnabled = enabled
         }
+        setSharedExpertFusion(model, enabled: enabled)
+    }
+
+    /// Turns the fusion of every shared expert of `model` on or off.
+    private static func setSharedExpertFusion(_ model: Qwen4ExpModel, enabled: Bool) {
+        for layer in model.model.layers {
+            layer.mlp.sharedExpert.fusedProjectionEnabled = enabled
+        }
+    }
+
+    /// Runs one compiled decode step after the golden prompt, so the compiled decode segments
+    /// hold traces.
+    private static func runCompiledDecodeStep(_ model: Qwen4ExpModel) throws {
+        let cache = try model.newCache(parameters: nil)
+        let streams = model.model.hyperStreams(
+            try Qwen4ExpTinyFixture.golden("ids"), cache: cache)
+        let token = argMax(model.logits(ofStreams: streams)[0..., -1, 0...], axis: -1)
+            .reshaped(1, 1)
+        eval(model.model.hyperStreams(token, cache: cache, compiledDecode: true))
+    }
+
+    /// Replaces the gate projection of the shared expert of the first layer of `model` with a
+    /// plain projection of its shape, and returns that shared expert.
+    private static func replaceSharedExpertGateProjection(_ model: Qwen4ExpModel) throws
+        -> Qwen3NextMLP
+    {
+        let sharedExpert = try #require(model.model.layers.first).mlp.sharedExpert
+        let projection = sharedExpert.gateProj
+        let replacement = Linear(projection.shape.1, projection.shape.0, bias: false)
+        try sharedExpert.update(
+            modules: ModuleChildren.unflattened(["gate_proj": replacement]), verify: [])
+        return sharedExpert
     }
 
     /// The logits of the golden prompt, then of `decodeSteps` greedy tokens, one at a time.
@@ -60,6 +93,13 @@ struct Qwen4ExpFusedProjectionTests {
         }
     }
 
+    @Test("the load fuses the gate and up projections of every shared expert")
+    func theLoadFusesEverySharedExpert() async throws {
+        let model = try await Qwen4ExpTinyFixture.loadModel()
+
+        #expect(model.model.layers.allSatisfy { $0.mlp.sharedExpert.hasFusedProjection })
+    }
+
     @Test("a decode step with the fusion has the bits of the separate projections")
     func fusedDecodeHasTheBitsOfTheSeparateProjections() async throws {
         let model = try await Qwen4ExpTinyFixture.loadModel()
@@ -85,5 +125,37 @@ struct Qwen4ExpFusedProjectionTests {
             verify: [])
 
         #expect(!attention.hasFusedProjection)
+    }
+
+    @Test("a decode step with the fused shared expert has the bits of its separate projections")
+    func fusedSharedExpertDecodeHasTheBitsOfTheSeparateProjections() async throws {
+        let model = try await Qwen4ExpTinyFixture.loadModel()
+
+        let fused = try Self.logits(model)
+        Self.setSharedExpertFusion(model, enabled: false)
+        let separate = try Self.logits(model)
+
+        #expect(arrayEqual(fused.decode, separate.decode).item(Bool.self))
+    }
+
+    @Test("replacing the gate projection of a shared expert turns its fusion off")
+    func replacingTheSharedExpertGateProjectionTurnsTheFusionOff() async throws {
+        let model = try await Qwen4ExpTinyFixture.loadModel()
+        try #require(model.model.layers.first?.mlp.sharedExpert.hasFusedProjection == true)
+
+        let sharedExpert = try Self.replaceSharedExpertGateProjection(model)
+
+        #expect(!sharedExpert.hasFusedProjection)
+    }
+
+    @Test("replacing the gate projection of a shared expert drops the compiled decode segments")
+    func replacingTheSharedExpertGateProjectionDropsTheCompiledDecode() async throws {
+        let model = try await Qwen4ExpTinyFixture.loadModel()
+        try Self.runCompiledDecodeStep(model)
+        try #require(model.model.compiledDecodeSegmentCount > 0)
+
+        _ = try Self.replaceSharedExpertGateProjection(model)
+
+        #expect(model.model.compiledDecodeSegmentCount == 0)
     }
 }
