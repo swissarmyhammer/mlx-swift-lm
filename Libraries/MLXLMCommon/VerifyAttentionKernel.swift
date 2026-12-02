@@ -16,6 +16,10 @@
 // 100k keys a verify of 2 tokens costs about one decode step over the same
 // cache, and a verify of 3 or 4 tokens about 1.4 times one.
 //
+// A verify of more token rows than the vector kernel of MLX reads, 6 to 8
+// Qwen3.8 tokens on an M3 or later, takes the split SDPA kernel of MLX
+// (#4723), which runs it faster; the route keeps the SDPA of MLX for it.
+//
 //  1. The block pass. ``PrefillAttentionKernel`` shares its threadgroup layout
 //     and its online softmax: a threadgroup reads one block of the keys for
 //     the token rows of the query heads of one KV head, and gives, for each
@@ -57,6 +61,38 @@ package enum VerifyAttentionKernel {
     /// for the combine pass to read, one row of `headDim` numbers for each
     /// token row of each query head.
     private static let mostBlocks = 16
+
+    /// The fewest keys from which the split SDPA of MLX runs a bfloat16
+    /// verify faster than these kernels, where MLX runs it
+    /// (``splitSDPAIsFaster(tokens:queryHeads:kvHeads:keys:dtype:gpu:)``).
+    ///
+    /// Over the 16 full-attention layers of Qwen3.8 on the M5
+    /// (`Qwen38VerifyRouteProfileTests`, Release, two runs), these kernels
+    /// took 1.41-1.44 times the time of the split SDPA at 6 to 8 tokens over
+    /// 2k keys, 1.67-1.83 times at 4k and 8k, and 1.52-1.84 times at 16k,
+    /// 32k and 100k. At 1k keys the two runs disagreed at 6 tokens (0.72 and
+    /// 1.10 times), thus 1k keys keep these kernels. The split SDPA has the
+    /// accuracy of these kernels (task ^x79eqyj).
+    static let splitSDPAFewestKeys = 2048
+
+    /// The most query tokens the split SDPA kernel of MLX reads.
+    private static let splitSDPAMostTokens = 8
+
+    /// The most token rows of one KV head (tokens times query heads per KV
+    /// head) that the split SDPA kernel of MLX reads.
+    private static let splitSDPAMostRows = 128
+
+    /// The token rows of one KV head that the vector SDPA kernel of MLX
+    /// reads on an M3 or later; MLX gives a verify of more rows to its split
+    /// kernel.
+    private static let vectorSDPARows = 32
+
+    /// The token rows of one KV head that the vector SDPA kernel of MLX
+    /// reads before the M3.
+    private static let vectorSDPARowsBeforeM3 = 8
+
+    /// The GPU generation of the M3.
+    private static let m3Generation = 15
 
     /// The query heads of one KV head of Qwen3.8, which one threadgroup reads
     /// whole: at most 12 SIMD groups hold them, and their key tiles and the
@@ -131,6 +167,55 @@ package enum VerifyAttentionKernel {
             && (fewestQueries ... mostQueries).contains(queries.dim(HeadRowsAxis.row))
             && keys.dim(HeadRowsAxis.row) >= DecodeAttentionKernel.fewestKeys
             && PrefillAttentionKernel.causalFlag(of: mask) != nil
+    }
+
+    /// Tells if the split SDPA of MLX runs a verify faster than these
+    /// kernels: MLX runs its split kernel for the call, as it decides in
+    /// `use_split`, and the call reads at least ``splitSDPAFewestKeys`` keys.
+    ///
+    /// MLX runs the split kernel for up to 8 tokens whose token rows of one
+    /// KV head pass the rows of its vector kernel (32 on an M3 or later, 8
+    /// before) and stay at most 128, over more than one KV head, or over one
+    /// KV head on the neural accelerators. Float32 over one KV head keeps
+    /// these kernels: MLX reads it there only in TF32, a setting of the
+    /// process this route does not read. The head width of 256, a causal
+    /// mask or no mask, and the keys of ``canRun(queries:keys:values:mask:)``
+    /// hold the other conditions of `use_split`.
+    ///
+    /// - Parameters:
+    ///   - tokens: The query tokens of the verify.
+    ///   - queryHeads: The number of query heads.
+    ///   - kvHeads: The number of KV heads, which divides `queryHeads`.
+    ///   - keys: The number of cached keys the verify reads.
+    ///   - dtype: The dtype of the queries.
+    ///   - gpu: The GPU that runs the call, or `nil` for another device.
+    /// - Returns: True when the split SDPA of MLX runs the verify faster.
+    static func splitSDPAIsFaster(
+        tokens: Int, queryHeads: Int, kvHeads: Int, keys: Int, dtype: DType,
+        gpu: GPUArchitecture?
+    ) -> Bool {
+        guard let gpu, kvHeads > 0, queryHeads % kvHeads == 0 else { return false }
+        let rows = tokens * (queryHeads / kvHeads)
+        let vectorRows = gpu.generation < m3Generation ? vectorSDPARowsBeforeM3 : vectorSDPARows
+        let splitReadsTheHeads = kvHeads > 1 || (gpu.hasNeuralAccelerators && dtype != .float32)
+        return tokens <= splitSDPAMostTokens && rows > vectorRows && rows <= splitSDPAMostRows
+            && splitReadsTheHeads && keys >= splitSDPAFewestKeys
+    }
+
+    /// Tells if the split SDPA of MLX runs the verify of `queries` over
+    /// `keys` faster than these kernels on the GPU of the default device.
+    ///
+    /// - Parameters:
+    ///   - queries: The queries, shape `(batch, queryHeads, tokens, headDim)`.
+    ///   - keys: The keys, shape `(batch, kvHeads, keys, headDim)`.
+    /// - Returns: True when
+    ///   ``splitSDPAIsFaster(tokens:queryHeads:kvHeads:keys:dtype:gpu:)``
+    ///   holds for the call.
+    private static func splitSDPAIsFaster(queries: MLXArray, keys: MLXArray) -> Bool {
+        splitSDPAIsFaster(
+            tokens: queries.dim(HeadRowsAxis.row), queryHeads: queries.dim(HeadRowsAxis.head),
+            kvHeads: keys.dim(HeadRowsAxis.head), keys: keys.dim(HeadRowsAxis.row),
+            dtype: queries.dtype, gpu: GPUArchitecture.current)
     }
 
     /// The number of blocks the keys of one KV head make: the power of two
@@ -247,9 +332,10 @@ package enum VerifyAttentionKernel {
     }
 
     /// The scaled dot-product attention of a call: these kernels when they
-    /// run the call, else the route of ``DecodeAttentionKernel``, which reads
-    /// a decode step over a long cache and keeps the SDPA of MLX for every
-    /// other call.
+    /// run the call and the split SDPA of MLX does not run it faster
+    /// (``splitSDPAIsFaster(tokens:queryHeads:kvHeads:keys:dtype:gpu:)``),
+    /// else the route of ``DecodeAttentionKernel``, which reads a decode step
+    /// over a long cache and keeps the SDPA of MLX for every other call.
     ///
     /// - Parameters:
     ///   - queries: The queries, shape `(batch, queryHeads, tokens, headDim)`.
@@ -264,6 +350,7 @@ package enum VerifyAttentionKernel {
         mask: MLXFast.ScaledDotProductAttentionMaskMode
     ) -> MLXArray {
         guard canRun(queries: queries, keys: keys, values: values, mask: mask),
+            !splitSDPAIsFaster(queries: queries, keys: keys),
             let causal = PrefillAttentionKernel.causalFlag(of: mask)
         else {
             return DecodeAttentionKernel.scaledDotProductAttention(

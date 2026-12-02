@@ -642,16 +642,7 @@ private let relativeAttentionNAXQueryBlock = 64
 /// Whether the GPU has neural accelerators that the tensor ops of
 /// ``relativeAttentionNAXSource`` run on, as MLX decides for its own attention: macOS 26.2 or
 /// later and an Apple GPU of generation 17 or later (18 for the `p` variants).
-let inkling2HasNeuralAccelerators: Bool = {
-    guard #available(macOS 26.2, iOS 26.2, tvOS 26.2, visionOS 26.2, *) else { return false }
-    let architecture = GPU.deviceInfo().architecture
-    guard let suffix = architecture.split(separator: "_").last, suffix.first == "g" else {
-        return false
-    }
-    let variant = suffix.last ?? " "
-    guard let generation = Int(suffix.dropFirst().prefix { $0.isNumber }) else { return false }
-    return generation >= (variant == "p" ? 18 : 17)
-}()
+let inkling2HasNeuralAccelerators = GPUArchitecture.current?.hasNeuralAccelerators ?? false
 
 /// Causal attention with a relative position bias and a sink per query.
 ///

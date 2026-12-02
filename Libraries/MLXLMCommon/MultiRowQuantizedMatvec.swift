@@ -16,6 +16,10 @@
 // groups of a threadgroup share one load of the inputs of each block through
 // threadgroup memory; it costs 1.18 times a plain step for 3 rows and 2.1
 // times for 6.
+//
+// On a GPU with neural accelerators, MLX runs affine weights through
+// `qmv_nax`, faster from 4 rows at 4 bits and from 6 at 8 bits; a verify
+// takes it there.
 
 import Foundation
 import MLX
@@ -40,8 +44,11 @@ import MLXNN
 ///
 /// A model runs its projections through `projection(_:by:)`, which takes
 /// the kernel only inside the scope of a speculative verify
-/// (`run(asSpeculativeVerify:_:)`). Every other call of 3 to 8 rows keeps
-/// the matvec of MLX and its bits.
+/// (`run(asSpeculativeVerify:_:)`), and only where the matvec of MLX does not
+/// run the rows faster (`matvecOfMLXIsFaster(rows:outputs:width:bits:mode:gpu:)`):
+/// on a GPU with neural accelerators, MLX runs affine weights through
+/// `qmv_nax`, faster from 4 rows at 4 bits and from 6 at 8 bits. Every other
+/// call of 3 to 8 rows keeps the matvec of MLX and its bits.
 public enum MultiRowQuantizedMatvec {
 
     /// The fewest rows the kernel runs. One row keeps the `qmv_fast` of MLX.
@@ -730,6 +737,76 @@ public enum MultiRowQuantizedMatvec {
         return output + bias
     }
 
+    /// The fewest rows of a verify from which the matvec of MLX runs a
+    /// projection faster than the kernel on a GPU with neural accelerators,
+    /// for each affine bit width; a bit width with no entry keeps the kernel.
+    ///
+    /// MLX runs affine weights through `qmv_nax` there from 4 rows at 4 bits
+    /// and from 6 rows at other widths. Over the projections of four
+    /// Qwen3.8-27B decoder layers and the LM head on the M5
+    /// (`Qwen38VerifyRouteProfileTests`, Release, two runs), the kernel took
+    /// 0.59-0.61, 1.25, 1.48-1.50, 1.80-1.83 and 2.05 times the time of MLX at
+    /// 3 to 7 rows of 4-bit weights, and 0.55-0.76 times at 3 to 5 rows and
+    /// 1.22-1.23, 1.66-1.67 and 1.73-1.74 times at 6 to 8 rows of 8-bit
+    /// weights.
+    static let fewestRowsMLXRunsFaster: [Int: Int] = [
+        narrowAffineBits: 4, wideAffineBits: 6,
+    ]
+
+    /// The fewest outputs `qmv_nax` reads.
+    private static let naxFewestOutputs = 512
+
+    /// The output tile of `qmv_nax`: it reads a whole number of them.
+    private static let naxOutputTile = 32
+
+    /// The fewest input numbers `qmv_nax` reads.
+    private static let naxFewestInputs = 1024
+
+    /// The input block of `qmv_nax`: it reads a whole number of them.
+    private static let naxInputBlock = 128
+
+    /// Tells if the matvec of MLX runs `rows` rows of a projection faster
+    /// than the kernel: MLX runs `qmv_nax` for the call on a GPU with neural
+    /// accelerators, from the rows of ``fewestRowsMLXRunsFaster`` for the bit
+    /// width of the affine weights.
+    ///
+    /// - Parameters:
+    ///   - rows: The rows of the call.
+    ///   - outputs: The output width of the projection.
+    ///   - width: The input width of the projection.
+    ///   - bits: The bits of each weight.
+    ///   - mode: The quantization mode of the weights.
+    ///   - gpu: The GPU that runs the call, or `nil` for another device.
+    /// - Returns: True when the matvec of MLX runs the call faster.
+    static func matvecOfMLXIsFaster(
+        rows: Int, outputs: Int, width: Int, bits: Int, mode: QuantizationMode,
+        gpu: GPUArchitecture?
+    ) -> Bool {
+        guard gpu?.hasNeuralAccelerators == true, mode == .affine,
+            let fewestRows = fewestRowsMLXRunsFaster[bits]
+        else { return false }
+        return rows >= fewestRows && outputs >= naxFewestOutputs
+            && outputs % naxOutputTile == 0 && width >= naxFewestInputs
+            && width % naxInputBlock == 0
+    }
+
+    /// Tells if the matvec of MLX runs the projection of `x` by `layer`
+    /// faster than the kernel on the GPU of the default device.
+    ///
+    /// - Parameters:
+    ///   - x: The input, shape `(..., K)`.
+    ///   - layer: The projection.
+    /// - Returns: True when `layer` is a `QuantizedLinear` and
+    ///   ``matvecOfMLXIsFaster(rows:outputs:width:bits:mode:gpu:)`` holds.
+    private static func matvecOfMLXIsFaster(_ x: MLXArray, _ layer: Linear) -> Bool {
+        guard let quantized = layer as? QuantizedLinear, x.ndim >= 1, x.dim(-1) > 0 else {
+            return false
+        }
+        return matvecOfMLXIsFaster(
+            rows: x.size / x.dim(-1), outputs: quantized.weight.dim(0), width: x.dim(-1),
+            bits: quantized.bits, mode: quantized.mode, gpu: GPUArchitecture.current)
+    }
+
     /// The scope of a speculative verify: true while
     /// ``run(asSpeculativeVerify:_:)`` runs the forward pass of a verify.
     private static let speculativeVerifyScope = TaskLocal<Bool>(wrappedValue: false)
@@ -738,7 +815,8 @@ public enum MultiRowQuantizedMatvec {
     /// scope of a speculative verify.
     ///
     /// Inside the scope, ``projection(_:by:)`` runs 3 to 8 rows through the
-    /// kernel. A model enters it only for a verify, so a prefill (the prompt
+    /// kernel, or through the matvec of MLX where that runs them faster. A
+    /// model enters it only for a verify, so a prefill (the prompt
     /// tail after a checkpoint among them), a plain decode step and the
     /// drafter keep the matvec of MLX. A compiled trace of a verify reads the
     /// scope when it traces, inside the scope.
@@ -756,14 +834,19 @@ public enum MultiRowQuantizedMatvec {
 
     /// The projection of `x` by `layer`: through
     /// ``quantizedMatmulRows(_:_:)`` inside the scope of a speculative verify
-    /// (``run(asSpeculativeVerify:_:)``), else `layer(x)`.
+    /// (``run(asSpeculativeVerify:_:)``) where the matvec of MLX does not run
+    /// the rows faster
+    /// (``matvecOfMLXIsFaster(rows:outputs:width:bits:mode:gpu:)``), else
+    /// `layer(x)`.
     ///
     /// - Parameters:
     ///   - x: The input, shape `(..., K)`.
     ///   - layer: The projection.
     /// - Returns: The projection, shape `(..., N)`.
     package static func projection(_ x: MLXArray, by layer: Linear) -> MLXArray {
-        guard speculativeVerifyScope.get() else { return layer(x) }
+        guard speculativeVerifyScope.get(), !matvecOfMLXIsFaster(x, layer) else {
+            return layer(x)
+        }
         return quantizedMatmulRows(x, layer)
     }
 
