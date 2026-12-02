@@ -66,12 +66,14 @@ package enum VerifyAttentionKernel {
     /// verify faster than these kernels, where MLX runs it
     /// (``splitSDPAIsFaster(tokens:queryHeads:kvHeads:keys:dtype:gpu:)``).
     ///
-    /// Over 8 layers of Qwen3.8 on the M5, at 6 and 8 tokens, the split SDPA
-    /// took 0.70 and 0.69 ms at 8k keys against 1.13 and 1.23 ms of these
-    /// kernels, and 1.74 and 1.76 ms at 32k against 2.82 and 3.24 ms, with
-    /// the same accuracy (task ^x79eqyj); `Qwen38VerifyRouteProfileTests`
-    /// times each token count from 1k keys.
-    static let splitSDPAFewestKeys = DecodeAttentionKernel.fewestKeys
+    /// Over the 16 full-attention layers of Qwen3.8 on the M5
+    /// (`Qwen38VerifyRouteProfileTests`, Release, two runs), these kernels
+    /// took 1.41-1.44 times the time of the split SDPA at 6 to 8 tokens over
+    /// 2k keys, 1.67-1.83 times at 4k and 8k, and 1.52-1.84 times at 16k,
+    /// 32k and 100k. At 1k keys the two runs disagreed at 6 tokens (0.72 and
+    /// 1.10 times), thus 1k keys keep these kernels. The split SDPA has the
+    /// accuracy of these kernels (task ^x79eqyj).
+    static let splitSDPAFewestKeys = 2048
 
     /// The most query tokens the split SDPA kernel of MLX reads.
     private static let splitSDPAMostTokens = 8

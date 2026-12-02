@@ -17,8 +17,9 @@
 // threadgroup memory; it costs 1.18 times a plain step for 3 rows and 2.1
 // times for 6.
 //
-// On a GPU with neural accelerators, MLX runs 4-bit affine weights from 4
-// rows through `qmv_nax`, which a verify takes where it runs faster.
+// On a GPU with neural accelerators, MLX runs affine weights through
+// `qmv_nax`, faster from 4 rows at 4 bits and from 6 at 8 bits; a verify
+// takes it there.
 
 import Foundation
 import MLX
@@ -45,9 +46,9 @@ import MLXNN
 /// the kernel only inside the scope of a speculative verify
 /// (`run(asSpeculativeVerify:_:)`), and only where the matvec of MLX does not
 /// run the rows faster (`matvecOfMLXIsFaster(rows:outputs:width:bits:mode:gpu:)`):
-/// from 4 rows on a GPU with neural accelerators, MLX runs 4-bit affine
-/// weights through `qmv_nax`. Every other call of 3 to 8 rows keeps the matvec
-/// of MLX and its bits.
+/// on a GPU with neural accelerators, MLX runs affine weights through
+/// `qmv_nax`, faster from 4 rows at 4 bits and from 6 at 8 bits. Every other
+/// call of 3 to 8 rows keeps the matvec of MLX and its bits.
 public enum MultiRowQuantizedMatvec {
 
     /// The fewest rows the kernel runs. One row keeps the `qmv_fast` of MLX.
@@ -741,11 +742,16 @@ public enum MultiRowQuantizedMatvec {
     /// for each affine bit width; a bit width with no entry keeps the kernel.
     ///
     /// MLX runs affine weights through `qmv_nax` there from 4 rows at 4 bits
-    /// and from 6 rows at other widths. For the 4-bit projections of a
-    /// `qwen4_exp` verify on the M5, the kernel took 0.99, 1.02, 1.15,
-    /// 1.20 and 1.27 times the time of MLX at 2 to 6 rows (task ^zqnj3q3);
-    /// `Qwen38VerifyRouteProfileTests` times the Qwen3.8 projections.
-    static let fewestRowsMLXRunsFaster: [Int: Int] = [narrowAffineBits: 4]
+    /// and from 6 rows at other widths. Over the projections of four
+    /// Qwen3.8-27B decoder layers and the LM head on the M5
+    /// (`Qwen38VerifyRouteProfileTests`, Release, two runs), the kernel took
+    /// 0.59-0.61, 1.25, 1.48-1.50, 1.80-1.83 and 2.05 times the time of MLX at
+    /// 3 to 7 rows of 4-bit weights, and 0.55-0.76 times at 3 to 5 rows and
+    /// 1.22-1.23, 1.66-1.67 and 1.73-1.74 times at 6 to 8 rows of 8-bit
+    /// weights.
+    static let fewestRowsMLXRunsFaster: [Int: Int] = [
+        narrowAffineBits: 4, wideAffineBits: 6,
+    ]
 
     /// The fewest outputs `qmv_nax` reads.
     private static let naxFewestOutputs = 512

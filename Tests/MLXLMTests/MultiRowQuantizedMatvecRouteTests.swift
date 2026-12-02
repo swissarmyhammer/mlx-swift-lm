@@ -98,6 +98,13 @@ struct MultiRowQuantizedMatvecRouteTests {
         #expect(!Self.mlxIsFaster(rows: Self.rowsBelowTheEightBitNAXRows, bits: Self.eightBits))
     }
 
+    /// 8-bit weights from the rows from which MLX runs `qmv_nax` for them
+    /// take the matvec of MLX on the M5.
+    @Test func eightBitRowsFromTheNAXRowsTakeTheMatvecOfMLXOnTheM5() {
+        #expect(
+            Self.mlxIsFaster(rows: Self.rowsBelowTheEightBitNAXRows + 1, bits: Self.eightBits))
+    }
+
     /// mxfp4 weights keep the kernel: `qmv_nax` reads affine weights only.
     @Test func mxfp4WeightsKeepTheKernel() {
         #expect(!Self.mlxIsFaster(rows: MultiRowQuantizedMatvec.mostRows, mode: .mxfp4))
