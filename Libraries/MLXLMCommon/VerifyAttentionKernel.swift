@@ -85,6 +85,13 @@ package enum VerifyAttentionKernel {
     /// head) that the split SDPA kernel of MLX reads.
     private static let splitSDPAMostRows = 128
 
+    /// The most query heads of one KV head for which the split SDPA of MLX
+    /// measured faster: the 6 of Qwen3.8. A wider group keeps these kernels:
+    /// at the 12 of `qwen4_exp` (24/2, and 12/1 on a tensor-parallel rank),
+    /// these kernels took 1/1.05-1/1.08 the time of the SDPA of MLX for the
+    /// gathered verify rows past the indexer budget (task ^1fryext).
+    static let splitSDPAMostHeadGroup = 6
+
     /// The token rows of one KV head that the vector SDPA kernel of MLX
     /// reads on an M3 or later; MLX gives a verify of more rows to its split
     /// kernel.
@@ -249,7 +256,8 @@ package enum VerifyAttentionKernel {
         let vectorRows = gpu.generation < m3Generation ? vectorSDPARowsBeforeM3 : vectorSDPARows
         let splitReadsTheHeads = kvHeads > 1 || (gpu.hasNeuralAccelerators && dtype != .float32)
         return tokens <= splitSDPAMostTokens && rows > vectorRows && rows <= splitSDPAMostRows
-            && splitReadsTheHeads && keys >= splitSDPAFewestKeys
+            && queryHeads / kvHeads <= splitSDPAMostHeadGroup && splitReadsTheHeads
+            && keys >= splitSDPAFewestKeys
     }
 
     /// Tells if the split SDPA of MLX runs the verify of `queries` over

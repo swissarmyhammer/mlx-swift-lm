@@ -77,6 +77,20 @@ struct VerifyAttentionRouteTests {
         #expect(!Self.splitIsFaster(tokens: Self.longestVectorVerify))
     }
 
+    /// A `qwen4_exp` verify, 12 query heads over each KV head, keeps the
+    /// kernel past the measured keys: the split SDPA measured faster only for
+    /// the 6 of Qwen3.8.
+    @Test func aQwen4ExpVerifyKeepsTheKernelOnTheM5() {
+        for (queryHeads, kvHeads) in [(24, 2), (12, 1)] {
+            for tokens in 3 ... VerifyAttentionKernel.mostQueries {
+                #expect(
+                    !Self.splitIsFaster(
+                        tokens: tokens, queryHeads: queryHeads, kvHeads: kvHeads, keys: 65_536),
+                    "\(queryHeads)/\(kvHeads), \(tokens) tokens")
+            }
+        }
+    }
+
     /// A verify over fewer keys than the measured threshold keeps the kernel.
     @Test func aVerifyBelowTheKeyThresholdKeepsTheKernel() {
         #expect(
