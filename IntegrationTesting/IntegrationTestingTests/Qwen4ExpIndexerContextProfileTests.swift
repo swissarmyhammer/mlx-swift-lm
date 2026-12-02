@@ -164,7 +164,7 @@ struct Qwen4ExpIndexerContextProfileTests {
             let caches = (0 ..< Self.layers).map { _ in Self.filledCache(context: context) }
             for tokens in Self.tokenCounts {
                 let projections = Self.projections(tokens: tokens)
-                let attend = Self.stepMilliseconds(
+                let attentionMilliseconds = Self.stepMilliseconds(
                     { index in
                         [
                             attentions[index].attend(
@@ -177,7 +177,7 @@ struct Qwen4ExpIndexerContextProfileTests {
                         }
                     })
                 var selected = true
-                let select = Self.stepMilliseconds(
+                let indexerMilliseconds = Self.stepMilliseconds(
                     { index in
                         guard
                             let selection = attentions[index].indexer.select(
@@ -197,8 +197,8 @@ struct Qwen4ExpIndexerContextProfileTests {
                     })
                 let measurement =
                     "\(Self.prefix) context \(context) tokens \(tokens): "
-                    + "attention \(String(format: "%.3f", attend)) ms, "
-                    + "indexer \(String(format: "%.3f", select)) ms per step of "
+                    + "attention \(String(format: "%.3f", attentionMilliseconds)) ms, "
+                    + "indexer \(String(format: "%.3f", indexerMilliseconds)) ms per step of "
                     + "\(Self.layers) layers"
                 measurementLog.info("\(measurement, privacy: .public)")
                 #expect(selected, "a call past the budget selects blocks")
