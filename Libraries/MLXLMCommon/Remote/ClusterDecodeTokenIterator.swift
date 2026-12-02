@@ -14,9 +14,12 @@ private let clusterDecodeLogger = MLXLogger(label: "cluster-decode-iterator")
 /// the sampler the app would draw with, from the same keys for a seeded sampler (see
 /// ``RemoteSampling``), so the stream writes the tokens a ``TokenIterator`` writes.
 ///
-/// An op runs several steps only on a cache that can rewind them, and one step on any other,
-/// such as the cache of a model with recurrent layers, which still saves the logits and the
-/// sampling in the app but keeps one round trip per token.
+/// An op runs only as many steps as the cache can rewind all but the first of. A worker of
+/// ``RemoteModelProtocol/decodeRewindVersion`` or later keeps checkpoints of the steps of an op
+/// on a recurrent layer, so an op on a hybrid cache runs up to one step more than those
+/// checkpoints (``RemoteCacheStatus/decodeRewindLimit``). On an older worker such a cache runs
+/// one step per op, which still saves the logits and the sampling in the app but keeps one round
+/// trip per token.
 ///
 /// As a ``TokenIterator``, the iterator returns a token only after a forward fed it, and holds
 /// the last token it sampled until the next op feeds it. The tokens an op fed stay in the caches
@@ -205,16 +208,27 @@ package struct ClusterDecodeTokenIterator: TokenIteratorProcessing {
 
     /// The steps of the next op: ``stepsPerOp``, no more than the token limit leaves. One while
     /// a layer of the cache waits to convert, so the caches convert after the same step a local
-    /// generation converts them after; and one when the cache could not rewind the steps the
-    /// consumer may not take, as a recurrent layer cannot, so no op feeds a token the ledger
-    /// would not name.
+    /// generation converts them after; and no more than the cache can rewind all but the first
+    /// of, so that ``finalizeGeneration()`` can rewind the steps the consumer does not take and
+    /// no op leaves a token the ledger would not name.
     private var nextStepCount: Int {
         guard !remote.status.awaitsQuantization else { return 1 }
         let steps =
             maxTokens.map { Swift.max(1, Swift.min(stepsPerOp, $0 - tokenCount)) }
             ?? stepsPerOp
-        guard steps > 1, remote.isTrimmable(after: nextFeed.count + steps - 1) else { return 1 }
-        return steps
+        guard steps > 1 else { return 1 }
+        return (2 ... steps).last { canRewindOp(appending: nextFeed.count + $0 - 1) } ?? 1
+    }
+
+    /// Whether the cache can rewind all but the first step of an op that appends `positions`
+    /// positions: through the checkpoints of a worker that keeps them on a recurrent layer, else
+    /// by a trim.
+    ///
+    /// - Parameter positions: The positions the op would append.
+    /// - Returns: The answer the worker reported.
+    private func canRewindOp(appending positions: Int) -> Bool {
+        model.workerCapabilities.rewindsDecodeSteps
+            ? remote.isDecodeRewindable(after: positions) : remote.isTrimmable(after: positions)
     }
 
     /// Runs one op of `stepCount` steps on the worker, and fills the pending buffer with the

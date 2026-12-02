@@ -720,11 +720,14 @@ package func canRewindSpeculativeVerify(_ cache: [KVCache], positions: Int) -> B
     }
 }
 
-/// Rewind the rejected tail of a speculative verify in a hybrid
-/// attention/recurrent cache by `numTokens` tokens. Attention entries trim
+/// Rewind the rejected tail of a speculative verify, or the untaken steps of a decode op, in a
+/// hybrid attention/recurrent cache by `numTokens` tokens. Attention entries trim
 /// exactly, as far as ``KVCache/maxTrimCount`` allows; Mamba entries select the snapshot slot
-/// the verify kept after its last accepted token. A verify of `T` tokens keeps `T` slots and rewinds
-/// one to `T - 1` tokens: the bonus token at its head is always committed.
+/// the verify kept after its last accepted token, or the decode-step checkpoint the op kept
+/// before its oldest untaken step (``MambaCache/pushStepCheckpoint()``). A verify of `T` tokens
+/// keeps `T` slots and rewinds one to `T - 1` tokens: the bonus token at its head is always
+/// committed. A decode op of `K` steps keeps `K - 1` checkpoints and rewinds one to `K - 1`
+/// steps: its first step is always committed.
 /// A rewind keeps the slots of the tokens it keeps, thus a later rewind of the
 /// same verify, short of its bonus token, rewinds further: a stream that stops
 /// before it returns its accepted drafts rewinds them. The restored recurrent
@@ -757,7 +760,7 @@ private func rewindSpeculativeEntries(
         cache.allSatisfy({ entry in
             // A bounded convolution history trims like attention; other recurrent entries
             // select a snapshot slot.
-            if let recurrent = entry as? MambaCache, !(entry is RewindableConvolutionCache) {
+            if let recurrent = MambaCache.rewindingBySlots(entry) {
                 return recurrent.speculativeSlotCount > numTokens
             }
             return entry.maxTrimCount >= numTokens
@@ -765,7 +768,7 @@ private func rewindSpeculativeEntries(
     else { return 0 }
 
     for entry in cache {
-        if let recurrent = entry as? MambaCache, !(entry is RewindableConvolutionCache) {
+        if let recurrent = MambaCache.rewindingBySlots(entry) {
             guard recurrent.selectSpeculativeSlot(rollingBack: numTokens) else {
                 preconditionFailure("Missing recurrent speculative snapshot slot")
             }

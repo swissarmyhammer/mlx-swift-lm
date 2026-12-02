@@ -49,6 +49,9 @@ struct ClusterDecodeTests {
     /// The steps of a decode of an executor test.
     private static let executorStepCount = 2
 
+    /// The ranks other than 0 of a cluster of two ranks.
+    private static let followerCount = 1
+
     /// How a stream samples.
     enum Sampling: CaseIterable, Sendable {
 
@@ -135,6 +138,13 @@ struct ClusterDecodeTests {
         }
     }
 
+    /// The step counts of the decode ops `worker` received, in order.
+    private static func decodeStepCounts(_ worker: InProcessRemoteModelWorker) -> [Int] {
+        worker.requests.compactMap {
+            if case .decode(let step) = $0.op { step.stepCount } else { nil }
+        }
+    }
+
     // MARK: - Plain decode
 
     @Test("a cluster decode writes the tokens of the logits path", arguments: Sampling.allCases)
@@ -201,8 +211,9 @@ struct ClusterDecodeTests {
 
     // MARK: - Several steps an op
 
-    /// The model of a ledger test: one whose cache holds a recurrent layer, which cannot rewind
-    /// the steps of an op, or one of attention layers alone, which can.
+    /// The model of a ledger test: one whose cache holds a recurrent layer, which rewinds the
+    /// steps of an op through its decode-step checkpoints, or one of attention layers alone,
+    /// which trims them.
     enum TargetKind: CaseIterable, Sendable {
 
         /// The target of the tiny Qwen 3.5 fixture: a recurrent and an attention layer.
@@ -244,6 +255,50 @@ struct ClusterDecodeTests {
         #expect(idsPath == logitsPath)
     }
 
+    @Test(
+        "a decode of several steps an op on a hybrid cache writes the tokens of the logits path",
+        arguments: Sampling.allCases)
+    func aDecodeOfSeveralStepsAnOpOnAHybridCacheWritesTheTokensOfTheLogitsPath(
+        sampling: Sampling
+    ) async throws {
+        let fixture = try Qwen35MTPFixture()
+        let logitsPath = try await Self.decode(
+            Self.prompt, parameters: sampling.parameters,
+            worker: Self.worker(
+                fixture, version: RemoteModelProtocol.oldestSupportedVersion,
+                followerCount: Self.followerCount),
+            fixture: fixture)
+
+        let idsPath = try await Self.decode(
+            Self.prompt, parameters: sampling.parameters,
+            worker: Self.worker(fixture, followerCount: Self.followerCount), fixture: fixture)
+
+        #expect(idsPath == logitsPath)
+    }
+
+    @Test("a decode on a hybrid cache runs several steps an op")
+    func aDecodeOnAHybridCacheRunsSeveralStepsAnOp() async throws {
+        let fixture = try Qwen35MTPFixture()
+        let worker = Self.worker(fixture, followerCount: Self.followerCount)
+
+        _ = try await Self.decode(
+            Self.prompt, parameters: Sampling.greedy.parameters, worker: worker, fixture: fixture)
+
+        #expect(Self.decodeStepCounts(worker).contains { $0 > 1 })
+    }
+
+    @Test("a decode on a hybrid cache of a worker of the decode version runs one step an op")
+    func aDecodeOnAHybridCacheOfAWorkerOfTheDecodeVersionRunsOneStepAnOp() async throws {
+        let fixture = try Qwen35MTPFixture()
+        let worker = Self.worker(
+            fixture, version: RemoteModelProtocol.decodeVersion, followerCount: Self.followerCount)
+
+        _ = try await Self.decode(
+            Self.prompt, parameters: Sampling.greedy.parameters, worker: worker, fixture: fixture)
+
+        #expect(Set(Self.decodeStepCounts(worker)) == [1])
+    }
+
     // MARK: - The token ledger
 
     /// A greedy stream of `kind` on a cluster of two ranks that the consumer stops after
@@ -255,9 +310,21 @@ struct ClusterDecodeTests {
         iterator: ClusterDecodeTokenIterator, tokens: [Int], cache: RemoteKVCache,
         worker: InProcessRemoteModelWorker
     ) {
+        try stoppedStream(model: try Self.target(kind))
+    }
+
+    /// A greedy stream of `model` on a cluster of two ranks that the consumer stops after
+    /// ``takenBeforeStop`` tokens, and finalizes, as the generation loop does.
+    ///
+    /// - Parameter target: The model of the stream.
+    /// - Returns: The finalized iterator, the tokens it returned, its cache and its worker.
+    private static func stoppedStream(model target: any LanguageModel) throws -> (
+        iterator: ClusterDecodeTokenIterator, tokens: [Int], cache: RemoteKVCache,
+        worker: InProcessRemoteModelWorker
+    ) {
         let worker = InProcessRemoteModelWorker(
-            model: try Self.target(kind), vocabularySize: Qwen35MTPFixture.vocabularySize,
-            followerCount: 1)
+            model: target, vocabularySize: Qwen35MTPFixture.vocabularySize,
+            followerCount: Self.followerCount)
         let model = try ClusterLanguageModel.connect(over: worker)
         let cache = try model.newCache(parameters: nil)
         var iterator = try #require(
@@ -300,6 +367,30 @@ struct ClusterDecodeTests {
         #expect(stream.worker.followerFailures.isEmpty)
     }
 
+    @Test(
+        "before an early stop the stream ran ops of several steps", arguments: TargetKind.allCases)
+    func beforeAnEarlyStopTheStreamRanOpsOfSeveralSteps(kind: TargetKind) throws {
+        let stream = try Self.stoppedStream(kind)
+
+        #expect(Self.decodeStepCounts(stream.worker).contains { $0 > 1 })
+    }
+
+    @Test(
+        "after an early stop the recurrent states of every rank are those of the fed tokens alone")
+    func afterAnEarlyStopTheRecurrentStatesOfEveryRankAreThoseOfTheFedTokensAlone() throws {
+        let model = try Self.target(.hybrid)
+        let stream = try Self.stoppedStream(model: model)
+        let unfed = stream.iterator.hasCachedLastToken ? 0 : 1
+        let fed = stream.tokens.dropLast(unfed).map { [Int32($0)] }
+
+        let expected = try Self.recurrentStates(
+            fed: Self.promptForwards(of: stream.worker) + fed, model: model)
+
+        #expect(
+            stream.worker.rankLayerCaches(of: stream.cache.id).map { Self.recurrentStates($0) }
+                == Array(repeating: expected, count: Self.followerCount + 1))
+    }
+
     @Test("a follow-up decode on the kept cache writes the tokens of the logits path")
     func aFollowUpDecodeOnTheKeptCacheWritesTheTokensOfTheLogitsPath() async throws {
         let fixture = try Qwen35MTPFixture()
@@ -319,6 +410,45 @@ struct ClusterDecodeTests {
             worker: Self.worker(fixture, version: RemoteModelProtocol.oldestSupportedVersion),
             fixture: fixture)
         #expect(second == logitsPath)
+    }
+
+    /// The tokens of each forward that fed the prompt on `worker`: the forwards before its
+    /// first decode, then the tokens of that decode.
+    private static func promptForwards(of worker: InProcessRemoteModelWorker) -> [[Int32]] {
+        let ops = worker.requests.map(\.op)
+        let firstDecode =
+            ops.firstIndex { if case .decode = $0 { true } else { false } } ?? ops.endIndex
+        let forwards = ops[..<firstDecode].compactMap {
+            if case .forward(let tokens, _, _) = $0 { tokens } else { nil }
+        }
+        let decoded = ops[firstDecode...].first.flatMap {
+            if case .decode(let step) = $0 { step.tokens } else { nil }
+        }
+        return forwards + (decoded.map { [$0] } ?? [])
+    }
+
+    /// The values of every slot of each recurrent layer of `caches`, in layer order.
+    private static func recurrentStates(_ caches: [any KVCache]) -> [[Float]] {
+        caches.compactMap { $0 as? MambaCache }.flatMap(\.state).map {
+            $0.asType(.float32).asArray(Float.self)
+        }
+    }
+
+    /// The recurrent states of a new executor over `model` after it ran a forward of each of
+    /// `fed` in turn, as a worker runs the forwards and the decode steps of a stream.
+    private static func recurrentStates(fed: [[Int32]], model: any LanguageModel) throws
+        -> [[Float]]
+    {
+        let executor = RemoteModelExecutor(
+            model: model, configuration: .init(vocabularySize: Qwen35MTPFixture.vocabularySize))
+        let ops =
+            [RemoteModelOp.begin, .newCache(cache)]
+            + fed.map { RemoteModelOp.forward(tokens: $0, cache: cache, logits: .none) }
+        for (index, op) in ops.enumerated() {
+            _ = try executor.handle(
+                RemoteModelRequest(requestID: request, sequence: UInt64(index + 1), op: op))
+        }
+        return recurrentStates(try #require(executor.layerCaches(of: cache)))
     }
 
     // MARK: - MTP
