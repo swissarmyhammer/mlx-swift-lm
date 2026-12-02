@@ -120,6 +120,23 @@ struct DecodeAttentionKernelTests {
         }
     }
 
+    /// The route gives a qwen4_exp decode step (4 head groups) to the
+    /// kernel only with a mask array: with no mask, the decode kernel in 4
+    /// head groups measured slower than the SDPA of MLX at the key counts of
+    /// the unmasked qwen4_exp calls (`Qwen4ExpAttentionRouteProfileTests`),
+    /// so the route keeps the SDPA of MLX bit for bit, as before the kernel
+    /// took the shape.
+    @Test(arguments: qwen4ExpCases, AttentionMaskKind.allCases)
+    func aQwen4ExpDecodeStepTakesTheKernelOnlyWithAMaskArray(
+        attentionCase: AttentionKernelCase, mask: AttentionMaskKind
+    ) {
+        let operands = Self.random.operands(attentionCase, dtype: .bfloat16)
+
+        operands.expectTheRoute(
+            DecodeAttentionKernel.scaledDotProductAttention, with: mask,
+            picksFrom: [.array: Self.maskArrayCall])
+    }
+
     /// One head shape of the head group rule.
     struct HeadShape: CustomTestStringConvertible, Sendable {
         /// The number of query heads.

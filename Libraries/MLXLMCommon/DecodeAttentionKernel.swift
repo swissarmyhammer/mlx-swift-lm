@@ -726,9 +726,37 @@ package enum DecodeAttentionKernel {
             outputDTypes: [queries.dtype])[0]
     }
 
+    /// Tells if the route gives a call that the kernels run to them: a call
+    /// with a mask array always, and a call with no mask when its query heads
+    /// make ``fewestHeadGroups`` head groups.
+    ///
+    /// With no mask, the block pass in more head groups (the 12 query heads
+    /// of each KV head of qwen4_exp) measured slower than the SDPA of MLX at
+    /// the key counts of the unmasked qwen4_exp calls, at most the indexer
+    /// budget and a partial block: 0.88x to 0.94x for 12 query heads over
+    /// one KV head at 1500 and 2051 keys (`Qwen4ExpAttentionRouteProfileTests`).
+    /// A mask array lets the kernels skip the rows of the keys it drops,
+    /// which the SDPA of MLX reads.
+    ///
+    /// - Parameters:
+    ///   - queries: The queries, shape `(batch, queryHeads, 1, headDim)`.
+    ///   - keys: The cached keys, shape `(batch, kvHeads, keys, headDim)`.
+    ///   - callMask: The mask of the call, which the kernels read.
+    /// - Returns: True when the route takes the kernels.
+    private static func routeTakesTheKernels(
+        queries: MLXArray, keys: MLXArray, callMask: AttentionCallMask
+    ) -> Bool {
+        guard case .flag = callMask else { return true }
+        return headGroups(
+            queryHeads: queries.dim(HeadRowsAxis.head), kvHeads: keys.dim(HeadRowsAxis.head),
+            headDim: queries.dim(HeadRowsAxis.width)) == fewestHeadGroups
+    }
+
     /// The scaled dot-product attention of a call: the kernels when they run
     /// the call with its mask, no mask or a mask array
-    /// (``canRun(queries:keys:values:mask:)``), else the SDPA of MLX.
+    /// (``canRun(queries:keys:values:mask:)``), and the route takes them
+    /// (``routeTakesTheKernels(queries:keys:callMask:)``), else the SDPA of
+    /// MLX.
     ///
     /// - Parameters:
     ///   - queries: The queries, shape `(batch, queryHeads, tokens, headDim)`.
@@ -742,7 +770,11 @@ package enum DecodeAttentionKernel {
         queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float,
         mask: MLXFast.ScaledDotProductAttentionMaskMode
     ) -> MLXArray {
-        guard canRun(queries: queries, keys: keys, values: values, mask: mask) else {
+        guard canRun(queries: queries, keys: keys, values: values, mask: mask),
+            let callMask = AttentionCallMask(
+                mask, queries: queries, keyCount: keys.dim(HeadRowsAxis.row)),
+            routeTakesTheKernels(queries: queries, keys: keys, callMask: callMask)
+        else {
             return MLXFast.scaledDotProductAttention(
                 queries: queries, keys: keys, values: values, scale: scale, mask: mask)
         }

@@ -6,9 +6,10 @@
 // A decode step or an MTP verify past the budget of 2048 tokens takes
 // `Qwen4ExpGatheredAttention`: each query becomes a row of its own over the keys of the blocks
 // that the indexer picks for it, with no mask for a decode step and a mask of the kept slots for
-// a verify. These tests check that the decode block pass of `DecodeAttentionKernel` runs each of
-// those rows, never the SDPA of MLX, and that the output stays inside the kernel tolerance of the
-// SDPA of MLX in float32 over every key with the sparse mask of the indexer.
+// a verify. These tests check that the masked decode block pass of `DecodeAttentionKernel` runs
+// each row of a verify, that a decode step keeps the SDPA of MLX, which measured faster for its
+// unmasked rows, and that the output stays inside the kernel tolerance of the SDPA of MLX in
+// float32 over every key with the sparse mask of the indexer.
 
 import Foundation
 import MLX
@@ -117,10 +118,11 @@ struct Qwen4ExpGatheredAttentionTests {
             output: output, operands: operands, gathered: selection.gatheredTokens())
     }
 
-    /// A decode step and a verify past the budget give each gathered row to the decode block
-    /// pass, bit for bit, for the whole layer and for the share of one process.
-    @Test(arguments: stepTokens)
-    func theGatheredAttentionIsTheKernelOutput(tokens: Int) throws {
+    /// A verify past the budget gives each gathered row, with the mask of its kept slots, to the
+    /// masked decode block pass, bit for bit, for the whole layer and for the share of one
+    /// process.
+    @Test func theGatheredVerifyIsTheMaskedKernelOutput() throws {
+        let tokens = QuantizedRouteCall.mtpVerifyTokens
         let selection = try Self.selection(tokens: tokens)
         for processes in Self.processCounts {
             let call = Self.gathered(
@@ -132,6 +134,22 @@ struct Qwen4ExpGatheredAttentionTests {
 
             AttentionKernelTolerance.expectBitForBit(
                 call.rowOutput, rows.maskedKernelOutput(mask: call.rowMask))
+        }
+    }
+
+    /// A decode step past the budget gathers its rows with no mask, which the route keeps on the
+    /// SDPA of MLX (see `DecodeAttentionKernelTests`), bit for bit, for the whole layer and for
+    /// the share of one process.
+    @Test func theGatheredDecodeIsTheSDPAOutput() throws {
+        let tokens = 1
+        let selection = try Self.selection(tokens: tokens)
+        for processes in Self.processCounts {
+            let call = Self.gathered(
+                Self.attentionCase(tokens: tokens, processes: processes), dtype: .bfloat16,
+                selection: selection)
+
+            AttentionKernelTolerance.expectBitForBit(
+                call.rowOutput, call.rows.sdpa(mask: call.rowMask))
         }
     }
 
