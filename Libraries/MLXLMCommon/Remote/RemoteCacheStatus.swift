@@ -36,15 +36,16 @@ public enum RemoteRewindLimit: Codable, Sendable, Hashable {
         }
     }
 
-    /// This limit, or `positions` when that is smaller: the largest count both accept.
+    /// The limit of a cache that holds the caches of this limit and of `other`: the largest count
+    /// both accept.
     ///
-    /// - Parameter positions: The most positions the other limit accepts.
+    /// - Parameter other: The other limit.
     /// - Returns: The limit.
-    func capped(at positions: Int) -> RemoteRewindLimit {
-        switch self {
-        case .always: .within(positions)
-        case .within(let limit): .within(Swift.min(limit, positions))
-        case .never: .never
+    func intersection(_ other: RemoteRewindLimit) -> RemoteRewindLimit {
+        switch (self, other) {
+        case (.never, _), (_, .never): .never
+        case (.always, let limit), (let limit, .always): limit
+        case (.within(let limit), .within(let otherLimit)): .within(Swift.min(limit, otherLimit))
         }
     }
 
@@ -114,10 +115,10 @@ public struct RemoteCacheStatus: Codable, Sendable, Hashable {
     public let awaitsQuantization: Bool
 
     /// How many positions one ``RemoteModelOp/decode(_:)`` may append and still rewind all but
-    /// its first step. A recurrent layer, which cannot trim, rewinds the steps of an op through
-    /// the checkpoint the worker keeps before each step after the first, thus a hybrid cache
-    /// allows one position more than its checkpoints, within the limit of its other layers. On
-    /// a cache of no recurrent layer it is ``rewindLimit``.
+    /// its first step. A recurrent or speculative convolution layer, whose state cannot rewind
+    /// the steps of a decode, rewinds them through the checkpoint the worker keeps before each
+    /// step after the first, thus such a cache allows one position more than its checkpoints,
+    /// within the limit of its other layers. On a cache of no such layer it is ``rewindLimit``.
     ///
     /// A worker older than ``RemoteModelProtocol/decodeRewindVersion`` does not send it; its
     /// status decodes with ``rewindLimit`` in its place.
@@ -197,9 +198,9 @@ public struct RemoteCacheStatus: Codable, Sendable, Hashable {
     }
 
     /// How many positions one decode op on `caches` may append and still rewind all but its
-    /// first step: a layer that rewinds through its slots (``MambaCache/rewindingBySlots(_:)``)
-    /// keeps a checkpoint before each step after the first, up to
-    /// ``MambaCache/mostStepCheckpoints``, and every other layer rewinds as it rewinds any
+    /// first step: a cache that keeps decode-step checkpoints
+    /// (``ArraysCache/keepingStepCheckpoints(_:)``) keeps one before each step after the first,
+    /// up to ``MambaCache/mostStepCheckpoints``, and every other cache rewinds as it rewinds any
     /// positions.
     ///
     /// - Parameters:
@@ -209,9 +210,41 @@ public struct RemoteCacheStatus: Codable, Sendable, Hashable {
     private static func decodeRewindLimit(
         of caches: [any KVCache], rewindLimit: RemoteRewindLimit
     ) -> RemoteRewindLimit {
-        let others = caches.filter { MambaCache.rewindingBySlots($0) == nil }
-        guard others.count < caches.count else { return rewindLimit }
-        return RemoteRewindLimit(of: others).capped(at: MambaCache.mostStepCheckpoints + 1)
+        let keepsCheckpoints = KVCacheTree.leaves(in: caches).contains {
+            ArraysCache.keepingStepCheckpoints($0.cache) != nil
+        }
+        guard keepsCheckpoints else { return rewindLimit }
+        return stepRewindLimit(of: caches, isLayerList: true)
+    }
+
+    /// The decode rewind limit of `caches`: the limit every one of them accepts.
+    ///
+    /// A cache that keeps decode-step checkpoints rewinds the steps of an op when the rewind
+    /// reaches it: one that rewinds them by a trim (a ``SpeculativeConvolutionCache``) anywhere,
+    /// and one that rewinds them through its slots (a ``MambaCache``) only as an entry of the
+    /// layer list itself, which ``rewindSpeculativePromptCache(_:numTokens:)`` walks. Every
+    /// other cache, a ``CacheList`` of no such cache too, rewinds as it rewinds any positions.
+    ///
+    /// - Parameters:
+    ///   - caches: The caches.
+    ///   - isLayerList: Whether `caches` is the cache of each layer, rather than the children of
+    ///     a ``CacheList``.
+    /// - Returns: The limit.
+    private static func stepRewindLimit(of caches: [any KVCache], isLayerList: Bool)
+        -> RemoteRewindLimit
+    {
+        caches.map { entry in
+            if let checkpointing = ArraysCache.keepingStepCheckpoints(entry),
+                isLayerList || checkpointing.rewindsStepsByTrim
+            {
+                return .within(MambaCache.mostStepCheckpoints + 1)
+            }
+            if let list = entry as? CacheList {
+                return stepRewindLimit(of: list.children, isLayerList: false)
+            }
+            return RemoteRewindLimit(of: [entry])
+        }
+        .reduce(.always) { $0.intersection($1) }
     }
 
     /// This status with `bytes` more on the worker, which state beside the caches holds, such

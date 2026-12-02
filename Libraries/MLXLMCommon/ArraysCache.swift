@@ -65,6 +65,16 @@ public class ArraysCache: BaseKVCache {
         return new
     }
 
+    /// The position of the cache now: its offset and its batch masks.
+    fileprivate var position: ArraysCachePosition {
+        get { ArraysCachePosition(offset: offset, leftPadding: leftPadding, lengths: lengths) }
+        set {
+            offset = newValue.offset
+            leftPadding = newValue.leftPadding
+            lengths = newValue.lengths
+        }
+    }
+
     internal var batchSize: Int {
         cache.lazy.compactMap { $0?.dim(0) }.first ?? leftPadding?.size ?? lengths?.size ?? 1
     }
@@ -240,8 +250,112 @@ public class ArraysCache: BaseKVCache {
     }
 }
 
+/// The position of an ``ArraysCache``: its offset and its batch masks.
+private struct ArraysCachePosition {
+    var offset: Int
+    var leftPadding: MLXArray?
+    var lengths: MLXArray?
+
+    /// The position `tokenCount` tokens further on.
+    func advanced(by tokenCount: Int) -> ArraysCachePosition {
+        ArraysCachePosition(
+            offset: offset + tokenCount,
+            leftPadding: leftPadding.map { $0 - tokenCount },
+            lengths: lengths.map { $0 - tokenCount })
+    }
+}
+
+/// The checkpoints a cache keeps before the decode steps of one cluster decode op: every slot of
+/// the cache and its position before each step after the first, oldest first.
+///
+/// Each step of a decode gives each slot a new array, thus the arrays a checkpoint holds are the
+/// states before that step, unchanged, and no copy is needed. Like the data a verify pass keeps,
+/// the checkpoints are never part of the state, a copy, a prompt cache checkpoint, a saved
+/// prompt cache or the byte count.
+private struct DecodeStepCheckpoints {
+
+    /// The slots and the position of the cache before each step, oldest first.
+    private var checkpoints: [(slots: [MLXArray?], position: ArraysCachePosition)] = []
+
+    /// The tokens one decode step feeds.
+    private static let stepTokenCount = 1
+
+    /// The checkpoints kept: the steps a rewind can drop.
+    var count: Int { checkpoints.count }
+
+    /// Whether no checkpoint is kept.
+    var isEmpty: Bool { checkpoints.isEmpty }
+
+    /// Keeps `slots` at `position` as the checkpoint before the next step. At most
+    /// ``MambaCache/mostStepCheckpoints`` stay, the newest. When the cache moved other than one
+    /// step since the newest checkpoint, the checkpoints start anew.
+    ///
+    /// - Parameters:
+    ///   - slots: Every slot of the cache.
+    ///   - position: The position of the cache.
+    mutating func push(slots: [MLXArray?], at position: ArraysCachePosition) {
+        if let newest = checkpoints.last,
+            newest.position.offset + Self.stepTokenCount != position.offset
+        {
+            checkpoints.removeAll()
+        }
+        checkpoints.append((slots, position))
+        if checkpoints.count > MambaCache.mostStepCheckpoints {
+            checkpoints.removeFirst()
+        }
+    }
+
+    /// The checkpoint a rewind of the newest `steps` steps restores: the one before the oldest of
+    /// them. It and every newer checkpoint go; the older ones stay, so that a later rewind of the
+    /// same op rewinds further.
+    ///
+    /// - Parameter steps: The steps to rewind, from 1 to ``count``.
+    /// - Returns: The slots and the position to restore, or nil, changing nothing, when the
+    ///   checkpoints do not reach that far.
+    mutating func rewind(_ steps: Int) -> (slots: [MLXArray?], position: ArraysCachePosition)? {
+        let kept = checkpoints.count - steps
+        guard checkpoints.indices.contains(kept) else { return nil }
+        let restored = checkpoints[kept]
+        checkpoints.removeSubrange(kept...)
+        return restored
+    }
+
+    /// Drops every checkpoint.
+    mutating func removeAll() {
+        checkpoints.removeAll()
+    }
+}
+
+/// A cache that keeps a checkpoint before each decode step of a cluster decode op after the
+/// first, so that a rewind of the steps the app did not take restores it exactly.
+package protocol DecodeStepCheckpointing: KVCache {
+
+    /// Keeps every slot of the cache as the checkpoint before the next decode step of an op.
+    func pushStepCheckpoint()
+
+    /// Whether a trim rewinds the steps, wherever the cache stands in a ``CacheList``; else
+    /// only ``rewindSpeculativePromptCache(_:numTokens:)`` rewinds them, for a cache that is an
+    /// entry of the layer list itself.
+    var rewindsStepsByTrim: Bool { get }
+}
+
+extension ArraysCache {
+
+    /// `cache` as a cache that keeps decode-step checkpoints, or nil for any other cache: a
+    /// ``MambaCache`` that rewinds through its slots (``MambaCache/rewindingBySlots(_:)``), or a
+    /// ``SpeculativeConvolutionCache``.
+    ///
+    /// - Parameter cache: The cache of a layer, or a cache in it.
+    /// - Returns: The cache, or nil.
+    package static func keepingStepCheckpoints(_ cache: any KVCache)
+        -> (any DecodeStepCheckpointing)?
+    {
+        MambaCache.rewindingBySlots(cache) ?? cache as? SpeculativeConvolutionCache
+    }
+}
+
 /// Simple cache for Mamba-style state space models
-public class MambaCache: ArraysCache {
+public class MambaCache: ArraysCache, DecodeStepCheckpointing {
     /// The class name of the cache in a prompt cache file.
     public override class var serializedClassName: String? { "MambaCache" }
 
@@ -252,28 +366,13 @@ public class MambaCache: ArraysCache {
         try restoreBuiltInCache(className: "MambaCache", state: state, metaState: metaState)
     }
 
-    /// The position of the cache: its offset and its batch masks.
-    private struct Position {
-        var offset: Int
-        var leftPadding: MLXArray?
-        var lengths: MLXArray?
-
-        /// The position `tokenCount` tokens further on.
-        func advanced(by tokenCount: Int) -> Position {
-            Position(
-                offset: offset + tokenCount,
-                leftPadding: leftPadding.map { $0 - tokenCount },
-                lengths: lengths.map { $0 - tokenCount })
-        }
-    }
-
     /// The snapshot slots of the last verify pass: the states after each of
     /// its tokens but the last, which no rollback selects, from the position
     /// before the pass.
     private struct SpeculativeSlots {
         var snapshots: GatedDeltaDecodeKernel.Snapshots
         /// The position before the verify pass.
-        var start: Position
+        var start: ArraysCachePosition
         /// The tokens of the pass the cache holds: all of them after the pass,
         /// the kept tokens after a rollback. A rollback selects among the slots
         /// of these tokens only.
@@ -304,40 +403,13 @@ public class MambaCache: ArraysCache {
     /// a prompt cache checkpoint, a saved prompt cache or the byte count.
     private var speculative: SpeculativeSlots?
 
-    /// The checkpoints of the decode steps of one op: every slot of the cache before each step
-    /// after the first, oldest first, from the position of the oldest. Each step of a decode
-    /// gives each slot a new array, thus the arrays a checkpoint holds are the states before
-    /// that step, unchanged, and no copy is needed.
-    private struct StepCheckpoints {
-        /// The position before the step of the oldest checkpoint.
-        var start: Position
-        /// Every slot of the cache before each step, oldest first. The checkpoint at index `i`
-        /// stands at `start` advanced by `i` tokens.
-        var states: [[MLXArray?]]
-
-        /// The position after the newest step: one token past the newest checkpoint.
-        var end: Int { start.offset + states.count }
-    }
-
     /// The transient checkpoints of the decode steps of the last op: what a rewind of its steps
-    /// restores. Like the slots of a verify, they are never part of the state, a copy, a prompt
-    /// cache checkpoint, a saved prompt cache or the byte count, and the two kinds exclude each
-    /// other.
-    private var stepCheckpoints: StepCheckpoints?
+    /// restores. The slots of a verify and the checkpoints exclude each other.
+    private var stepCheckpoints = DecodeStepCheckpoints()
 
-    /// The most decode-step checkpoints the cache keeps: an op of one step more rewinds all but
+    /// The most decode-step checkpoints a cache keeps: an op of one step more rewinds all but
     /// its first step, as deep as a verify rewinds its drafts.
     package static let mostStepCheckpoints = GatedDeltaDecodeKernel.mostRewoundTokens
-
-    /// The position of the cache now.
-    private var position: Position {
-        get { Position(offset: offset, leftPadding: leftPadding, lengths: lengths) }
-        set {
-            offset = newValue.offset
-            leftPadding = newValue.leftPadding
-            lengths = newValue.lengths
-        }
-    }
 
     /// The slots of a Mamba layer: the convolution state and the recurrent state.
     private static let stateSlotCount = 2
@@ -387,7 +459,7 @@ public class MambaCache: ArraysCache {
     ///
     /// - Parameter snapshots: The states after each token of the verify pass.
     package func saveSpeculativeSnapshots(_ snapshots: GatedDeltaDecodeKernel.Snapshots) {
-        stepCheckpoints = nil
+        stepCheckpoints.removeAll()
         speculative = SpeculativeSlots(
             snapshots: snapshots, start: position, keptTokenCount: snapshots.tokenCount,
             windows: pendingWindows)
@@ -404,25 +476,23 @@ public class MambaCache: ArraysCache {
     /// one step since the newest checkpoint, the checkpoints start anew.
     package func pushStepCheckpoint() {
         speculative = nil
-        var checkpoints =
-            stepCheckpoints.flatMap { $0.end == offset ? $0 : nil }
-            ?? StepCheckpoints(start: position, states: [])
-        checkpoints.states.append(cache)
-        if checkpoints.states.count > Self.mostStepCheckpoints {
-            checkpoints.states.removeFirst()
-            checkpoints.start = checkpoints.start.advanced(by: Self.decodeStepTokenCount)
-        }
-        stepCheckpoints = checkpoints
+        stepCheckpoints.push(slots: cache, at: position)
     }
 
-    /// The tokens of one decode step.
-    private static let decodeStepTokenCount = GatedDeltaDecodeKernel.decodeTokens
+    /// False: the cache cannot trim; ``rewindSpeculativePromptCache(_:numTokens:)`` selects a
+    /// checkpoint, as it selects a verify slot.
+    package var rewindsStepsByTrim: Bool { false }
+
+    /// The slots a cache of decode-step checkpoints offers beside them: the state after the
+    /// newest step.
+    private static let newestStepStateCount = 1
 
     /// The positions the cache can select: the tokens of the last verify pass it holds, or each
     /// decode-step checkpoint and the state after the newest step; zero when it keeps neither.
     package var speculativeSlotCount: Int {
-        stepCheckpoints.map { $0.states.count + Self.decodeStepTokenCount }
-            ?? speculative?.keptTokenCount ?? 0
+        stepCheckpoints.isEmpty
+            ? speculative?.keptTokenCount ?? 0
+            : stepCheckpoints.count + Self.newestStepStateCount
     }
 
     /// Roll the last verify pass back by `tokenCount` tokens: the cache takes
@@ -448,8 +518,11 @@ public class MambaCache: ArraysCache {
     ///   rollback; the cache is then left as it was.
     @discardableResult
     package func selectSpeculativeSlot(rollingBack tokenCount: Int) -> Bool {
-        if let stepCheckpoints {
-            return selectStepCheckpoint(of: stepCheckpoints, rollingBack: tokenCount)
+        if !stepCheckpoints.isEmpty {
+            guard let restored = stepCheckpoints.rewind(tokenCount) else { return false }
+            cache = restored.slots
+            position = restored.position
+            return true
         }
         guard let slots = speculative, (1 ..< slots.keptTokenCount).contains(tokenCount)
         else { return false }
@@ -475,34 +548,11 @@ public class MambaCache: ArraysCache {
     /// The tokens at the head of a verify pass that no rollback rejects: its bonus token.
     private static let unrejectableHeadTokenCount = 1
 
-    /// Rolls the steps of the last decode op back by `tokenCount` steps: every slot takes the
-    /// arrays of the checkpoint before the oldest step rolled back. The cache keeps the
-    /// checkpoints before it, so that a later rewind of the same op rewinds further.
-    ///
-    /// - Parameters:
-    ///   - checkpoints: The checkpoints of the op.
-    ///   - tokenCount: The steps to roll back, from 1 to the checkpoints.
-    /// - Returns: False when the checkpoints do not reach that far; the cache is then left as it
-    ///   was.
-    private func selectStepCheckpoint(
-        of checkpoints: StepCheckpoints, rollingBack tokenCount: Int
-    ) -> Bool {
-        let kept = checkpoints.states.count - tokenCount
-        guard checkpoints.states.indices.contains(kept) else { return false }
-        cache = checkpoints.states[kept]
-        position = checkpoints.start.advanced(by: kept)
-        stepCheckpoints =
-            kept > 0
-            ? StepCheckpoints(start: checkpoints.start, states: Array(checkpoints.states[..<kept]))
-            : nil
-        return true
-    }
-
     /// Release the transient speculative data: the snapshot slots and the decode-step
     /// checkpoints.
     package func discardSpeculativeCheckpoint() {
         speculative = nil
-        stepCheckpoints = nil
+        stepCheckpoints.removeAll()
         pendingWindows = [:]
     }
 
@@ -721,7 +771,13 @@ extension RewindableConvolutionCache: PromptCacheRestorable {
 /// The windows are transient. The next forward pass drops them (``advance(_:)``), and they are
 /// never part of the state, a copy, a prompt cache checkpoint or a saved prompt cache: the cache
 /// saves and restores as an ``ArraysCache``, under its name.
-public final class SpeculativeConvolutionCache: ArraysCache, VerifyInputRewindableCache {
+///
+/// The cache also keeps checkpoints of the decode steps of a cluster decode op
+/// (``pushStepCheckpoint()``), as transient as the windows, so that a trim rewinds the steps of
+/// the op the app did not take.
+public final class SpeculativeConvolutionCache: ArraysCache, VerifyInputRewindableCache,
+    DecodeStepCheckpointing
+{
 
     /// The windows of the last verify pass and the tokens of the pass the cache holds.
     private struct VerifyWindows {
@@ -739,6 +795,10 @@ public final class SpeculativeConvolutionCache: ArraysCache, VerifyInputRewindab
 
     /// The windows of the last verify pass, or `nil` when the cache keeps none.
     private var verify: VerifyWindows?
+
+    /// The checkpoints of the decode steps of the last op. The windows of a verify and the
+    /// checkpoints exclude each other.
+    private var stepCheckpoints = DecodeStepCheckpoints()
 
     /// Creates the cache.
     ///
@@ -760,6 +820,7 @@ public final class SpeculativeConvolutionCache: ArraysCache, VerifyInputRewindab
     ///
     /// - Parameter windows: one window for each slot, in slot order.
     public func keepVerifyWindows(_ windows: [MLXArray]) {
+        stepCheckpoints.removeAll()
         guard let window = windows.first, windows.count == slotCount else {
             verify = nil
             return
@@ -776,6 +837,23 @@ public final class SpeculativeConvolutionCache: ArraysCache, VerifyInputRewindab
         verify = nil
     }
 
+    /// Keeps every slot of the cache as the checkpoint before the next decode step of an op, so
+    /// that a trim of that step and the steps after it restores them. Call it before each step of
+    /// the op but the first, which no trim of the op rejects. The checkpoint replaces the
+    /// windows of a verify pass.
+    package func pushStepCheckpoint() {
+        verify = nil
+        stepCheckpoints.push(slots: cache, at: position)
+    }
+
+    /// True: a trim selects a checkpoint, in a ``CacheList`` too.
+    package var rewindsStepsByTrim: Bool { true }
+
+    /// Drops the checkpoints of the decode steps of the last op.
+    package func discardStepCheckpoints() {
+        stepCheckpoints.removeAll()
+    }
+
     /// Moves the cache past a forward pass and drops the windows of the previous pass.
     ///
     /// - Parameter tokenCount: the tokens the layer fed.
@@ -789,20 +867,25 @@ public final class SpeculativeConvolutionCache: ArraysCache, VerifyInputRewindab
         positions >= 0 && positions <= maximumVerifyPositions
     }
 
-    /// The tokens of the last verify pass the cache holds, or zero without windows.
+    /// The tokens of the last verify pass the cache holds, or the decode steps it keeps
+    /// checkpoints of; zero with neither.
     public override var maxTrimCount: Int {
-        verify?.keptTokenCount ?? 0
+        verify?.keptTokenCount ?? stepCheckpoints.count
     }
 
     /// Rewinds the newest `n` tokens of the last verify pass: each slot takes the state after the
     /// kept tokens from its window. The windows stay, so that a later rewind of the same pass
-    /// rewinds further.
+    /// rewinds further. A cache that keeps decode-step checkpoints instead rewinds the newest `n`
+    /// steps of its last decode op through them.
     ///
     /// - Parameter n: the tokens to remove.
-    /// - Returns: `n`, or zero, leaving the cache as it was, when the windows do not hold them.
+    /// - Returns: `n`, or zero, leaving the cache as it was, when the windows or the checkpoints
+    ///   do not hold them.
     @discardableResult
     public override func trim(_ n: Int) -> Int {
-        guard n > 0, var verify, n <= verify.keptTokenCount else { return 0 }
+        guard n > 0 else { return 0 }
+        guard var verify else { return trimSteps(n) }
+        guard n <= verify.keptTokenCount else { return 0 }
         let kept = verify.keptTokenCount - n
         for (slot, window) in verify.windows.enumerated() {
             let stateLength = window.dim(1) - verify.tokenCount
@@ -811,6 +894,18 @@ public final class SpeculativeConvolutionCache: ArraysCache, VerifyInputRewindab
         verify.keptTokenCount = kept
         self.verify = verify
         offset -= n
+        return n
+    }
+
+    /// Rewinds the newest `n` steps of the last decode op: every slot takes the arrays of the
+    /// checkpoint before the oldest of them, and the cache its position.
+    ///
+    /// - Parameter n: the steps to remove.
+    /// - Returns: `n`, or zero, leaving the cache as it was, when the checkpoints do not reach.
+    private func trimSteps(_ n: Int) -> Int {
+        guard let restored = stepCheckpoints.rewind(n) else { return 0 }
+        cache = restored.slots
+        position = restored.position
         return n
     }
 

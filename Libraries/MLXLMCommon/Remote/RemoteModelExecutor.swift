@@ -377,13 +377,13 @@ public final class RemoteModelExecutor {
         return .decoded(try status(of: id), tokens: sampled)
     }
 
-    /// Keeps a checkpoint of each layer of `layers` that rewinds through its slots, before the
-    /// next step of a decode.
+    /// Keeps a checkpoint of each cache of `layers` that keeps decode-step checkpoints
+    /// (``ArraysCache/keepingStepCheckpoints(_:)``), before the next step of a decode.
     ///
     /// - Parameter layers: The cache of each layer.
     private static func pushStepCheckpoints(on layers: [KVCache]) {
         for leaf in KVCacheTree.leaves(in: layers) {
-            MambaCache.rewindingBySlots(leaf.cache)?.pushStepCheckpoint()
+            ArraysCache.keepingStepCheckpoints(leaf.cache)?.pushStepCheckpoint()
         }
     }
 

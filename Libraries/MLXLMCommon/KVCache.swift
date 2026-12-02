@@ -785,7 +785,9 @@ package func discardSpeculativePromptCacheCheckpoints(_ cache: [KVCache]) {
     for leaf in KVCacheTree.leaves(in: cache) {
         switch leaf.cache {
         case let recurrent as MambaCache: recurrent.discardSpeculativeCheckpoint()
-        case let convolution as SpeculativeConvolutionCache: convolution.discardVerifyWindows()
+        case let convolution as SpeculativeConvolutionCache:
+            convolution.discardVerifyWindows()
+            convolution.discardStepCheckpoints()
         default: break
         }
     }

@@ -4,6 +4,7 @@ import Foundation
 import MLX
 import MLXLLM
 import MLXLMTestSupport
+import MLXVLM
 import Testing
 
 @testable import MLXLMCommon
@@ -221,13 +222,42 @@ struct ClusterDecodeTests {
 
         /// A Qwen 3.5 target of attention layers alone.
         case attentionOnly
+
+        /// The tiny Inkling 2 target: each layer a cache list of an attention cache and a
+        /// ``SpeculativeConvolutionCache``, which rewinds the steps of an op through its
+        /// checkpoints too, under a trim.
+        case speculativeConvolution
     }
 
-    /// The model and the vocabulary of `kind`.
+    /// The window of the sliding layers of the Inkling 2 target: that of Inkling-2-Mini, so the
+    /// window does not limit the steps of an op, as it does not on that model.
+    private static let inklingSlidingWindow = 1024
+
+    /// The window the `config.json` of the tiny Inkling 2 target states.
+    private static let tinyInklingSlidingWindowKey = #""sliding_window_size": 8"#
+
+    /// The unpadded vocabulary of the tiny Inkling 2 target: the last dimension of its logits.
+    private static let inklingVocabularySize = 48
+
+    /// The model of `kind`.
     private static func target(_ kind: TargetKind) throws -> any LanguageModel {
         switch kind {
         case .hybrid: return try Qwen35MTPFixture().target
         case .attentionOnly: return try Qwen35AttentionOnlyTarget.make()
+        case .speculativeConvolution:
+            let json = Inkling2TinyModels.targetJSON.replacingOccurrences(
+                of: tinyInklingSlidingWindowKey,
+                with: #""sliding_window_size": \#(inklingSlidingWindow)"#)
+            try #require(json != Inkling2TinyModels.targetJSON)
+            return try Inkling2ModelTests.makeModel(bfloat16: true, json: json)
+        }
+    }
+
+    /// The last dimension of the logits of the model of `kind`.
+    private static func vocabularySize(_ kind: TargetKind) -> Int {
+        switch kind {
+        case .hybrid, .attentionOnly: Qwen35MTPFixture.vocabularySize
+        case .speculativeConvolution: inklingVocabularySize
         }
     }
 
@@ -336,20 +366,24 @@ struct ClusterDecodeTests {
         iterator: ClusterDecodeTokenIterator, tokens: [Int], cache: RemoteKVCache,
         worker: InProcessRemoteModelWorker
     ) {
-        try stoppedStream(model: try Self.target(kind))
+        try stoppedStream(model: try Self.target(kind), vocabularySize: Self.vocabularySize(kind))
     }
 
     /// A greedy stream of `model` on a cluster of two ranks that the consumer stops after
     /// ``takenBeforeStop`` tokens, and finalizes, as the generation loop does.
     ///
-    /// - Parameter target: The model of the stream.
+    /// - Parameters:
+    ///   - target: The model of the stream.
+    ///   - vocabularySize: The last dimension of the logits of `target`.
     /// - Returns: The finalized iterator, the tokens it returned, its cache and its worker.
-    private static func stoppedStream(model target: any LanguageModel) throws -> (
+    private static func stoppedStream(
+        model target: any LanguageModel, vocabularySize: Int = Qwen35MTPFixture.vocabularySize
+    ) throws -> (
         iterator: ClusterDecodeTokenIterator, tokens: [Int], cache: RemoteKVCache,
         worker: InProcessRemoteModelWorker
     ) {
         let worker = InProcessRemoteModelWorker(
-            model: target, vocabularySize: Qwen35MTPFixture.vocabularySize,
+            model: target, vocabularySize: vocabularySize,
             followerCount: Self.followerCount)
         let model = try ClusterLanguageModel.connect(over: worker)
         let cache = try model.newCache(parameters: nil)
@@ -402,15 +436,19 @@ struct ClusterDecodeTests {
     }
 
     @Test(
-        "after an early stop the recurrent states of every rank are those of the fed tokens alone")
-    func afterAnEarlyStopTheRecurrentStatesOfEveryRankAreThoseOfTheFedTokensAlone() throws {
-        let model = try Self.target(.hybrid)
-        let stream = try Self.stoppedStream(model: model)
+        "after an early stop the recurrent states of every rank are those of the fed tokens alone",
+        arguments: [TargetKind.hybrid, .speculativeConvolution])
+    func afterAnEarlyStopTheRecurrentStatesOfEveryRankAreThoseOfTheFedTokensAlone(
+        kind: TargetKind
+    ) throws {
+        let model = try Self.target(kind)
+        let stream = try Self.stoppedStream(model: model, vocabularySize: Self.vocabularySize(kind))
         let unfed = stream.iterator.hasCachedLastToken ? 0 : 1
         let fed = stream.tokens.dropLast(unfed).map { [Int32($0)] }
 
         let expected = try Self.recurrentStates(
-            fed: Self.promptForwards(of: stream.worker) + fed, model: model)
+            fed: Self.promptForwards(of: stream.worker) + fed, model: model,
+            vocabularySize: Self.vocabularySize(kind))
 
         #expect(
             stream.worker.rankLayerCaches(of: stream.cache.id).map { Self.recurrentStates($0) }
@@ -453,20 +491,20 @@ struct ClusterDecodeTests {
         return forwards + (decoded.map { [$0] } ?? [])
     }
 
-    /// The values of every slot of each recurrent layer of `caches`, in layer order.
+    /// The values of every slot of each recurrent or convolution cache of `caches`, a cache in a
+    /// ``CacheList`` too, in layer order.
     private static func recurrentStates(_ caches: [any KVCache]) -> [[Float]] {
-        caches.compactMap { $0 as? MambaCache }.flatMap(\.state).map {
-            $0.asType(.float32).asArray(Float.self)
-        }
+        KVCacheTree.leaves(in: caches).compactMap { $0.cache as? ArraysCache }.flatMap(\.state)
+            .map { $0.asType(.float32).asArray(Float.self) }
     }
 
     /// The recurrent states of a new executor over `model` after it ran a forward of each of
     /// `fed` in turn, as a worker runs the forwards and the decode steps of a stream.
-    private static func recurrentStates(fed: [[Int32]], model: any LanguageModel) throws
-        -> [[Float]]
-    {
+    private static func recurrentStates(
+        fed: [[Int32]], model: any LanguageModel, vocabularySize: Int
+    ) throws -> [[Float]] {
         let executor = RemoteModelExecutor(
-            model: model, configuration: .init(vocabularySize: Qwen35MTPFixture.vocabularySize))
+            model: model, configuration: .init(vocabularySize: vocabularySize))
         let ops =
             [RemoteModelOp.begin, .newCache(cache)]
             + fed.map { RemoteModelOp.forward(tokens: $0, cache: cache, logits: .none) }

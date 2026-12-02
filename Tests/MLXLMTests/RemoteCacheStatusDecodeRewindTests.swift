@@ -62,6 +62,33 @@ struct RemoteCacheStatusDecodeRewindTests {
         #expect(status.decodeRewindLimit == .within(MambaCache.mostStepCheckpoints + 1))
     }
 
+    /// The most tokens of a verify pass whose windows a speculative convolution cache keeps:
+    /// more than the steps of an op, so a limit that read them would allow too many steps.
+    private static let maximumVerifyPositions = 16
+
+    /// The convolutions of the layer of a speculative convolution test.
+    private static let convolutionSlotCount = 2
+
+    @Test("a layer of attention and speculative convolutions rewinds the steps of an op")
+    func aLayerOfAttentionAndSpeculativeConvolutionsRewindsTheStepsOfAnOp() {
+        let status = RemoteCacheStatus(describing: [
+            CacheList(
+                KVCacheSimple(),
+                SpeculativeConvolutionCache(
+                    size: Self.convolutionSlotCount,
+                    maximumVerifyPositions: Self.maximumVerifyPositions))
+        ])
+
+        #expect(status.decodeRewindLimit == .within(MambaCache.mostStepCheckpoints + 1))
+    }
+
+    @Test("a recurrent layer inside a cache list does not rewind the steps of an op")
+    func aRecurrentLayerInsideACacheListDoesNotRewindTheStepsOfAnOp() {
+        let status = RemoteCacheStatus(describing: [CacheList(KVCacheSimple(), MambaCache())])
+
+        #expect(status.decodeRewindLimit == .never)
+    }
+
     @Test("an attention cache rewinds the steps of an op as it rewinds any positions")
     func anAttentionCacheRewindsTheStepsOfAnOpAsItRewindsAnyPositions() throws {
         let status = RemoteCacheStatus(
