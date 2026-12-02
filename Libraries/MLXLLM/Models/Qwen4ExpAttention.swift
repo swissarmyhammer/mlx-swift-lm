@@ -46,9 +46,23 @@ struct Qwen4ExpAttentionConfiguration: Sendable {
     var rotaryDimensions: Int { Int(Float(headDim) * partialRotaryFactor) }
 }
 
+/// The axes of a `[batch, tokens, heads, dim]` tensor.
+private enum ProjectedAxis {
+    /// The rows of the batch.
+    static let batch = 0
+    /// The tokens of the call.
+    static let tokens = 1
+    /// The heads.
+    static let heads = 2
+    /// The width of one head.
+    static let dim = 3
+}
+
 /// The axis order that swaps the tokens and the heads of a `[batch, tokens, heads, dim]`
 /// tensor, and back.
-private let swappedTokensAndHeads = [0, 2, 1, 3]
+private let swappedTokensAndHeads = [
+    ProjectedAxis.batch, ProjectedAxis.heads, ProjectedAxis.tokens, ProjectedAxis.dim,
+]
 
 /// The places of the two children of the cache of a qwen4_exp full attention layer.
 enum Qwen4ExpAttentionCacheChild {
@@ -85,9 +99,20 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache, PromptCacheR
 
     /// Registers the type for prompt cache files once, on first use, so that a file saved in
     /// another process loads.
+    ///
+    /// The registration fails only when another type took the class name. The cache then still
+    /// works: saving it throws a ``KVCacheError`` that names the other type, so the failure is
+    /// logged here rather than stopping the process.
     private static let registration: Void = {
-        try! registerKVCacheType(Qwen4ExpIndexerKeyCache.self)
+        do {
+            try registerKVCacheType(Qwen4ExpIndexerKeyCache.self)
+        } catch {
+            logger.error("Cannot register the qwen4_exp indexer cache: \(error)")
+        }
     }()
+
+    /// The log of the prompt cache registration.
+    private static let logger = MLXLogger(label: "Qwen4ExpIndexerKeyCache")
 
     /// The meta state of a cache that keeps the keys.
     private static let keysMode = "keys"
@@ -215,16 +240,32 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache, PromptCacheR
         }
     }
 
+    /// The mode and the offset. Setting it takes the offset of a meta state that
+    /// ``validatedOffset(_:)`` accepts, and ignores any other: a prompt cache file is checked by
+    /// ``validatePromptCacheRestore(state:metaState:)``, which throws a ``KVCacheError`` for a
+    /// malformed meta state before any setter runs.
     override var metaState: [String] {
         get { [mode, String(offset)] }
         set {
-            guard newValue.count == Self.metaStateCount,
-                let offset = Int(newValue[Self.offsetIndex])
-            else {
-                preconditionFailure("an indexer cache meta state holds its mode and its offset")
-            }
+            guard let offset = try? validatedOffset(newValue) else { return }
             self.offset = offset
         }
+    }
+
+    /// The offset of a meta state of the mode of this cache.
+    ///
+    /// - Parameter metaState: The mode, then the offset.
+    /// - Returns: The offset, which is not negative.
+    /// - Throws: ``KVCacheError`` when the meta state does not hold the mode of this cache and
+    ///   an offset.
+    private func validatedOffset(_ metaState: [String]) throws -> Int {
+        guard metaState.count == Self.metaStateCount, metaState[Self.modeIndex] == mode,
+            let offset = Int(metaState[Self.offsetIndex]), offset >= 0
+        else {
+            throw KVCacheError(
+                message: "The prompt cache holds an indexer cache of another mode or offset.")
+        }
+        return offset
     }
 
     override var isTrimmable: Bool { true }
@@ -268,12 +309,7 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache, PromptCacheR
     ///
     /// - Throws: ``KVCacheError`` when the values do not fit.
     func validatePromptCacheRestore(state: [MLXArray], metaState: [String]) throws {
-        guard metaState.count == Self.metaStateCount, metaState[Self.modeIndex] == mode,
-            let offset = Int(metaState[Self.offsetIndex]), offset >= 0
-        else {
-            throw KVCacheError(
-                message: "The prompt cache holds an indexer cache of another mode or offset.")
-        }
+        let offset = try validatedOffset(metaState)
         let fits =
             storesKeys
             ? (state.isEmpty && offset == 0)
@@ -406,20 +442,26 @@ final class Qwen4ExpIndexer: Module {
     }
 
     init(_ configuration: Qwen4ExpAttentionConfiguration) {
-        let c = configuration
-        heads = c.indexerHeads
-        headDim = c.indexerHeadDim
-        budget = c.indexerBudget
-        compressRatio = c.indexerCompressRatio
-        blockTopK = c.indexerBudget / c.indexerCompressRatio
-        rope = RoPE(dimensions: c.rotaryDimensions, traditional: false, base: c.ropeTheta)
+        heads = configuration.indexerHeads
+        headDim = configuration.indexerHeadDim
+        budget = configuration.indexerBudget
+        compressRatio = configuration.indexerCompressRatio
+        blockTopK = configuration.indexerBudget / configuration.indexerCompressRatio
+        rope = RoPE(
+            dimensions: configuration.rotaryDimensions, traditional: false,
+            base: configuration.ropeTheta)
         blockRope = RoPE(
-            dimensions: c.rotaryDimensions, traditional: false, base: c.ropeTheta,
-            scale: Float(c.indexerCompressRatio))
+            dimensions: configuration.rotaryDimensions, traditional: false,
+            base: configuration.ropeTheta, scale: Float(configuration.indexerCompressRatio))
         _indexQKProj.wrappedValue = Linear(
-            c.hiddenSize, (c.indexerHeads + c.indexerKVHeads) * c.indexerHeadDim, bias: false)
-        _qLayerNorm.wrappedValue = RMSNorm(dimensions: c.indexerHeadDim, eps: c.rmsNormEps)
-        _kLayerNorm.wrappedValue = RMSNorm(dimensions: c.indexerHeadDim, eps: c.rmsNormEps)
+            configuration.hiddenSize,
+            (configuration.indexerHeads + configuration.indexerKVHeads)
+                * configuration.indexerHeadDim,
+            bias: false)
+        _qLayerNorm.wrappedValue = RMSNorm(
+            dimensions: configuration.indexerHeadDim, eps: configuration.rmsNormEps)
+        _kLayerNorm.wrappedValue = RMSNorm(
+            dimensions: configuration.indexerHeadDim, eps: configuration.rmsNormEps)
         super.init()
     }
 
@@ -743,18 +785,23 @@ final class Qwen4ExpAttention: Module {
         keys: ["q_proj", "k_proj", "v_proj", "indexer.index_qk_proj"])
 
     init(_ configuration: Qwen4ExpAttentionConfiguration) {
-        let c = configuration
-        attentionHeads = c.attentionHeads
-        kvHeads = c.kvHeads
-        scale = Float(1 / Double(c.headDim).squareRoot())
-        rope = RoPE(dimensions: c.rotaryDimensions, traditional: false, base: c.ropeTheta)
+        attentionHeads = configuration.attentionHeads
+        kvHeads = configuration.kvHeads
+        scale = Float(1 / Double(configuration.headDim).squareRoot())
+        rope = RoPE(
+            dimensions: configuration.rotaryDimensions, traditional: false,
+            base: configuration.ropeTheta)
+        let queryWidth = configuration.attentionHeads * configuration.headDim
+        let keyValueWidth = configuration.kvHeads * configuration.headDim
         _qProj.wrappedValue = Linear(
-            c.hiddenSize, c.attentionHeads * c.headDim * Self.queryProjectionParts, bias: false)
-        _kProj.wrappedValue = Linear(c.hiddenSize, c.kvHeads * c.headDim, bias: false)
-        _vProj.wrappedValue = Linear(c.hiddenSize, c.kvHeads * c.headDim, bias: false)
-        _oProj.wrappedValue = Linear(c.attentionHeads * c.headDim, c.hiddenSize, bias: false)
-        _qNorm.wrappedValue = RMSNorm(dimensions: c.headDim, eps: c.rmsNormEps)
-        _kNorm.wrappedValue = RMSNorm(dimensions: c.headDim, eps: c.rmsNormEps)
+            configuration.hiddenSize, queryWidth * Self.queryProjectionParts, bias: false)
+        _kProj.wrappedValue = Linear(configuration.hiddenSize, keyValueWidth, bias: false)
+        _vProj.wrappedValue = Linear(configuration.hiddenSize, keyValueWidth, bias: false)
+        _oProj.wrappedValue = Linear(queryWidth, configuration.hiddenSize, bias: false)
+        _qNorm.wrappedValue = RMSNorm(
+            dimensions: configuration.headDim, eps: configuration.rmsNormEps)
+        _kNorm.wrappedValue = RMSNorm(
+            dimensions: configuration.headDim, eps: configuration.rmsNormEps)
         _indexer.wrappedValue = Qwen4ExpIndexer(configuration)
         super.init()
     }

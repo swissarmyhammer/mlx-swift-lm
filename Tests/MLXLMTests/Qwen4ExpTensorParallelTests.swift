@@ -39,26 +39,32 @@ struct Qwen4ExpAttentionTensorParallelTests {
     /// The largest difference float32 sums in another order leave.
     private static let tolerance: Float = 1e-4
 
+    /// The configuration of the reference run.
+    private static var configuration: Qwen4ExpAttentionConfiguration {
+        get throws { try Reference.load().configuration }
+    }
+
     /// The attention of the reference configuration on seeded random weights.
-    private static func makeAttention() -> Qwen4ExpAttention {
+    private static func makeAttention() throws -> Qwen4ExpAttention {
+        let configuration = try configuration
         let attention = withRandomState(MLXRandom.RandomState(seed: weightSeed)) {
-            Qwen4ExpAttention(Reference.configuration)
+            Qwen4ExpAttention(configuration)
         }
         eval(attention)
         return attention
     }
 
     /// The hidden states of the prefill and of every decode step.
-    private static func inputs() -> MLXArray {
+    private static func inputs() throws -> MLXArray {
         MLXRandom.normal(
-            [1, prefillTokens + decodeSteps, Reference.configuration.hiddenSize],
+            [1, prefillTokens + decodeSteps, try configuration.hiddenSize],
             key: MLXRandom.key(inputSeed))
     }
 
     /// The output of each call of `attention` on ``inputs()``: one prefill, then one call per
     /// decode token, through one cache.
-    private static func run(_ attention: Qwen4ExpAttention) -> [MLXArray] {
-        let x = inputs()
+    private static func run(_ attention: Qwen4ExpAttention) throws -> [MLXArray] {
+        let x = try inputs()
         let cache = Qwen4ExpAttention.makeCache()
         let prefill = attention(x[0..., ..<prefillTokens], mask: .causal, cache: cache)
         let decode = (prefillTokens ..< prefillTokens + decodeSteps).map { token in
@@ -73,7 +79,7 @@ struct Qwen4ExpAttentionTensorParallelTests {
     private static func share(
         of whole: Qwen4ExpAttention, rank: Int, _ shares: Qwen4ExpAttentionShares
     ) throws -> Qwen4ExpAttention {
-        let attention = Qwen4ExpAttention(Reference.configuration)
+        let attention = Qwen4ExpAttention(try configuration)
         try attention.update(parameters: whole.parameters(), verify: .all)
         TensorParallelShares.keep(
             rank: rank, of: groupSize, in: attention, Qwen4ExpAttention.headSplits)
@@ -86,38 +92,40 @@ struct Qwen4ExpAttentionTensorParallelTests {
 
     @Test("each process keeps half of the query heads and one key-value head")
     func sharesSplitTheHeads() throws {
+        let configuration = try Self.configuration
         let shares = try Qwen4ExpAttentionShares(
-            configuration: Reference.configuration, groupSize: groupSize)
+            configuration: configuration, groupSize: groupSize)
 
         #expect(
             shares
                 == Qwen4ExpAttentionShares(
-                    attentionHeads: Reference.configuration.attentionHeads / groupSize,
-                    kvHeads: Reference.configuration.kvHeads / groupSize))
+                    attentionHeads: configuration.attentionHeads / groupSize,
+                    kvHeads: configuration.kvHeads / groupSize))
     }
 
     @Test("key-value heads that the group does not divide throw")
-    func indivisibleKVHeadsThrow() {
+    func indivisibleKVHeadsThrow() throws {
+        let configuration = try Self.configuration
         let processes = 4
         #expect(
             throws: TensorParallelShardingError.indivisible(
-                quantity: "kvHeads", count: Reference.configuration.kvHeads,
+                quantity: "kvHeads", count: configuration.kvHeads,
                 groupSize: processes)
         ) {
             try Qwen4ExpAttentionShares(
-                configuration: Reference.configuration, groupSize: processes)
+                configuration: configuration, groupSize: processes)
         }
     }
 
     @Test("the head shares sum to the whole attention through a sparse prefill and a decode")
     func headSharesSumToTheWholeAttention() throws {
-        let whole = Self.makeAttention()
+        let whole = try Self.makeAttention()
         let shares = try Qwen4ExpAttentionShares(
-            configuration: Reference.configuration, groupSize: groupSize)
-        let expected = Self.run(whole)
+            configuration: try Self.configuration, groupSize: groupSize)
+        let expected = try Self.run(whole)
 
         let rankOutputs = try (0 ..< groupSize).map { rank in
-            Self.run(try Self.share(of: whole, rank: rank, shares))
+            try Self.run(try Self.share(of: whole, rank: rank, shares))
         }
         let sums = expected.indices.map { step in
             rankOutputs.dropFirst().reduce(rankOutputs[0][step]) { $0 + $1[step] }

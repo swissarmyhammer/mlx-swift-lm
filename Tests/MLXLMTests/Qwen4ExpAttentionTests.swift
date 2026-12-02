@@ -43,46 +43,63 @@ final class Qwen4ExpAttentionTests: XCTestCase {
 
     // MARK: - Fixtures
 
+    /// The values of the reference run.
+    private static var reference: Reference {
+        get throws { try Reference.load() }
+    }
+
     /// Floats in [-0.5, 0.5) from the integer hash of the reference generator, bit for bit.
-    private static func hashed(seed: UInt64, count: Int) -> [Float] {
-        (0 ..< count).map { index in
+    private static func hashed(seed: UInt64, count: Int) throws -> [Float] {
+        let constants = try reference.hash
+        return (0 ..< count).map { index in
             let hash =
-                (UInt64(index) &* Reference.hashMultiplier &+ seed &* Reference.seedMultiplier)
+                (UInt64(index) &* constants.hashMultiplier &+ seed &* constants.seedMultiplier)
                 & UInt64(UInt32.max)
             return Float(
-                Double(hash >> Reference.mantissaShift) / Reference.mantissaScale - hashCenter)
+                Double(hash >> constants.mantissaShift) / constants.mantissaScale - hashCenter)
         }
     }
 
     /// The attention of the reference configuration, with the weights of the reference run.
     private func makeAttention() throws -> Qwen4ExpAttention {
-        let attention = Qwen4ExpAttention(Reference.configuration)
+        let reference = try Self.reference
+        let attention = Qwen4ExpAttention(reference.configuration)
         let shapes = Dictionary(
             uniqueKeysWithValues: attention.parameters().flattened().map { ($0.0, $0.1.shape) })
-        var weights: [String: MLXArray] = [:]
-        for (index, name) in Reference.parameterNames.enumerated() {
-            let shape = try XCTUnwrap(shapes[name], name)
-            let values = Self.hashed(seed: UInt64(index + 1), count: shape.reduce(1, *))
-            let array = MLXArray(values, shape)
-            weights[name] =
-                name.hasSuffix("norm.weight")
-                ? array * Reference.normScale + 1 : array * Reference.weightScale
-        }
+        let weights = Dictionary(
+            uniqueKeysWithValues: try reference.parameterNames.enumerated().map { index, name in
+                let shape = try XCTUnwrap(shapes[name], name)
+                let values = try Self.hashed(seed: UInt64(index + 1), count: shape.reduce(1, *))
+                let array = MLXArray(values, shape)
+                let weight =
+                    name.hasSuffix("norm.weight")
+                    ? array * reference.hash.normScale + 1 : array * reference.hash.weightScale
+                return (name, weight)
+            })
         try attention.update(parameters: ModuleParameters.unflattened(weights), verify: [.all])
         eval(attention)
         return attention
     }
 
     /// The hidden states of `rows` rows of `tokens` tokens from `seed`.
-    private static func inputs(seed: UInt64, rows: Int, tokens: Int) -> MLXArray {
-        let hidden = Reference.configuration.hiddenSize
-        let values = hashed(seed: seed, count: rows * tokens * hidden)
-        return MLXArray(values, [rows, tokens, hidden]) * Reference.inputScale
+    private static func inputs(seed: UInt64, rows: Int, tokens: Int) throws -> MLXArray {
+        let reference = try Self.reference
+        let hidden = reference.configuration.hiddenSize
+        let values = try hashed(seed: seed, count: rows * tokens * hidden)
+        return MLXArray(values, [rows, tokens, hidden]) * reference.hash.inputScale
     }
 
     /// The single row of the reference prompt.
     private static var prompt: MLXArray {
-        inputs(seed: Reference.inputSeed, rows: 1, tokens: Reference.tokens)
+        get throws {
+            let reference = try Self.reference
+            return try inputs(seed: reference.hash.inputSeed, rows: 1, tokens: reference.tokens)
+        }
+    }
+
+    /// The first token of each of `chunks`, which follow one another from token `start`.
+    private static func chunkStarts(_ chunks: [Int], from start: Int = 0) -> [Int] {
+        chunks.indices.map { index in start + chunks[..<index].reduce(0, +) }
     }
 
     /// Runs `chunks` of `x` through `attention` and `cache`, one call per chunk. Each step also
@@ -91,11 +108,11 @@ final class Qwen4ExpAttentionTests: XCTestCase {
         _ attention: Qwen4ExpAttention, _ x: MLXArray, chunks: [Int], from start: Int = 0,
         cache: CacheList, leftPadding: MLXArray? = nil
     ) -> [StepResult] {
-        var position = start
-        return chunks.map { size in
+        zip(Self.chunkStarts(chunks, from: start), chunks).map { position, size in
             let chunk = x[0..., position ..< position + size]
-            position += size
-            let mask = attention.indexer(chunk, cache: cache[1].copy(), leftPadding: leftPadding)
+            let mask = attention.indexer(
+                chunk, cache: cache[Qwen4ExpAttentionCacheChild.indexer].copy(),
+                leftPadding: leftPadding)
             let output = attention(
                 chunk, mask: size > 1 ? .causal : .none, cache: cache, leftPadding: leftPadding)
             eval(output)
@@ -122,10 +139,11 @@ final class Qwen4ExpAttentionTests: XCTestCase {
     }
 
     /// Whether each (row, query) of a padded step holds a real token: its position in the
-    /// buffer is at least the row's left padding. Shape `[rows, tokens, 1]`.
-    private static func realTokens(start: Int, tokens: Int) -> MLXArray {
+    /// buffer is at least the left padding of its row, from `leftPadding`. Shape
+    /// `[rows, tokens, 1]`.
+    private static func realTokens(start: Int, tokens: Int, leftPadding: [Int32]) -> MLXArray {
         let positions = MLXArray(Int32(start) ..< Int32(start + tokens)).reshaped(1, tokens, 1)
-        let padding = MLXArray(Reference.leftPadding).reshaped(-1, 1, 1)
+        let padding = MLXArray(leftPadding).reshaped(-1, 1, 1)
         return positions .>= padding
     }
 
@@ -136,103 +154,114 @@ final class Qwen4ExpAttentionTests: XCTestCase {
     // MARK: - Reference parity
 
     func testParameterNamesMatchTheReference() throws {
-        let attention = Qwen4ExpAttention(Reference.configuration)
+        let reference = try Self.reference
+        let attention = Qwen4ExpAttention(reference.configuration)
         let names = attention.parameters().flattened().map(\.0).sorted()
-        XCTAssertEqual(names, Reference.parameterNames)
+        XCTAssertEqual(names, reference.parameterNames)
     }
 
     func testChunkedIndexerMasksMatchTheReference() throws {
+        let reference = try Self.reference
         let attention = try makeAttention()
         let results = run(
-            attention, Self.prompt, chunks: Reference.chunked.map(\.tokens),
+            attention, try Self.prompt, chunks: reference.chunked.map(\.tokens),
             cache: Qwen4ExpAttention.makeCache())
-        XCTAssertEqual(masks(results), Reference.chunked.map(\.mask))
+        XCTAssertEqual(masks(results), reference.chunked.map(\.mask))
     }
 
     func testOneShotIndexerMaskMatchesTheReference() throws {
+        let reference = try Self.reference
         let attention = try makeAttention()
         let results = run(
-            attention, Self.prompt, chunks: [Reference.tokens],
+            attention, try Self.prompt, chunks: [reference.tokens],
             cache: Qwen4ExpAttention.makeCache())
-        XCTAssertEqual(masks(results), Reference.oneShot.map(\.mask))
+        XCTAssertEqual(masks(results), reference.oneShot.map(\.mask))
     }
 
     func testLeftPaddedIndexerMasksMatchTheReference() throws {
+        let reference = try Self.reference
         let attention = try makeAttention()
-        let x = Self.inputs(
-            seed: Reference.paddedInputSeed, rows: Reference.leftPadding.count,
-            tokens: Reference.paddedTokens)
+        let x = try Self.inputs(
+            seed: reference.hash.paddedInputSeed, rows: reference.leftPadding.count,
+            tokens: reference.paddedTokens)
         let results = run(
-            attention, x, chunks: Reference.padded.map(\.tokens),
-            cache: Qwen4ExpAttention.makeCache(), leftPadding: MLXArray(Reference.leftPadding))
-        XCTAssertEqual(masks(results), Reference.padded.map(\.mask))
+            attention, x, chunks: reference.padded.map(\.tokens),
+            cache: Qwen4ExpAttention.makeCache(), leftPadding: MLXArray(reference.leftPadding))
+        XCTAssertEqual(masks(results), reference.padded.map(\.mask))
     }
 
     func testDenseAttentionMatchesTheReference() throws {
+        let reference = try Self.reference
         let attention = try makeAttention()
         let results = run(
-            attention, Self.prompt, chunks: Reference.chunked.map(\.tokens),
+            attention, try Self.prompt, chunks: reference.chunked.map(\.tokens),
             cache: Qwen4ExpAttention.makeCache())
-        let dense = zip(results, Reference.chunked).filter { $0.1.mask == nil }
+        let dense = zip(results, reference.chunked).filter { $0.1.mask == nil }
         XCTAssertFalse(dense.isEmpty)
         let worst = dense.map { Self.maxDifference($0.0.output, $0.1.output) }.max() ?? .infinity
         XCTAssertLessThan(worst, Self.referenceTolerance)
     }
 
     func testSparseChunkedAttentionMatchesTheReference() throws {
+        let reference = try Self.reference
         let attention = try makeAttention()
         let results = run(
-            attention, Self.prompt, chunks: Reference.chunked.map(\.tokens),
+            attention, try Self.prompt, chunks: reference.chunked.map(\.tokens),
             cache: Qwen4ExpAttention.makeCache())
-        let sparse = zip(results, Reference.chunked).filter { $0.1.mask != nil }
+        let sparse = zip(results, reference.chunked).filter { $0.1.mask != nil }
         XCTAssertFalse(sparse.isEmpty)
         let worst = sparse.map { Self.maxDifference($0.0.output, $0.1.output) }.max() ?? .infinity
         XCTAssertLessThan(worst, Self.referenceTolerance)
     }
 
     func testSparseOneShotAttentionMatchesTheReference() throws {
+        let reference = try Self.reference
         let attention = try makeAttention()
         let results = run(
-            attention, Self.prompt, chunks: [Reference.tokens],
+            attention, try Self.prompt, chunks: [reference.tokens],
             cache: Qwen4ExpAttention.makeCache())
         let output = try XCTUnwrap(results.first).output
-        let expected = try XCTUnwrap(Reference.oneShot.first).output
+        let expected = try XCTUnwrap(reference.oneShot.first).output
         XCTAssertLessThan(Self.maxDifference(output, expected), Self.referenceTolerance)
     }
 
     func testLeftPaddedAttentionMatchesTheReferenceOnRealTokens() throws {
+        let reference = try Self.reference
         let attention = try makeAttention()
-        let x = Self.inputs(
-            seed: Reference.paddedInputSeed, rows: Reference.leftPadding.count,
-            tokens: Reference.paddedTokens)
+        let x = try Self.inputs(
+            seed: reference.hash.paddedInputSeed, rows: reference.leftPadding.count,
+            tokens: reference.paddedTokens)
         let results = run(
-            attention, x, chunks: Reference.padded.map(\.tokens),
-            cache: Qwen4ExpAttention.makeCache(), leftPadding: MLXArray(Reference.leftPadding))
-        let starts = Reference.padded.map(\.tokens).reduce(into: [0]) { $0.append($0.last! + $1) }
+            attention, x, chunks: reference.padded.map(\.tokens),
+            cache: Qwen4ExpAttention.makeCache(), leftPadding: MLXArray(reference.leftPadding))
+        let starts = Self.chunkStarts(reference.padded.map(\.tokens))
         let worst =
-            zip(zip(results, Reference.padded), starts).map { pair, start in
-                let valid = Self.realTokens(start: start, tokens: pair.1.tokens)
+            zip(zip(results, reference.padded), starts).map { pair, start in
+                let valid = Self.realTokens(
+                    start: start, tokens: pair.1.tokens, leftPadding: reference.leftPadding)
                 return Self.maxDifference(pair.0.output, pair.1.output, valid: valid)
             }.max() ?? .infinity
         XCTAssertLessThan(worst, Self.referenceTolerance)
     }
 
     func testUncachedAttentionMatchesTheOneShotReference() throws {
+        let reference = try Self.reference
         let attention = try makeAttention()
-        let output = attention(Self.prompt, mask: .causal, cache: nil)
-        let expected = try XCTUnwrap(Reference.oneShot.first).output
+        let output = attention(try Self.prompt, mask: .causal, cache: nil)
+        let expected = try XCTUnwrap(reference.oneShot.first).output
         XCTAssertLessThan(Self.maxDifference(output, expected), Self.referenceTolerance)
     }
 
     // MARK: - Paths and cache
 
     func testChunkedPrefillAndDecodeEqualsOneShot() throws {
+        let reference = try Self.reference
         let attention = try makeAttention()
         let chunked = run(
-            attention, Self.prompt, chunks: Reference.chunked.map(\.tokens),
+            attention, try Self.prompt, chunks: reference.chunked.map(\.tokens),
             cache: Qwen4ExpAttention.makeCache())
         let oneShot = run(
-            attention, Self.prompt, chunks: [Reference.tokens],
+            attention, try Self.prompt, chunks: [reference.tokens],
             cache: Qwen4ExpAttention.makeCache())
         let joined = concatenated(chunked.map(\.output), axis: 1)
         let whole = try XCTUnwrap(oneShot.first).output
@@ -241,33 +270,33 @@ final class Qwen4ExpAttentionTests: XCTestCase {
     }
 
     /// The last ``decodeSteps`` outputs of a fresh run of the reference prompt.
-    private func freshDecodeOutputs(_ attention: Qwen4ExpAttention) -> [MLXArray] {
+    private func freshDecodeOutputs(_ attention: Qwen4ExpAttention) throws -> [MLXArray] {
         let decode = Array(repeating: 1, count: Self.decodeSteps)
         return run(
-            attention, Self.prompt, chunks: Self.prefixChunks + decode,
+            attention, try Self.prompt, chunks: Self.prefixChunks + decode,
             cache: Qwen4ExpAttention.makeCache()
         ).suffix(Self.decodeSteps).map(\.output)
     }
 
     /// Decodes the last ``decodeSteps`` tokens of the reference prompt into `cache`, which
     /// holds the prefix.
-    private func decodeTail(_ attention: Qwen4ExpAttention, cache: CacheList) -> [MLXArray] {
+    private func decodeTail(_ attention: Qwen4ExpAttention, cache: CacheList) throws -> [MLXArray] {
         let start = Self.prefixChunks.reduce(0, +)
         let decode = Array(repeating: 1, count: Self.decodeSteps)
-        return run(attention, Self.prompt, chunks: decode, from: start, cache: cache).map(
+        return run(attention, try Self.prompt, chunks: decode, from: start, cache: cache).map(
             \.output)
     }
 
     /// A cache that holds the 16-token prefix of the reference prompt.
-    private func prefixCache(_ attention: Qwen4ExpAttention) -> CacheList {
+    private func prefixCache(_ attention: Qwen4ExpAttention) throws -> CacheList {
         let cache = Qwen4ExpAttention.makeCache()
-        _ = run(attention, Self.prompt, chunks: Self.prefixChunks, cache: cache)
+        _ = run(attention, try Self.prompt, chunks: Self.prefixChunks, cache: cache)
         return cache
     }
 
     /// Decodes ``detourTokens`` tokens that the reference prompt does not hold into `cache`.
-    private func decodeDetour(_ attention: Qwen4ExpAttention, cache: CacheList) {
-        let detour = Self.inputs(seed: Self.detourSeed, rows: 1, tokens: Self.detourTokens)
+    private func decodeDetour(_ attention: Qwen4ExpAttention, cache: CacheList) throws {
+        let detour = try Self.inputs(seed: Self.detourSeed, rows: 1, tokens: Self.detourTokens)
         _ = run(
             attention, detour, chunks: Array(repeating: 1, count: Self.detourTokens),
             cache: cache)
@@ -279,19 +308,19 @@ final class Qwen4ExpAttentionTests: XCTestCase {
 
     func testTrimmingBothCachesAndRedecodingMatchesNeverDecoding() throws {
         let attention = try makeAttention()
-        let cache = prefixCache(attention)
-        decodeDetour(attention, cache: cache)
+        let cache = try prefixCache(attention)
+        try decodeDetour(attention, cache: cache)
         XCTAssertEqual(cache.trim(Self.detourTokens), Self.detourTokens)
-        let redecoded = decodeTail(attention, cache: cache)
+        let redecoded = try decodeTail(attention, cache: cache)
         XCTAssertLessThan(
-            Self.largestDifference(redecoded, freshDecodeOutputs(attention)),
+            Self.largestDifference(redecoded, try freshDecodeOutputs(attention)),
             Self.samePathTolerance)
     }
 
     func testTrimMovesBothCachesTogether() throws {
         let attention = try makeAttention()
-        let cache = prefixCache(attention)
-        decodeDetour(attention, cache: cache)
+        let cache = try prefixCache(attention)
+        try decodeDetour(attention, cache: cache)
         cache.trim(Self.detourTokens)
         let prefix = Self.prefixChunks.reduce(0, +)
         XCTAssertEqual([cache[0].offset, cache[1].offset], [prefix, prefix])
@@ -301,42 +330,71 @@ final class Qwen4ExpAttentionTests: XCTestCase {
         let attention = try makeAttention()
         let prefix = Self.prefixChunks.reduce(0, +)
         let storage = KVCacheStorage(
-            [prefixCache(attention)], plan: .disabled, processedTokenCount: prefix)
+            [try prefixCache(attention)], plan: .disabled, processedTokenCount: prefix)
         let checkpoint = try XCTUnwrap(storage.checkpoint())
         let live = try XCTUnwrap(storage.cache.first as? CacheList)
-        decodeDetour(attention, cache: live)
+        try decodeDetour(attention, cache: live)
         storage.commitProcessedTokens(Self.detourTokens)
         XCTAssertTrue(storage.restore(checkpoint))
         let restored = try XCTUnwrap(storage.cache.first as? CacheList)
-        let redecoded = decodeTail(attention, cache: restored)
+        let redecoded = try decodeTail(attention, cache: restored)
         XCTAssertLessThan(
-            Self.largestDifference(redecoded, freshDecodeOutputs(attention)),
+            Self.largestDifference(redecoded, try freshDecodeOutputs(attention)),
             Self.samePathTolerance)
     }
 
     func testCopiedCacheDecodesLikeNeverCopying() throws {
         let attention = try makeAttention()
-        let copy = try XCTUnwrap(prefixCache(attention).copy() as? CacheList)
-        let decoded = decodeTail(attention, cache: copy)
+        let copy = try XCTUnwrap(try prefixCache(attention).copy() as? CacheList)
+        let decoded = try decodeTail(attention, cache: copy)
         XCTAssertLessThan(
-            Self.largestDifference(decoded, freshDecodeOutputs(attention)),
+            Self.largestDifference(decoded, try freshDecodeOutputs(attention)),
             Self.samePathTolerance)
     }
 
     func testCacheRestoredFromItsStateDecodesLikeNeverSaving() throws {
         let attention = try makeAttention()
-        let saved = prefixCache(attention)
+        let saved = try prefixCache(attention)
         let restored = try XCTUnwrap(
             try CacheList.restore(state: saved.state, metaState: saved.metaState) as? CacheList)
-        let decoded = decodeTail(attention, cache: restored)
+        let decoded = try decodeTail(attention, cache: restored)
         XCTAssertLessThan(
-            Self.largestDifference(decoded, freshDecodeOutputs(attention)),
+            Self.largestDifference(decoded, try freshDecodeOutputs(attention)),
             Self.samePathTolerance)
+    }
+
+    /// Meta states that no indexer cache writes: too short, too long, an offset that is not a
+    /// number, and a negative offset.
+    private static let malformedMetaStates = [
+        ["keys"], ["keys", "0", "extra"], ["keys", "many"], ["keys", "-1"],
+    ]
+
+    func testRestoringAMalformedMetaStateThrowsAKVCacheError() {
+        for metaState in Self.malformedMetaStates {
+            XCTAssertThrowsError(
+                try Qwen4ExpIndexerKeyCache.restore(state: [], metaState: metaState),
+                "\(metaState)"
+            ) { error in
+                XCTAssertTrue(error is KVCacheError, "\(metaState): \(error)")
+            }
+        }
+    }
+
+    func testSettingAMalformedMetaStateKeepsTheCache() throws {
+        let attention = try makeAttention()
+        let cache = try XCTUnwrap(
+            try prefixCache(attention)[Qwen4ExpAttentionCacheChild.indexer]
+                as? Qwen4ExpIndexerKeyCache)
+        let saved = cache.metaState
+        for metaState in Self.malformedMetaStates {
+            cache.metaState = metaState
+            XCTAssertEqual(cache.metaState, saved, "\(metaState)")
+        }
     }
 
     func testIndexerCacheStoresOneWidePlaceholderValues() throws {
         let attention = try makeAttention()
-        let values = try XCTUnwrap(prefixCache(attention)[1].state.last)
+        let values = try XCTUnwrap(try prefixCache(attention)[1].state.last)
         XCTAssertEqual(values.dim(-1), 1)
     }
 }

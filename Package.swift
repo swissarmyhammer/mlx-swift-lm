@@ -292,6 +292,8 @@ let package = Package(
                 // mlx-lm reference; tools/qwen4exp_model_goldens.py writes both.
                 .copy("Resources/Qwen4ExpTiny"),
                 .copy("Resources/Qwen4ExpTinyGoldens.safetensors"),
+                // The QSA attention goldens of the mlx-lm reference.
+                .process("Resources/Qwen4ExpAttentionReference.json"),
             ]
         ),
         .macro(
