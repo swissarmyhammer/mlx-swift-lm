@@ -14,8 +14,8 @@ import MLXNN
 /// The sizes of a qwen4_exp full attention layer and of its QSA indexer.
 ///
 /// The fields mirror the text configuration of the checkpoint; the model reads them from its
-/// own configuration.
-struct Qwen4ExpAttentionConfiguration: Sendable {
+/// own configuration. It decodes from keys named like its fields.
+struct Qwen4ExpAttentionConfiguration: Sendable, Decodable {
     /// The width of the hidden states.
     let hiddenSize: Int
     /// The query heads of the attention.

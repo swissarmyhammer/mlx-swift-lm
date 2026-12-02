@@ -364,10 +364,16 @@ final class Qwen4ExpAttentionTests: XCTestCase {
     }
 
     /// Meta states that no indexer cache writes: too short, too long, an offset that is not a
-    /// number, and a negative offset.
+    /// number, a negative offset, and a mode that no cache has.
     private static let malformedMetaStates = [
-        ["keys"], ["keys", "0", "extra"], ["keys", "many"], ["keys", "-1"],
+        ["keys"], ["keys", "0", "extra"], ["keys", "many"], ["keys", "-1"], ["window", "0"],
     ]
+
+    /// The meta state of an empty cache that keeps the keys.
+    private static let emptyKeysMetaState = ["keys", "0"]
+
+    /// The meta state of an empty cache that counts the tokens only.
+    private static let emptyCountMetaState = ["count", "0"]
 
     func testRestoringAMalformedMetaStateThrowsAKVCacheError() {
         for metaState in Self.malformedMetaStates {
@@ -389,6 +395,22 @@ final class Qwen4ExpAttentionTests: XCTestCase {
         for metaState in Self.malformedMetaStates {
             cache.metaState = metaState
             XCTAssertEqual(cache.metaState, saved, "\(metaState)")
+        }
+    }
+
+    func testSettingTheMetaStateOfTheOtherModeKeepsTheCache() throws {
+        let attention = try makeAttention()
+        let keysCache = try XCTUnwrap(
+            try prefixCache(attention)[Qwen4ExpAttentionCacheChild.indexer]
+                as? Qwen4ExpIndexerKeyCache)
+        let countCache = Qwen4ExpIndexerKeyCache(storesKeys: false)
+        countCache.count(Self.detourTokens)
+        for (cache, otherMode) in [
+            (keysCache, Self.emptyCountMetaState), (countCache, Self.emptyKeysMetaState),
+        ] {
+            let saved = cache.metaState
+            cache.metaState = otherMode
+            XCTAssertEqual(cache.metaState, saved, "\(otherMode)")
         }
     }
 

@@ -31,36 +31,6 @@ struct Qwen4ExpAttentionReferenceValues: Decodable, Sendable {
         let paddedInputSeed: UInt64
     }
 
-    /// The fields of ``Qwen4ExpAttentionConfiguration``, as the resource names them.
-    private struct Configuration: Decodable {
-        let hiddenSize: Int
-        let attentionHeads: Int
-        let kvHeads: Int
-        let headDim: Int
-        let rmsNormEps: Float
-        let ropeTheta: Float
-        let partialRotaryFactor: Float
-        let indexerHeads: Int
-        let indexerKVHeads: Int
-        let indexerHeadDim: Int
-        let indexerBudget: Int
-        let indexerCompressRatio: Int
-
-        var attention: Qwen4ExpAttentionConfiguration {
-            Qwen4ExpAttentionConfiguration(
-                hiddenSize: hiddenSize, attentionHeads: attentionHeads, kvHeads: kvHeads,
-                headDim: headDim, rmsNormEps: rmsNormEps, ropeTheta: ropeTheta,
-                partialRotaryFactor: partialRotaryFactor, indexerHeads: indexerHeads,
-                indexerKVHeads: indexerKVHeads, indexerHeadDim: indexerHeadDim,
-                indexerBudget: indexerBudget, indexerCompressRatio: indexerCompressRatio)
-        }
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case parameterNames, configuration, hash, tokens, paddedTokens, leftPadding
-        case chunked, oneShot, padded
-    }
-
     /// The name of the resource that holds the values.
     private static let resourceName = "Qwen4ExpAttentionReference"
 
@@ -91,20 +61,6 @@ struct Qwen4ExpAttentionReferenceValues: Decodable, Sendable {
 
     /// Two left-padded rows, on the sparse path from the first call.
     let padded: [Step]
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        parameterNames = try container.decode([String].self, forKey: .parameterNames)
-        configuration = try container.decode(Configuration.self, forKey: .configuration)
-            .attention
-        hash = try container.decode(Hash.self, forKey: .hash)
-        tokens = try container.decode(Int.self, forKey: .tokens)
-        paddedTokens = try container.decode(Int.self, forKey: .paddedTokens)
-        leftPadding = try container.decode([Int32].self, forKey: .leftPadding)
-        chunked = try container.decode([Step].self, forKey: .chunked)
-        oneShot = try container.decode([Step].self, forKey: .oneShot)
-        padded = try container.decode([Step].self, forKey: .padded)
-    }
 
     /// The values of the resource, decoded once.
     private static let decoded = Result<Qwen4ExpAttentionReferenceValues, any Error> {
