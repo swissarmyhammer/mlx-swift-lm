@@ -829,8 +829,9 @@ public final class Qwen4ExpModelInner: Module {
     ///
     /// A decode step of one token, and a speculative verify of
     /// ``CompiledVerifyShape/tokenRange`` tokens that keeps its snapshots, over caches that hold
-    /// their states, run through the compiled segments of ``decodeSchedule``; every other call
-    /// takes the general path, which leaves the mix to the caller.
+    /// their states and no left padding, run through the compiled segments of
+    /// ``decodeSchedule``; every other call, a left-padded batch among them, takes the general
+    /// path, which leaves the mix to the caller.
     ///
     /// - Parameters:
     ///   - ids: the token ids, `[B, S]`.
@@ -843,7 +844,7 @@ public final class Qwen4ExpModelInner: Module {
         _ ids: MLXArray, cache: [KVCache]?, keepsSnapshots: Bool = false,
         compiledDecode: Bool = true
     ) -> (streams: MLXArray, merged: MLXArray?) {
-        if compiledDecode, let cache,
+        if compiledDecode, let cache, batchLeftPadding(cache) == nil,
             let step = compiledStep(ids, cache: cache, keepsSnapshots: keepsSnapshots)
         {
             return (step.streams, step.merged)
@@ -861,7 +862,10 @@ public final class Qwen4ExpModelInner: Module {
         }
         let linearCache = firstLinearLayer.flatMap { cache?[$0] as? ArraysCache }
         // Read before the first linear layer advances its cache.
-        let leftPadding = linearCache?.sequenceLeftPadding
+        let leftPadding = cache.flatMap(batchLeftPadding)
+        if let leftPadding {
+            paddingCarrier(cache)?.leftPadding = leftPadding
+        }
         let mask =
             leftPadding.map {
                 Self.paddedCausalMask(
@@ -877,13 +881,41 @@ public final class Qwen4ExpModelInner: Module {
         return hyper.streams
     }
 
+    /// The cache that carries the left padding of a batch for the attention side: the
+    /// ``Qwen4ExpIndexerKeyCache`` of the first full-attention layer, or `nil` for a model
+    /// without one.
+    ///
+    /// - Parameter cache: The cache of each layer, or `nil`.
+    /// - Returns: The carrier, or `nil`.
+    private func paddingCarrier(_ cache: [KVCache]?) -> Qwen4ExpIndexerKeyCache? {
+        firstAttentionLayer.flatMap {
+            (cache?[$0] as? CacheList)?[Qwen4ExpAttentionCacheChild.indexer]
+                as? Qwen4ExpIndexerKeyCache
+        }
+    }
+
+    /// The left padding of each row of the batch, `[B]`, or `nil` for a batch without padding.
+    ///
+    /// The carrier on the attention side (``Qwen4ExpIndexerKeyCache/leftPadding``) keeps the
+    /// padding from the first call of the batch on. Before that call, the padding comes from
+    /// the first linear cache (``ArraysCache/sequenceLeftPadding``), which
+    /// ``ArraysCache/finalize()`` clears after each prepared call; the general path then copies
+    /// it to the carrier.
+    ///
+    /// - Parameter cache: The cache of each layer.
+    /// - Returns: The left padding of each row, or `nil`.
+    func batchLeftPadding(_ cache: [KVCache]) -> MLXArray? {
+        paddingCarrier(cache)?.leftPadding
+            ?? firstLinearLayer.flatMap { (cache[$0] as? ArraysCache)?.sequenceLeftPadding }
+    }
+
     /// The attention mask of a left-padded batch: causal, and blind to the padding of each row,
     /// for every call, as the batch cache of the reference masks it.
     ///
-    /// The fork has no batch attention cache, so the left padding comes from the linear caches
-    /// (``ArraysCache/sequenceLeftPadding``), and the keys of the attention cache sit at their
-    /// buffer positions from the first token. A rotating window presents its keys in ring
-    /// order, so a padded batch needs an unbounded attention cache.
+    /// The fork has no batch attention cache, so the left padding comes from
+    /// ``batchLeftPadding(_:)``, and the keys of the attention cache sit at their buffer
+    /// positions from the first token. A rotating window presents its keys in ring order, so a
+    /// padded batch needs an unbounded attention cache.
     ///
     /// - Parameters:
     ///   - tokens: The tokens of the call.
