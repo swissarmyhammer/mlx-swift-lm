@@ -111,8 +111,13 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache, PromptCacheR
         }
     }()
 
-    /// The log of the prompt cache registration.
-    private static let logger = MLXLogger(label: "Qwen4ExpIndexerKeyCache")
+    /// The label of the log of the cache.
+    static let logLabel = "Qwen4ExpIndexerKeyCache"
+
+    /// The log of the prompt cache registration and of a rejected meta state. Each use makes
+    /// the logger again, so it writes through the ``MLXLogger/factory`` installed at that time;
+    /// both events are rare.
+    private static var logger: MLXLogger { MLXLogger(label: logLabel) }
 
     /// The meta state of a cache that keeps the keys.
     private static let keysMode = "keys"
@@ -241,14 +246,18 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache, PromptCacheR
     }
 
     /// The mode and the offset. Setting it takes the offset of a meta state that
-    /// ``validatedOffset(_:)`` accepts, and ignores any other: a prompt cache file is checked by
+    /// ``validatedOffset(_:)`` accepts, and logs a warning for any other and keeps the cache as
+    /// it was: a prompt cache file is checked by
     /// ``validatePromptCacheRestore(state:metaState:)``, which throws a ``KVCacheError`` for a
     /// malformed meta state before any setter runs.
     override var metaState: [String] {
         get { [mode, String(offset)] }
         set {
-            guard let offset = try? validatedOffset(newValue) else { return }
-            self.offset = offset
+            do {
+                offset = try validatedOffset(newValue)
+            } catch {
+                Self.logger.warning("Ignored the meta state \(newValue): \(error)")
+            }
         }
     }
 

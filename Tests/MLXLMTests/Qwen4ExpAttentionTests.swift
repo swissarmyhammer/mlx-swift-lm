@@ -398,6 +398,25 @@ final class Qwen4ExpAttentionTests: XCTestCase {
         }
     }
 
+    func testSettingAMalformedMetaStateLogsAWarning() throws {
+        let attention = try makeAttention()
+        let cache = try XCTUnwrap(
+            try prefixCache(attention)[Qwen4ExpAttentionCacheChild.indexer]
+                as? Qwen4ExpIndexerKeyCache)
+        let recorder = Qwen4ExpLogRecorder(label: Qwen4ExpIndexerKeyCache.logLabel)
+        let previous = MLXLogger.factory
+        MLXLogger.factory = { label in
+            Qwen4ExpRecordingLogHandler(next: previous(label), label: label, recorder: recorder)
+        }
+        defer { MLXLogger.factory = previous }
+        for metaState in Self.malformedMetaStates {
+            cache.metaState = metaState
+        }
+        XCTAssertEqual(
+            recorder.levels,
+            Array(repeating: LogLevel.warning, count: Self.malformedMetaStates.count))
+    }
+
     func testSettingTheMetaStateOfTheOtherModeKeepsTheCache() throws {
         let attention = try makeAttention()
         let keysCache = try XCTUnwrap(
@@ -418,5 +437,52 @@ final class Qwen4ExpAttentionTests: XCTestCase {
         let attention = try makeAttention()
         let values = try XCTUnwrap(try prefixCache(attention)[1].state.last)
         XCTAssertEqual(values.dim(-1), 1)
+    }
+}
+
+/// The levels of the messages that loggers of one label wrote.
+private final class Qwen4ExpLogRecorder: @unchecked Sendable {
+    /// The label whose messages the recorder keeps.
+    let label: String
+
+    private let lock = NSLock()
+    private var recorded: [LogLevel] = []
+
+    init(label: String) {
+        self.label = label
+    }
+
+    /// The levels of the recorded messages, in order.
+    var levels: [LogLevel] {
+        lock.withLock { recorded }
+    }
+
+    /// Records one message of `level`.
+    func record(_ level: LogLevel) {
+        lock.withLock { recorded.append(level) }
+    }
+}
+
+/// A log handler that records the messages of the label of its recorder, and passes every
+/// message on to the handler it wraps, so that a logger that binds to it while a test runs
+/// still logs as before.
+private struct Qwen4ExpRecordingLogHandler: MLXLogHandler {
+    /// The handler that writes every message.
+    let next: any MLXLogHandler
+    /// The label of the logger this handler backs.
+    let label: String
+    /// The recorder of the messages of the label under test.
+    let recorder: Qwen4ExpLogRecorder
+
+    func log(
+        level: LogLevel, message: () -> String, metadata: () -> [String: String]?,
+        file: StaticString, function: StaticString, line: UInt
+    ) {
+        if label == recorder.label {
+            recorder.record(level)
+        }
+        next.log(
+            level: level, message: message, metadata: metadata, file: file,
+            function: function, line: line)
     }
 }
