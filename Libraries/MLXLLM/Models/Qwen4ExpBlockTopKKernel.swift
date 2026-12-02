@@ -83,12 +83,10 @@ enum Qwen4ExpBlockTopKKernel {
 
     /// The Metal helpers of ``kernel``.
     private static let header = """
-        // The key of block j of a row of visible blocks: the monotone bits of its score above
-        // the complement of j, so that the descending key order is the stable descending
-        // order of the scores. A block that is not visible scores -inf, NaN keys below it.
-        inline ulong qwen4exp_block_key(
-            const device float* row_scores, uint j, uint visible) {
-            float v = j < visible ? row_scores[j] : -INFINITY;
+        // The key of block j of score v: the monotone bits of the score above the complement
+        // of j, so that the descending key order is the stable descending order of the
+        // scores. The caller passes -inf for a block that is not visible; NaN keys below it.
+        inline ulong qwen4exp_block_key(float v, uint j) {
             uint b = (v == 0.0f) ? 0u : as_type<uint>(v);
             uint mono = isnan(v) ? 0u : (b ^ ((uint)(((int)b) >> 31) | 0x80000000u));
             return (((ulong)mono) << 32) | (ulong)(0xFFFFFFFFu - j);
@@ -100,7 +98,9 @@ enum Qwen4ExpBlockTopKKernel {
         const uint row = threadgroup_position_in_grid.y;
         const uint t = thread_position_in_threadgroup.x;
         const uint n = (uint)scores_shape[2];
-        const device float* row_scores = scores + (size_t)row * n;
+        // MLX binds a small input as a constant buffer and a large one as a device buffer, so
+        // the scores are read by index and never through a pointer of one address space.
+        const size_t row_start = (size_t)row * n;
         const uint visible = (uint)max(complete_blocks[row], 0);
 
         threadgroup atomic_uint histogram[256];
@@ -119,7 +119,8 @@ enum Qwen4ExpBlockTopKKernel {
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint j = t; j < n; j += THREADS_) {
-                ulong key = qwen4exp_block_key(row_scores, j, visible);
+                ulong key = qwen4exp_block_key(
+                    j < visible ? scores[row_start + j] : -INFINITY, j);
                 if ((key & mask) == prefix) {
                     atomic_fetch_add_explicit(
                         &histogram[(uint)(key >> shift) & 0xFFu], 1u, memory_order_relaxed);
@@ -158,7 +159,8 @@ enum Qwen4ExpBlockTopKKernel {
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint j = t; j < n; j += THREADS_) {
-            ulong key = qwen4exp_block_key(row_scores, j, visible);
+            ulong key = qwen4exp_block_key(
+                j < visible ? scores[row_start + j] : -INFINITY, j);
             if ((key & mask) >= prefix) {
                 uint slot = atomic_fetch_add_explicit(&pick_count, 1u, memory_order_relaxed);
                 if (slot < K_) {

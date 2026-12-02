@@ -76,6 +76,19 @@ struct Qwen4ExpBlockTopKKernelTests {
         #expect(arrayEqual(kernel, reference).item(Bool.self))
     }
 
+    /// A call of few blocks, whose scores MLX binds as a constant buffer, as a left-padded
+    /// decode of a short row gives them.
+    @Test func picksAmongFewBlocks() {
+        let scores = MLXArray([Float(0.5), 2, 0, 2, 1, 3]).reshaped(1, 2, 3)
+        let complete = MLXArray([Int32(2), Int32(3)]).reshaped(1, 2)
+        for k in 1 ... 3 {
+            let kernel = Qwen4ExpBlockTopKKernel.topBlocks(
+                scores: scores, completeBlocks: complete, k: k)
+            let reference = Self.reference(scores: scores, completeBlocks: complete, k: k)
+            #expect(arrayEqual(kernel, reference).item(Bool.self), "k \(k)")
+        }
+    }
+
     /// A pick count that is not a power of two sorts its padding below every block.
     @Test func picksACountThatIsNotAPowerOfTwo() {
         let scores = Self.scores(rows: 2, blocks: 3_000)
