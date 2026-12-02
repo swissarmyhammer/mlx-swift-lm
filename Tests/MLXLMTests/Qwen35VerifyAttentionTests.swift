@@ -6,7 +6,8 @@
 // verify schedule (`attentionCacheStep`) and the general attention body. The
 // kernel is deterministic, thus each path must give the kernel output bit for
 // bit; the SDPA of MLX adds in another order, so a path that kept it fails
-// these tests. A verify with a mask array keeps the SDPA of MLX, bit for bit.
+// these tests. A verify with a mask array takes the kernel too, which reads
+// the mask as an input.
 //
 // The verify forward of the whole model must still give the logits that plain
 // decode gives for the same tokens, one at a time, inside the bfloat16
@@ -40,8 +41,8 @@ struct Qwen35VerifyAttentionTests {
     /// The seed of the token ids of the model test.
     private static let tokenSeed: UInt64 = 20_261_222
 
-    /// The traced verify step gives the kernel output with a causal mask and
-    /// with no mask, and the SDPA of MLX with a mask array, in each dtype.
+    /// The traced verify step gives the kernel output with a causal mask,
+    /// with no mask and with a mask array, in each dtype.
     @Test(arguments: AttentionKernelTolerance.dtypes, AttentionMaskKind.allCases)
     func theTracedVerifyStepGivesTheKernelOutputOrTheSDPA(
         dtype: DType, mask: AttentionMaskKind
@@ -52,8 +53,7 @@ struct Qwen35VerifyAttentionTests {
     }
 
     /// The general attention body of a verify gives the kernel output with a
-    /// causal mask and with no mask, and the SDPA of MLX with a mask array,
-    /// in each dtype.
+    /// causal mask, with no mask and with a mask array, in each dtype.
     @Test(arguments: AttentionKernelTolerance.dtypes, AttentionMaskKind.allCases)
     func theGeneralAttentionBodyOfAVerifyGivesTheKernelOutputOrTheSDPA(
         dtype: DType, mask: AttentionMaskKind

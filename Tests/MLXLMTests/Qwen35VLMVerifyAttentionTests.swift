@@ -4,8 +4,9 @@
 // speculative verify of 2 to 8 tokens there must read its key cache through
 // the verify route of ``VerifyAttentionKernel``, as it does in the text model:
 // the decoder gives each full-attention layer the causal mask mode, which the
-// kernel and the split SDPA of MLX read, and not a causal mask array, which
-// keeps the other kernels of MLX.
+// kernel reads as a flag and the split SDPA of MLX reads, and not a causal
+// mask array, which the kernel reads only as a mask input, one mask number for
+// each key and token.
 //
 // The attention layer gives the output of the path the route picks bit for
 // bit with the causal mode, and stays inside the bfloat16 tolerance of the

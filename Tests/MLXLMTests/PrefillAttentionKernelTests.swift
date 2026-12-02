@@ -191,7 +191,7 @@ struct PrefillAttentionKernelTests {
 
         operands.expectTheRoute(
             PrefillAttentionKernel.scaledDotProductAttention, with: mask,
-            picksFrom: Self.kernels.filter { !$0.value.causal })
+            picksFrom: Self.kernels.filter { $0.value.maskKind != .causal })
     }
 
     /// A call of too few queries keeps the route of ``DecodeAttentionKernel``

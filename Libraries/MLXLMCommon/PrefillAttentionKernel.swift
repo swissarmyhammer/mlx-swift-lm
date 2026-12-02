@@ -216,9 +216,11 @@ package enum PrefillAttentionKernel {
     /// A key range part follows it, which sets `loopFirst` and `loopEnd`, the
     /// keys the threadgroup reads, then ``loopSource``.
     ///
-    /// It joins ``layoutSource``, the readers of the plain keys and values,
-    /// and ``querySource``.
-    static let setupSource = layoutSource + tileRowsSource + querySource
+    /// It joins ``layoutSource``, the readers of the plain keys and values
+    /// (``tileRowsSource``), a key mask reader that keeps every key, and
+    /// ``querySource``.
+    static let setupSource =
+        layoutSource + tileRowsSource + AttentionKeyMask.unmaskedSource + querySource
 
     /// The first part of ``setupSource``, which
     /// ``QuantizedKVAttentionKernel`` shares: the layout of the threadgroup.
@@ -269,9 +271,10 @@ package enum PrefillAttentionKernel {
 
         """
 
-    /// The rows part of ``setupSource``: tile readers of the plain keys and
-    /// values, and a key mask reader that keeps every key.
-    private static let tileRowsSource = """
+    /// The rows part of ``setupSource``, which ``VerifyAttentionKernel``
+    /// shares: tile readers of the plain keys and values, and the flag of
+    /// their 16-byte loads.
+    static let tileRowsSource = """
 
         TileRows<T> keyRows = {
             keys + sequence * keys_strides[SEQUENCE_AXIS] + kvHead * keys_strides[HEAD_AXIS],
@@ -281,7 +284,7 @@ package enum PrefillAttentionKernel {
             values_strides[ROW_AXIS], values_strides[WIDTH_AXIS]};
         bool wide = wide_rows<T>(keys_strides) && wide_rows<T>(values_strides);
 
-        """ + AttentionKeyMask.unmaskedSource
+        """
 
     /// The last part of ``setupSource``, which ``QuantizedKVAttentionKernel``
     /// shares: the queries of the token row of this SIMD group and an empty
@@ -346,8 +349,8 @@ package enum PrefillAttentionKernel {
             """
 
     /// The online softmax of ``loopSource`` over the tiles that hold a key
-    /// that `keyMask` keeps, which ``QuantizedKVAttentionKernel`` reads with
-    /// a mask array.
+    /// that `keyMask` keeps, which ``VerifyAttentionKernel`` and
+    /// ``QuantizedKVAttentionKernel`` read with a mask array.
     ///
     /// The threadgroup checks the keys of ``maskWindowTiles`` tiles against
     /// the key mask in one pass, and marks each tile with a key that a token
@@ -743,8 +746,10 @@ package enum PrefillAttentionKernel {
     /// route of
     /// ``MLXLMCommon/attentionWithCacheUpdate(queries:keys:values:cache:scale:mask:sinks:)``.
     ///
-    /// The kernels read a causal mask mode or no mask; a mask array keeps the
-    /// SDPA of MLX.
+    /// The prefill kernel reads a causal mask mode or no mask. The verify and
+    /// the decode kernels also read a mask array that ``AttentionKeyMask``
+    /// reads, as the QSA indexer of qwen4_exp gives one past its budget. Any
+    /// other mask keeps the SDPA of MLX.
     ///
     /// - Parameters:
     ///   - queries: The rotated queries, shape `(batch, heads, tokens, headDim)`.

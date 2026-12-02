@@ -80,11 +80,27 @@ struct VerifyAttentionKernelTests {
             causal: causal)
     }
 
+    /// The kernel under test with the mask array of
+    /// ``AttentionMaskKind/array``, which it reads as an input.
+    static var maskArrayCall: AttentionKernelCall {
+        AttentionKernelCall(
+            canRun: canRun(.array),
+            attention: {
+                VerifyAttentionKernel.attention(
+                    queries: $0, keys: $1, values: $2, scale: $3,
+                    mask: AttentionMaskKind.array.mode(queries: $0, keys: $1))
+            },
+            maskKind: .array)
+    }
+
     /// The kernel that the route picks for each mask kind: the kernel with a
-    /// causal mask, and the kernel with no mask. The route gives a mask array
-    /// to the SDPA of MLX. The Qwen3.5 verify suite also reads it.
+    /// causal mask, the kernel with no mask, and the kernel with a mask
+    /// array. The Qwen3.5 verify suite also reads it.
     static var kernels: AttentionKernelTable {
-        Dictionary(uniqueKeysWithValues: causalMasks.map(call).map { ($0.maskKind, $0) })
+        Dictionary(
+            uniqueKeysWithValues: (causalMasks.map(call) + [maskArrayCall]).map {
+                ($0.maskKind, $0)
+            })
     }
 
     @Test(arguments: attentionCases, AttentionKernelTolerance.dtypes)
@@ -93,8 +109,8 @@ struct VerifyAttentionKernelTests {
     ) throws {
         let operands = Self.random.operands(attentionCase, dtype: dtype)
 
-        for causal in Self.causalMasks {
-            try operands.expectInsideTheTolerance(of: Self.call(causal: causal))
+        for call in Self.kernels.values {
+            try operands.expectInsideTheTolerance(of: call)
         }
     }
 
@@ -199,17 +215,16 @@ struct VerifyAttentionKernelTests {
             .expectSpacedHeadNumbersStayInsideTheTolerance(of: Self.call(causal: causal))
     }
 
-    /// In each dtype, the kernel reads a causal mask and no mask. It does not
-    /// read a mask array.
+    /// In each dtype, the kernel reads a causal mask, no mask and a mask
+    /// array.
     @Test(arguments: AttentionKernelTolerance.dtypes)
-    func theKernelReadsOnlyTheMasksItHolds(dtype: DType) {
+    func theKernelReadsEachMaskKind(dtype: DType) {
         let operands = Self.random.qwen38(
             queries: Self.routedTokens, keys: DecodeAttentionKernel.fewestKeys, dtype: dtype)
 
-        for causal in Self.causalMasks {
-            Self.call(causal: causal).expectReads([operands], skips: [])
+        for call in Self.kernels.values {
+            call.expectReads([operands], skips: [])
         }
-        #expect(!operands.runs(by: Self.canRun(.array)), "\(operands.testDescription)")
     }
 
     /// The kernel does not read a dtype outside the float dtypes, or keys and
@@ -236,8 +251,8 @@ struct VerifyAttentionKernelTests {
     }
 
     /// A verify call through the attention route of a model gives the kernel
-    /// output bit for bit with a causal mask and with no mask, and keeps the
-    /// SDPA of MLX bit for bit with a mask array, in each dtype.
+    /// output bit for bit with a causal mask, with no mask and with a mask
+    /// array, in each dtype.
     @Test(arguments: AttentionKernelTolerance.dtypes, AttentionMaskKind.allCases)
     func aVerifyCallGivesTheKernelOutputOrTheSDPA(dtype: DType, mask: AttentionMaskKind) {
         let operands = Self.random.qwen38(
@@ -248,7 +263,7 @@ struct VerifyAttentionKernelTests {
     }
 
     /// A verify call of the fewest tokens takes the kernel too, bit for bit
-    /// with a causal mask and with no mask, in each dtype.
+    /// with a causal mask, with no mask and with a mask array, in each dtype.
     @Test(arguments: AttentionKernelTolerance.dtypes, AttentionMaskKind.allCases)
     func aVerifyCallOfTheFewestTokensGivesTheKernelOutputOrTheSDPA(
         dtype: DType, mask: AttentionMaskKind

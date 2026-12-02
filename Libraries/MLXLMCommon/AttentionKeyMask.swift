@@ -127,3 +127,98 @@ struct AttentionKeyMask {
         array = broadcast(aligned, to: shape)
     }
 }
+
+/// The two forms of each block-pass kernel of the attention kernels: one whose layout states a
+/// causal mask or no mask, and one that reads a mask array as an input.
+enum AttentionMaskForm {
+    /// A causal mask or no mask, which the kernel layout states.
+    case flag
+    /// A mask array in the layout of ``AttentionKeyMask``, an input of the kernel.
+    case array
+
+    /// The names of the mask inputs of a kernel of this form, which stand after the inputs of
+    /// the cache: none, or the mask array.
+    var inputNames: [String] {
+        switch self {
+        case .flag: []
+        case .array: ["mask"]
+        }
+    }
+
+    /// The part of the kernel name that tells the form.
+    var namePrefix: String {
+        switch self {
+        case .flag: ""
+        case .array: "masked_"
+        }
+    }
+
+    /// The rows part of a kernel of this form that sets the key mask reader `keyMask`.
+    ///
+    /// - Parameter maskedSource: The rows part that reads the mask array of the kernel.
+    /// - Returns: A reader that keeps every key for ``flag``, `maskedSource` for ``array``.
+    func keyMaskSource(_ maskedSource: String) -> String {
+        switch self {
+        case .flag: AttentionKeyMask.unmaskedSource
+        case .array: maskedSource
+        }
+    }
+
+    /// The loop of a verify block pass of this form: every tile of the block for ``flag``, the
+    /// tiles that hold a key the mask keeps for ``array``.
+    var verifyLoopSource: String {
+        switch self {
+        case .flag: PrefillAttentionKernel.loopSource
+        case .array: PrefillAttentionKernel.windowedLoopSource
+        }
+    }
+}
+
+/// The mask of one attention call, as the decode, the verify and the quantized attention kernels
+/// read it.
+enum AttentionCallMask {
+    /// A causal mask, or no mask.
+    case flag(causal: Bool)
+    /// A mask array in the kernel layout.
+    case keys(AttentionKeyMask)
+
+    /// The mask of a call, or `nil` when the kernels do not read it: a causal mask, no mask, or
+    /// a mask array that ``AttentionKeyMask`` reads.
+    ///
+    /// - Parameters:
+    ///   - mask: The mask of the call.
+    ///   - queries: The queries, shape `(batch, queryHeads, tokens, headDim)`.
+    ///   - keyCount: The number of keys of the call.
+    init?(_ mask: MLXFast.ScaledDotProductAttentionMaskMode, queries: MLXArray, keyCount: Int) {
+        if let causal = PrefillAttentionKernel.causalFlag(of: mask) {
+            self = .flag(causal: causal)
+            return
+        }
+        guard case .array(let array) = mask,
+            let keyMask = AttentionKeyMask(array, queries: queries, keyCount: keyCount)
+        else { return nil }
+        self = .keys(keyMask)
+    }
+
+    /// True for the causal mask of MLX.
+    var isCausal: Bool {
+        if case .flag(causal: true) = self { return true }
+        return false
+    }
+
+    /// The mask form of the kernels that read this mask.
+    var form: AttentionMaskForm {
+        switch self {
+        case .flag: .flag
+        case .keys: .array
+        }
+    }
+
+    /// The kernel inputs of the mask: the mask array, or none.
+    var arrays: [MLXArray] {
+        switch self {
+        case .flag: []
+        case .keys(let keyMask): [keyMask.array]
+        }
+    }
+}

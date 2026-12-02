@@ -33,31 +33,150 @@ struct DecodeAttentionKernelTests {
             capacity: 1536),
     ]
 
+    /// The query heads and the KV heads of qwen4_exp (Qwen3.8-Flash-Next):
+    /// the whole layer, and one rank of the 2-Mac split. Each KV head has 12
+    /// query heads.
+    static let qwen4ExpHeads = [(queryHeads: 24, kvHeads: 2), (queryHeads: 12, kvHeads: 1)]
+
+    /// The key counts of the qwen4_exp shapes: the fewest keys the kernel
+    /// reads, the indexer budget, the gathered keys of a decode step past the
+    /// budget (the budget and a partial block of 3 keys), and a long cache.
+    static let qwen4ExpKeys = [1024, 2048, 2051, 8192]
+
+    /// The rows the cache buffer of a qwen4_exp case holds past its keys: one
+    /// step of a `KVCacheSimple`.
+    private static let cacheStep = 256
+
+    /// The qwen4_exp decode shapes of the tolerance test: each head share
+    /// at each key count of ``qwen4ExpKeys``.
+    static let qwen4ExpCases = qwen4ExpHeads.flatMap { heads in
+        qwen4ExpKeys.map { keys in
+            AttentionKernelCase(
+                batch: 1, queryHeads: heads.queryHeads, kvHeads: heads.kvHeads,
+                headDim: AttentionKernelCase.qwen38HeadDim, queries: 1, keys: keys,
+                capacity: keys + cacheStep)
+        }
+    }
+
     /// The random operands of this suite, from its own seeds.
     private static let random = AttentionKernelRandomOperands(
         queries: 20_261_015, keys: 20_261_016, values: 20_261_017)
 
-    /// The kernel under test. It reads no mask. The prefill suite and the
-    /// Qwen3.5 decode suite also read it.
+    /// The kernel under test with no mask. The prefill suite and the Qwen3.5
+    /// decode suite also read it.
     static var call: AttentionKernelCall {
         AttentionKernelCall(
             canRun: DecodeAttentionKernel.canRun, attention: DecodeAttentionKernel.attention,
             causal: false)
     }
 
+    /// The kernel under test with the mask array of
+    /// ``AttentionMaskKind/array``, which it reads as an input.
+    static var maskArrayCall: AttentionKernelCall {
+        AttentionKernelCall(
+            canRun: {
+                DecodeAttentionKernel.canRun(
+                    queries: $0, keys: $1, values: $2,
+                    mask: AttentionMaskKind.array.mode(queries: $0, keys: $1))
+            },
+            attention: {
+                DecodeAttentionKernel.attention(
+                    queries: $0, keys: $1, values: $2, scale: $3,
+                    mask: AttentionMaskKind.array.mode(queries: $0, keys: $1))
+            },
+            maskKind: .array)
+    }
+
     /// The kernel that the route picks for each mask kind: the kernel for no
-    /// mask. The route gives a causal mask and a mask array to the SDPA of
-    /// MLX. The prefill suite and the Qwen3.5 decode suite also read it.
+    /// mask, and the kernel for a mask array. The route gives a causal mask
+    /// to the SDPA of MLX. The prefill suite and the Qwen3.5 decode suite
+    /// also read it.
     static var kernels: AttentionKernelTable {
-        [call.maskKind: call]
+        Dictionary(uniqueKeysWithValues: [call, maskArrayCall].map { ($0.maskKind, $0) })
     }
 
     @Test(arguments: attentionCases, AttentionKernelTolerance.dtypes)
     func theKernelStaysInsideTheToleranceOfTheSDPA(
         attentionCase: AttentionKernelCase, dtype: DType
     ) throws {
-        try Self.random.operands(attentionCase, dtype: dtype)
-            .expectInsideTheTolerance(of: Self.call)
+        let operands = Self.random.operands(attentionCase, dtype: dtype)
+
+        for call in Self.kernels.values {
+            try operands.expectInsideTheTolerance(of: call)
+        }
+    }
+
+    /// The qwen4_exp shapes, 12 query heads for each KV head, take the kernel
+    /// and stay inside the tolerance, with no mask and with a mask array, in
+    /// each dtype.
+    @Test(arguments: qwen4ExpCases, AttentionKernelTolerance.dtypes)
+    func theQwen4ExpShapesStayInsideTheToleranceOfTheSDPA(
+        attentionCase: AttentionKernelCase, dtype: DType
+    ) throws {
+        let operands = Self.random.operands(attentionCase, dtype: dtype)
+
+        for call in Self.kernels.values {
+            try operands.expectInsideTheTolerance(of: call)
+        }
+    }
+
+    /// The route gives a qwen4_exp decode step (4 head groups) to the
+    /// kernel only with a mask array: with no mask, the decode kernel in 4
+    /// head groups measured slower than the SDPA of MLX at the key counts of
+    /// the unmasked qwen4_exp calls (`Qwen4ExpAttentionRouteProfileTests`),
+    /// so the route keeps the SDPA of MLX bit for bit, as before the kernel
+    /// took the shape.
+    @Test(arguments: qwen4ExpCases, AttentionMaskKind.allCases)
+    func aQwen4ExpDecodeStepTakesTheKernelOnlyWithAMaskArray(
+        attentionCase: AttentionKernelCase, mask: AttentionMaskKind
+    ) {
+        let operands = Self.random.operands(attentionCase, dtype: .bfloat16)
+
+        operands.expectTheRoute(
+            DecodeAttentionKernel.scaledDotProductAttention, with: mask,
+            picksFrom: [.array: Self.maskArrayCall])
+    }
+
+    /// One head shape of the head group rule.
+    struct HeadShape: CustomTestStringConvertible, Sendable {
+        /// The number of query heads.
+        let queryHeads: Int
+        /// The number of KV heads.
+        let kvHeads: Int
+        /// The width of one head.
+        let headDim: Int
+
+        /// The text the test report shows for this shape.
+        var testDescription: String {
+            "\(queryHeads) heads over \(kvHeads) KV heads of \(headDim)"
+        }
+    }
+
+    /// The head shapes of the head group rule: Qwen3.8 dense, the whole
+    /// qwen4_exp layer, one qwen4_exp rank, the small model of
+    /// ``attentionCases``, and 3 query heads for each KV head, which no head
+    /// group count divides.
+    static let headGroupShapes = [
+        HeadShape(queryHeads: 24, kvHeads: 4, headDim: 256),
+        HeadShape(queryHeads: 24, kvHeads: 2, headDim: 256),
+        HeadShape(queryHeads: 12, kvHeads: 1, headDim: 256),
+        HeadShape(queryHeads: 4, kvHeads: 2, headDim: 128),
+        HeadShape(queryHeads: 12, kvHeads: 4, headDim: 256),
+    ]
+
+    /// The head groups of each shape of ``headGroupShapes``, or `nil` when
+    /// the kernel does not hold the shape.
+    static let headGroupCounts: [Int?] = [2, 4, 4, 2, nil]
+
+    /// The query heads of one KV head make the fewest head groups whose
+    /// queries fit the registers of one lane: Qwen3.8 keeps its 2 groups of
+    /// 3 heads, and the 12 heads of a qwen4_exp KV head make 4 groups of 3.
+    @Test(arguments: zip(headGroupShapes, headGroupCounts))
+    func theHeadGroupCountFollowsTheHeadShape(shape: HeadShape, groups: Int?) {
+        #expect(
+            DecodeAttentionKernel.headGroups(
+                queryHeads: shape.queryHeads, kvHeads: shape.kvHeads, headDim: shape.headDim)
+                == groups)
     }
 
     /// Keys and values whose head numbers do not stand side by side, from a
@@ -115,8 +234,9 @@ struct DecodeAttentionKernelTests {
     }
 
     /// The kernel reads only head shapes it holds in registers: a whole
-    /// number of query heads for each KV head, an even number of them, and a
-    /// head width that the lanes of a SIMD group share evenly.
+    /// number of query heads for each KV head, a number that 2 or 4 head
+    /// groups share, and a head width that the lanes of a SIMD group share
+    /// evenly.
     @Test func theKernelReadsOnlyTheHeadShapesItHolds() {
         let operands = Self.random.qwen38(queries: 1, keys: DecodeAttentionKernel.fewestKeys)
         let oddGroup = operands.firstQueryHeads(12)
@@ -151,8 +271,8 @@ struct DecodeAttentionKernelTests {
     }
 
     /// A call over enough keys gives the kernel output bit for bit with no
-    /// mask, and keeps the SDPA of MLX bit for bit with a causal mask or a
-    /// mask array, in each dtype.
+    /// mask and with a mask array, and keeps the SDPA of MLX bit for bit with
+    /// a causal mask, in each dtype.
     @Test(arguments: AttentionKernelTolerance.dtypes, AttentionMaskKind.allCases)
     func aCallOverEnoughKeysGivesTheKernelOutputOrTheSDPA(dtype: DType, mask: AttentionMaskKind) {
         let operands = Self.random.qwen38(
