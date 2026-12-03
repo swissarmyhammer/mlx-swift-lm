@@ -132,7 +132,7 @@ public final class InProcessRemoteModelWorker: RemoteModelTransport, @unchecked 
                     return words
                 },
                 arrays: { words, wordCount in
-                    let words = words ?? MLXArray.zeros([wordCount], type: Int32.self)
+                    let words = words ?? RemoteDraftExchange.zeroWords(wordCount)
                     draftWords.record(words)
                     return words
                 }))
@@ -143,7 +143,7 @@ public final class InProcessRemoteModelWorker: RemoteModelTransport, @unchecked 
                     { _, _ in draftWords.next(for: follower)?.asArray(Int32.self) ?? [] },
                     arrays: { _, wordCount in
                         draftWords.next(for: follower)
-                            ?? MLXArray.zeros([wordCount], type: Int32.self)
+                            ?? RemoteDraftExchange.zeroWords(wordCount)
                     }))
         }
         self.followerStatuses = Array(repeating: [:], count: followerCount)

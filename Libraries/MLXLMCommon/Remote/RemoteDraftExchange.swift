@@ -62,7 +62,7 @@ public struct RemoteDraftExchange {
     /// are.
     public static var alone: RemoteDraftExchange {
         RemoteDraftExchange(
-            { words, wordCount in words ?? [Int32](repeating: 0, count: wordCount) },
+            { words, wordCount in words ?? zeroWordValues(wordCount) },
             arrays: { words, wordCount in words ?? zeroWords(wordCount) })
     }
 
@@ -74,20 +74,37 @@ public struct RemoteDraftExchange {
     public static func group(_ group: MLXDistributed.Group) -> RemoteDraftExchange {
         RemoteDraftExchange(
             { words, wordCount in
-                try RemoteOpAnnouncement.sum(
-                    words ?? [Int32](repeating: 0, count: wordCount), group: group)
+                try RemoteOpAnnouncement.sum(words ?? zeroWordValues(wordCount), group: group)
             },
             arrays: { words, wordCount in
                 MLXDistributed.allSum(words ?? zeroWords(wordCount), group: group)
             })
     }
 
-    /// The words of a rank other than 0: `wordCount` zeros.
+    /// The words of a rank other than 0, which an array exchange sums: `wordCount` zeros.
     ///
     /// - Parameter wordCount: The word count.
     /// - Returns: The `int32` zeros, shape `[wordCount]`.
-    private static func zeroWords(_ wordCount: Int) -> MLXArray {
+    package static func zeroWords(_ wordCount: Int) -> MLXArray {
         MLXArray.zeros([wordCount], type: Int32.self)
+    }
+
+    /// The words of a rank other than 0, which a host exchange or an announce sums: `wordCount`
+    /// zeros.
+    ///
+    /// - Parameter wordCount: The word count.
+    /// - Returns: The zeros.
+    package static func zeroWordValues(_ wordCount: Int) -> [Int32] {
+        [Int32](repeating: 0, count: wordCount)
+    }
+
+    /// The error of exchanged words that do not hold the drafts or the token of their op.
+    ///
+    /// - Parameter words: The words.
+    /// - Returns: ``RemoteModelExecutorError/draftWords(count:)`` with the count word, or -1 for
+    ///   no words.
+    private static func draftWordsError(_ words: [Int32]) -> RemoteModelExecutorError {
+        .draftWords(count: words.first.map(Int.init) ?? -1)
     }
 
     /// The words of the drafts of a round of at most `draftLimit` drafts.
@@ -116,7 +133,7 @@ public struct RemoteDraftExchange {
         guard words.count == wordCount, let count = words.first.map(Int.init),
             (0 ... draftLimit).contains(count)
         else {
-            throw RemoteModelExecutorError.draftWords(count: words.first.map(Int.init) ?? -1)
+            throw Self.draftWordsError(words)
         }
         return Array(words[1 ..< 1 + count])
     }
@@ -159,7 +176,7 @@ public struct RemoteDraftExchange {
     static func checkSampledToken(words: MLXArray) throws {
         let values = words.asArray(Int32.self)
         guard values.count == sampledTokenWordCount, values.first == 1 else {
-            throw RemoteModelExecutorError.draftWords(count: values.first.map(Int.init) ?? -1)
+            throw Self.draftWordsError(values)
         }
     }
 }

@@ -372,7 +372,7 @@ public final class RemoteModelExecutor {
             let executed = try run(input, on: id, allPositions: false)
             steps.append(executed)
             // The next step runs with the model state this one left.
-            handles[id]?.state = executed.output.state?.withoutMTPExchange
+            keepState(of: id, after: executed.output)
             let token = stream?.draw(from: executed.output.logits[0..., -1, 0...])
             if let token {
                 drawn.append(token)
@@ -465,6 +465,16 @@ public final class RemoteModelExecutor {
             : model.nextTokenLogits(input, cache: handle.layers, state: state)
     }
 
+    /// Keeps the model state `output` left for `id`, without the arrays the MTP exchange adds,
+    /// for the next forward of the handle.
+    ///
+    /// - Parameters:
+    ///   - id: The handle of the caches.
+    ///   - output: The output of the forward.
+    private func keepState(of id: RemoteCacheID, after output: LMOutput) {
+        handles[id]?.state = output.state?.withoutMTPExchange
+    }
+
     /// Keeps the model state `output` left for `id`, evaluates the logits, the caches, the
     /// drafter state and `arrays`, and returns the status of the caches.
     ///
@@ -475,7 +485,7 @@ public final class RemoteModelExecutor {
     private func settle(
         _ id: RemoteCacheID, after output: LMOutput, evaluating arrays: [MLXArray] = []
     ) throws -> RemoteCacheStatus {
-        handles[id]?.state = output.state?.withoutMTPExchange
+        keepState(of: id, after: output)
         let handle = try handle(of: id)
         eval(
             [output.logits] + arrays + handle.layers.flatMap(\.evaluationState)

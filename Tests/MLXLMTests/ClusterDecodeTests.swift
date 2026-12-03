@@ -634,7 +634,7 @@ struct ClusterDecodeTests {
         let host = try Self.decodedTokens(
             stepCounts: [Self.pipelinedStepCount],
             exchange: RemoteDraftExchange { words, wordCount in
-                words ?? [Int32](repeating: 0, count: wordCount)
+                words ?? RemoteDraftExchange.zeroWordValues(wordCount)
             })
 
         #expect(host == arrays)
