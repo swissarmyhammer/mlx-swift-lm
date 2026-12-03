@@ -1,6 +1,7 @@
 // Copyright © 2026 Apple Inc.
 
 import Foundation
+import MLX
 import MLXLMCommon
 
 /// The failure an ``InProcessRemoteModelWorker`` throws for the ops a test told it to fail.
@@ -124,15 +125,26 @@ public final class InProcessRemoteModelWorker: RemoteModelTransport, @unchecked 
         self.draftWords = draftWords
         self.executor = RemoteModelExecutor(
             model: model, configuration: configuration, drafter: drafter,
-            draftExchange: RemoteDraftExchange { words, _ in
-                let words = words ?? []
-                draftWords.record(words)
-                return words
-            })
+            draftExchange: RemoteDraftExchange(
+                { words, _ in
+                    let words = words ?? []
+                    draftWords.record(MLXArray(words))
+                    return words
+                },
+                arrays: { words, wordCount in
+                    let words = words ?? MLXArray.zeros([wordCount], type: Int32.self)
+                    draftWords.record(words)
+                    return words
+                }))
         self.followers = (0 ..< followerCount).map { follower in
             RemoteModelExecutor(
                 model: model, configuration: configuration,
-                draftExchange: RemoteDraftExchange { _, _ in draftWords.next(for: follower) })
+                draftExchange: RemoteDraftExchange(
+                    { _, _ in draftWords.next(for: follower)?.asArray(Int32.self) ?? [] },
+                    arrays: { _, wordCount in
+                        draftWords.next(for: follower)
+                            ?? MLXArray.zeros([wordCount], type: Int32.self)
+                    }))
         }
         self.followerStatuses = Array(repeating: [:], count: followerCount)
         self.protocolVersion = protocolVersion
@@ -373,11 +385,14 @@ public final class InProcessRemoteModelWorker: RemoteModelTransport, @unchecked 
 /// The words rank 0 exchanged in the op that runs, in order, which each follower of an
 /// ``InProcessRemoteModelWorker`` takes in the same order as its exchange gives them to a rank
 /// other than 0: the drafts of a round, or each token of a decode.
+///
+/// The words of a decode step are an array the graph of rank 0 computes. Each follower runs the
+/// op after rank 0 ran it whole, thus it reads the words rank 0 evaluated.
 // swiftlint:disable:next no_unchecked_sendable the worker's lock guards every op, thus every access
 private final class DraftWordsRelay: @unchecked Sendable {
 
     /// The words of each exchange of the op that runs, in order.
-    private var exchanges: [[Int32]] = []
+    private var exchanges: [MLXArray] = []
 
     /// The exchanges each follower took in the op that runs.
     private var taken: [Int]
@@ -397,18 +412,18 @@ private final class DraftWordsRelay: @unchecked Sendable {
 
     /// Records the words of an exchange of rank 0.
     ///
-    /// - Parameter words: The words.
-    func record(_ words: [Int32]) {
+    /// - Parameter words: The `int32` words.
+    func record(_ words: MLXArray) {
         exchanges.append(words)
     }
 
-    /// The words of the next exchange that `follower` takes, or none when rank 0 exchanged no
+    /// The words of the next exchange that `follower` takes, or nil when rank 0 exchanged no
     /// more.
     ///
     /// - Parameter follower: The index of the follower.
     /// - Returns: The words.
-    func next(for follower: Int) -> [Int32] {
-        guard taken[follower] < exchanges.count else { return [] }
+    func next(for follower: Int) -> MLXArray? {
+        guard taken[follower] < exchanges.count else { return nil }
         defer { taken[follower] += 1 }
         return exchanges[taken[follower]]
     }
