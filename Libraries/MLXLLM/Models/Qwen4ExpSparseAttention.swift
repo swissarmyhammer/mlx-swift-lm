@@ -77,9 +77,10 @@ struct Qwen4ExpBlockSelection {
         return putAlong(empty, columns, values: MLXArray(true), axis: -1)[.ellipsis, ..<keyCount]
     }
 
-    /// The mask of each query's own partial block, shape `[batch, tokens, keys]`.
+    /// The mask of each query's own partial block, shape `[batch, tokens, keys]`. MLX builds
+    /// the column numbers, as a range of every key built on the host costs about 50 ns a key.
     private var ownPartialBlock: MLXArray {
-        let columns = MLXArray(Int32(0) ..< Int32(keyCount))
+        let columns = MLXArray.arange(keyCount, dtype: .int32)
         return (columns .>= ownStart.expandedDimensions(axis: -1)) .&& (columns .<= queryColumns)
     }
 

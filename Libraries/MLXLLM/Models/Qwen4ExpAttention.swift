@@ -582,23 +582,46 @@ final class Qwen4ExpIndexer: Module {
         let scores = blockScores(
             queries: queries, pooled: pooled, ropeOffset: positions.ropeOffset)
 
-        // Only blocks fully in the query's past; positions exclude the padding.
+        // Only blocks fully in the query's past; positions exclude the padding. MLX builds the
+        // block numbers: a Swift range of every block, built on the host, cost about 50 ns a
+        // block at each call, 1.1 ms of each layer at 90k keys (task ^kzjzz19).
         let queryPositions = positions.firstPositions + MLXArray(Int32(0) ..< Int32(tokens))
         let completeBlocks = floorDivide(
             maximum(queryPositions + 1, 0), MLXArray(Int32(compressRatio)))
         let visible = broadcast(
-            MLXArray(Int32(0) ..< Int32(blockCount))
+            MLXArray.arange(blockCount, dtype: .int32)
                 .< completeBlocks.expandedDimensions(axis: Self.blockAxis),
             to: [batch, tokens, blockCount])
 
         let topCount = min(blockTopK, blockCount)
-        let top = argPartition(
-            -which(visible, scores, MLXArray(-Float.infinity)), kth: topCount - 1,
-            axis: Self.blockAxis
-        )[.ellipsis, ..<topCount].asType(.int32)
+        let top = Self.topBlocks(
+            -which(visible, scores, MLXArray(-Float.infinity)), count: topCount)
         return ChunkSelection(
             top: top, picked: takeAlong(visible, top, axis: Self.blockAxis),
             completeBlocks: completeBlocks)
+    }
+
+    /// The `count` top blocks of each query: the indices of the `count` smallest numbers of
+    /// each row of `keys`, the negated block scores, smallest first and a tie by index, as the
+    /// first `count` indices of `argPartition` of MLX give them.
+    ///
+    /// ``SmallestIndicesKernel`` reads a call it can run: float32 rows on the GPU, at most
+    /// ``SmallestIndicesKernel/mostCount`` blocks. It gives the indices of `argPartition` bit
+    /// for bit, in one dispatch for every row, where MLX runs a multi-block merge sort of about
+    /// ten dispatches for a row of more than 2048 blocks (past 8k keys). Any other call keeps
+    /// `argPartition`.
+    ///
+    /// - Parameters:
+    ///   - keys: The negated block scores, shape `[batch, tokens, blocks]`, with positive
+    ///     infinity for each block a query cannot see.
+    ///   - count: The blocks each query picks, at most the blocks of a row.
+    /// - Returns: The picked blocks, shape `[batch, tokens, count]`, int32.
+    static func topBlocks(_ keys: MLXArray, count: Int) -> MLXArray {
+        guard SmallestIndicesKernel.canRun(count: count, in: keys) else {
+            return argPartition(keys, kth: count - 1, axis: blockAxis)[.ellipsis, ..<count]
+                .asType(.int32)
+        }
+        return SmallestIndicesKernel.indices(ofSmallest: count, in: keys)
     }
 
     /// Every pooled block of `keys`, from the blocks `cache` keeps: the call pools only the
@@ -643,7 +666,7 @@ final class Qwen4ExpIndexer: Module {
         // past the buffer is never visible.
         let gathered = minimum(
             leftPadding.asType(.int32).reshaped(-1, 1)
-                + MLXArray(Int32(0) ..< Int32(blockCount * compressRatio)),
+                + MLXArray.arange(blockCount * compressRatio, dtype: .int32),
             MLXArray(Int32(keyCount - 1)))
         return normalizedBlocks(
             takeAlong(keys, gathered.expandedDimensions(axis: -1), axis: 1), firstBlock: 0)
