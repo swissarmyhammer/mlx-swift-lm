@@ -20,7 +20,7 @@
 // attention kernels over the 2051 gathered slots moved them by under 0.004 ms per layer either
 // way (0.03-0.05 ms per call), so their routes are unchanged.
 //
-// It downloads nothing and holds nothing of the times: it prints them. Build for Release:
+// It downloads nothing and holds nothing of the times: it logs them. Build for Release:
 //
 //     xcodebuild test -skipPackagePluginValidation \
 //         -project IntegrationTesting/IntegrationTesting.xcodeproj \
@@ -28,16 +28,24 @@
 //         -configuration Release ENABLE_TESTABILITY=YES ONLY_ACTIVE_ARCH=YES \
 //         -only-testing:IntegrationTestingTests/Qwen4ExpSparseStepProfileTests
 //
-// Each measurement line starts with `QWEN4EXP SPARSE STEP PROFILE:`.
+// Each measurement line starts with `QWEN4EXP SPARSE STEP PROFILE:`. Every line goes to the
+// unified log, in the subsystem `com.apple.FoundationModels-MLX` under the category
+// `Qwen4ExpSparseStepProfile`. Read the lines after a run with:
+// `log show --info --last 1h --predicate 'subsystem == "com.apple.FoundationModels-MLX"'`
 //
 // `swift test` is BLIND to this file. No SwiftPM target holds `IntegrationTesting/`.
 
 import Foundation
 import MLX
 import Testing
+import os
 
 @testable import MLXLLM
 @testable import MLXLMCommon
+
+/// The log every measurement line of this suite goes to.
+private let measurementLog = Logger(
+    subsystem: "com.apple.FoundationModels-MLX", category: "Qwen4ExpSparseStepProfile")
 
 @Suite(.serialized)
 struct Qwen4ExpSparseStepProfileTests {
@@ -163,7 +171,9 @@ struct Qwen4ExpSparseStepProfileTests {
                             attention.attend(rotated: projections, mask: .none, cache: cache)
                         }
                         eval(outputs)
-                        layers.forEach { _ = $0.1.trim(tokens) }
+                        for (_, cache) in layers {
+                            _ = cache.trim(tokens)
+                        }
                         return outputs
                     }
                     let selection = Self.layerMilliseconds {
@@ -174,16 +184,18 @@ struct Qwen4ExpSparseStepProfileTests {
                                 leftPadding: nil, cachesBlocks: true)?.top ?? MLXArray(0)
                         }
                         eval(tops)
-                        layers.forEach {
-                            _ = $0.1[Qwen4ExpAttentionCacheChild.indexer].trim(tokens)
+                        for (_, cache) in layers {
+                            _ = cache[Qwen4ExpAttentionCacheChild.indexer].trim(tokens)
                         }
                         return tops
                     }
-                    print(
+                    let measurement = [
                         Self.prefix, quantized ? "kv8" : "bf16", "context \(context)",
                         "tokens \(tokens) | step", String(format: "%.4f", step),
                         "ms/layer | selection", String(format: "%.4f", selection),
-                        "ms/layer | rest", String(format: "%.4f", step - selection), "ms/layer")
+                        "ms/layer | rest", String(format: "%.4f", step - selection), "ms/layer",
+                    ].joined(separator: " ")
+                    measurementLog.info("\(measurement, privacy: .public)")
                     #expect(step > 0 && selection > 0)
                 }
             }
