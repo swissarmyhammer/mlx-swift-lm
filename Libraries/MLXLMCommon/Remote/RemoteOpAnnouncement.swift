@@ -466,7 +466,7 @@ public enum RemoteOpAnnouncement {
     /// - Throws: ``RemoteModelProtocolError/announceLength(_:)`` for words of another length
     ///   than ``wordCount``, or the error of the communication.
     public static func exchange(_ words: [Int32]?, group: MLXDistributed.Group) throws -> [Int32] {
-        let local = words ?? RemoteDraftExchange.zeroWordValues(wordCount)
+        let local = words ?? [Int32](repeating: 0, count: wordCount)
         guard local.count == wordCount else {
             throw RemoteModelProtocolError.announceLength(local.count)
         }
