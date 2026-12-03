@@ -307,7 +307,7 @@ private enum Language {
             } else {
                 let offset = cache?.first?.offset ?? 0
                 let seqLen = h.dim(h.ndim - 2)
-                let positions = MLXArray(Int32(offset) ..< Int32(offset + seqLen))
+                let positions = MLXArray.arange(offset, offset + seqLen, dtype: .int32)
                     .expandedDimensions(axis: 0)
                 posIds = tiled(positions, repetitions: [3, 1, 1])
             }
@@ -385,7 +385,7 @@ private enum Language {
                 // All three M-RoPE sections share the same sequential
                 // positions here, so build one row and broadcast it.
                 let batchSize = inputEmbedding?.dim(0) ?? inputs?.dim(0) ?? 1
-                var base = MLXArray(Int32(cacheOffset) ..< Int32(cacheOffset + seqLen))[
+                var base = MLXArray.arange(cacheOffset, cacheOffset + seqLen, dtype: .int32)[
                     .newAxis, 0...]
                 base = broadcast(base, to: [batchSize, seqLen]) + delta
                 positionIds = broadcast(base[.newAxis, 0..., 0...], to: [3, batchSize, seqLen])
@@ -913,8 +913,8 @@ public class GlmOcr: Module, VLMModel, KVCacheDimensionProvider {
 
         guard let imageGridThw, !imageGridThw.isEmpty else {
             // Text only: sequential positions tiled 3x
-            let positions = MLXArray(
-                Int32(positionOffset) ..< Int32(positionOffset + seqLength)
+            let positions = MLXArray.arange(
+                positionOffset, positionOffset + seqLength, dtype: .int32
             ).expandedDimensions(axis: 0)
             let positionIds = tiled(
                 broadcast(positions, to: [batchSize, seqLength]).expandedDimensions(axis: 0),

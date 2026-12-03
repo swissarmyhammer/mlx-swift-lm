@@ -64,7 +64,7 @@ public struct QwenVL {
         }
         let start = (offsets + ropeDeltas.asType(.int32).reshaped(-1))[0..., .newAxis]
         let positions = broadcast(
-            MLXArray(0 ..< length).asType(.int32)[.newAxis, 0...] + start,
+            MLXArray.arange(length, dtype: .int32)[.newAxis, 0...] + start,
             to: [batch, length])
         return broadcast(positions[.newAxis, 0..., 0...], to: [3, batch, length])
     }

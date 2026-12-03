@@ -666,7 +666,7 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
                 let live = wrapped && vacantRows == 0 ? storageCapacity : liveRows
                 let count = Swift.min(maxCacheSize - 1, live) + 1
                 guard count > windowSize else { return .none }
-                return .array(MLXArray(0 ..< count) .>= (count - windowSize))
+                return .array(MLXArray.arange(count, dtype: .int32) .>= (count - windowSize))
             }
 
             // May need a mask when window_size < max_size and cache has wrapped
@@ -677,7 +677,7 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
                 }
 
                 let maskSize = (!wrapped && idx < maxCacheSize) ? idx + 1 : maxCacheSize
-                let mask = MLXArray(0 ..< Int32(maskSize)) .>= Int32(maskSize - windowSize)
+                let mask = MLXArray.arange(maskSize, dtype: .int32) .>= Int32(maskSize - windowSize)
 
                 // Roll the mask to account for rotation
                 let rolledMask = roll(mask, shift: currentIdx + 1)

@@ -503,7 +503,7 @@ enum Qwen3VLMoELanguage {
                         let seqLength = inputEmbeddings!.dim(1)
                         let currentOffset = cache.first?.offset ?? 0
 
-                        var base = MLXArray(0 ..< seqLength).asType(.int32)
+                        var base = MLXArray.arange(seqLength, dtype: .int32)
                         base = tiled(base[.newAxis, 0...], repetitions: [batch, 1])
                         base = base + MLXArray(currentOffset).asType(.int32)
 

@@ -341,7 +341,7 @@ private enum Language {
         let (batchSize, seqLength) = (inputIds.dim(0), inputIds.dim(1))
 
         guard inputIds.ndim > 0, imageGridTHW != nil || videoGridTHW != nil else {
-            var positionIds = MLXArray(0 ..< seqLength).asType(.int32)
+            var positionIds = MLXArray.arange(seqLength, dtype: .int32)
             positionIds = broadcast(positionIds[.newAxis, 0...], to: [batchSize, seqLength])
             var positionIds3D = broadcast(
                 positionIds[.newAxis, 0..., 0...], to: [3, batchSize, seqLength])
