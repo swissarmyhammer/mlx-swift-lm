@@ -857,10 +857,8 @@ public final class Qwen4ExpModelInner: Module {
         -> MLXArray
     {
         let embedded = embedTokens(ids)
-        let attentionCache = firstAttentionLayer.flatMap {
-            (cache?[$0] as? CacheList)?[Qwen4ExpAttentionCacheChild.attention]
-        }
-        let linearCache = firstLinearLayer.flatMap { cache?[$0] as? ArraysCache }
+        let attentionCache = firstAttentionChild(cache, Qwen4ExpAttentionCacheChild.attention)
+        let linearCache = firstLinearCache(cache)
         // Read before the first linear layer advances its cache.
         let leftPadding = cache.flatMap(batchLeftPadding)
         if let leftPadding {
@@ -881,6 +879,24 @@ public final class Qwen4ExpModelInner: Module {
         return hyper.streams
     }
 
+    /// A child of the cache of the first full-attention layer.
+    ///
+    /// - Parameters:
+    ///   - cache: The cache of each layer, or `nil`.
+    ///   - child: The place of the child, a ``Qwen4ExpAttentionCacheChild`` constant.
+    /// - Returns: The child, or `nil` for a model without a full-attention layer.
+    private func firstAttentionChild(_ cache: [KVCache]?, _ child: Int) -> KVCache? {
+        firstAttentionLayer.flatMap { (cache?[$0] as? CacheList)?[child] }
+    }
+
+    /// The cache of the first linear layer.
+    ///
+    /// - Parameter cache: The cache of each layer, or `nil`.
+    /// - Returns: The cache, or `nil` for a model without a linear layer.
+    private func firstLinearCache(_ cache: [KVCache]?) -> ArraysCache? {
+        firstLinearLayer.flatMap { cache?[$0] as? ArraysCache }
+    }
+
     /// The cache that carries the left padding of a batch for the attention side: the
     /// ``Qwen4ExpIndexerKeyCache`` of the first full-attention layer, or `nil` for a model
     /// without one.
@@ -888,10 +904,8 @@ public final class Qwen4ExpModelInner: Module {
     /// - Parameter cache: The cache of each layer, or `nil`.
     /// - Returns: The carrier, or `nil`.
     private func paddingCarrier(_ cache: [KVCache]?) -> Qwen4ExpIndexerKeyCache? {
-        firstAttentionLayer.flatMap {
-            (cache?[$0] as? CacheList)?[Qwen4ExpAttentionCacheChild.indexer]
-                as? Qwen4ExpIndexerKeyCache
-        }
+        firstAttentionChild(cache, Qwen4ExpAttentionCacheChild.indexer)
+            as? Qwen4ExpIndexerKeyCache
     }
 
     /// The left padding of each row of the batch, `[B]`, or `nil` for a batch without padding.
@@ -906,7 +920,7 @@ public final class Qwen4ExpModelInner: Module {
     /// - Returns: The left padding of each row, or `nil`.
     func batchLeftPadding(_ cache: [KVCache]) -> MLXArray? {
         paddingCarrier(cache)?.leftPadding
-            ?? firstLinearLayer.flatMap { (cache[$0] as? ArraysCache)?.sequenceLeftPadding }
+            ?? firstLinearCache(cache)?.sequenceLeftPadding
     }
 
     /// The attention mask of a left-padded batch: causal, and blind to the padding of each row,

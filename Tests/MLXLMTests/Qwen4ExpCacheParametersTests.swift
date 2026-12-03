@@ -78,6 +78,23 @@ final class Qwen4ExpCacheParametersTests: XCTestCase {
         return caches
     }
 
+    /// New caches for a batch whose rows carry `leftPadding`, set on each linear cache as a
+    /// batch generator sets it.
+    ///
+    /// - Parameters:
+    ///   - model: The model.
+    ///   - leftPadding: The left padding of each row.
+    /// - Returns: The cache of each layer.
+    private static func newPaddedCaches(_ model: Qwen4ExpModel, leftPadding: [Int]) throws
+        -> [KVCache]
+    {
+        let caches = try model.newCache(parameters: nil)
+        for case let cache as ArraysCache in caches {
+            cache.leftPadding = MLXArray(leftPadding.map(Int32.init))
+        }
+        return caches
+    }
+
     /// The logits of each row of a left-padded batch, and of the same rows each alone.
     private struct PaddedRun {
         /// The prefill logits of the batch at the real tokens of each row, one array per row.
@@ -110,10 +127,7 @@ final class Qwen4ExpCacheParametersTests: XCTestCase {
         let decode = try Qwen4ExpTinyFixture.golden("decodeTokens").asType(.int32)[
             0..., ..<decodeSteps]
 
-        let batchCaches = try model.newCache(parameters: nil)
-        for case let cache as ArraysCache in batchCaches {
-            cache.leftPadding = MLXArray(paddings.map(Int32.init))
-        }
+        let batchCaches = try newPaddedCaches(model, leftPadding: paddings)
         let batchPrefill = logits(model, batch, caches: batchCaches, prepared: prepared)
         let batchDecode = concatenated(
             (0 ..< decodeSteps).map { step in
@@ -123,25 +137,22 @@ final class Qwen4ExpCacheParametersTests: XCTestCase {
                     prepared: prepared)
             }, axis: 1)
 
-        var alonePrefill: [MLXArray] = []
-        var aloneDecode: [MLXArray] = []
-        for row in rows {
+        let alone = try rows.map { row in
             let caches = try model.newCache(parameters: nil)
-            alonePrefill.append(logits(model, row, caches: caches, prepared: prepared))
-            aloneDecode.append(
-                concatenated(
-                    (0 ..< decodeSteps).map {
-                        logits(
-                            model, decode[0..., $0 ..< $0 + 1], caches: caches, prepared: prepared)
-                    }, axis: 1))
+            let prefill = logits(model, row, caches: caches, prepared: prepared)
+            let decoded = concatenated(
+                (0 ..< decodeSteps).map {
+                    logits(model, decode[0..., $0 ..< $0 + 1], caches: caches, prepared: prepared)
+                }, axis: 1)
+            return (prefill: prefill, decode: decoded)
         }
         return PaddedRun(
             paddedPrefill: zip(rows.indices, paddings).map { index, padding in
                 batchPrefill[index ..< index + 1, padding...]
             },
-            alonePrefill: alonePrefill,
+            alonePrefill: alone.map(\.prefill),
             paddedDecode: rows.indices.map { batchDecode[$0 ..< $0 + 1] },
-            aloneDecode: aloneDecode)
+            aloneDecode: alone.map(\.decode))
     }
 
     /// The largest difference between the padded and the lone logits of every row.
@@ -265,10 +276,7 @@ final class Qwen4ExpCacheParametersTests: XCTestCase {
     func testFinalizeKeepsTheLeftPaddingOnTheAttentionSide() async throws {
         let model = try await Qwen4ExpTinyFixture.loadModel()
         let ids = try Self.prompt()[0..., Self.longRow]
-        let caches = try model.newCache(parameters: nil)
-        for case let cache as ArraysCache in caches {
-            cache.leftPadding = MLXArray(Self.carriedPadding)
-        }
+        let caches = try Self.newPaddedCaches(model, leftPadding: Self.carriedPadding)
 
         eval(
             Self.logits(
@@ -328,5 +336,38 @@ final class Qwen4ExpCacheParametersTests: XCTestCase {
         XCTAssertThrowsError(
             try Qwen4ExpIndexerKeyCache.restore(
                 state: [], metaState: ["count", String(Self.longRow.count), "0,x"]))
+    }
+
+    /// An indexer cache that keeps the keys of `tokens` tokens for each of `rows` rows, beside
+    /// the left padding of the carrier tests.
+    private static func keyedPaddedIndexerCache(rows: Int, tokens: Int) -> Qwen4ExpIndexerKeyCache {
+        let cache = Qwen4ExpIndexerKeyCache()
+        let keys = MLXArray.zeros([rows, 1, tokens, carrierKeyWidth])
+        _ = cache.update(keys: keys, values: Qwen4ExpIndexerKeyCache.placeholderValues(for: keys))
+        cache.leftPadding = MLXArray(carriedPadding)
+        return cache
+    }
+
+    /// The width of the keys of the carrier tests. Any width: the restore reads the shape only.
+    private static let carrierKeyWidth = 4
+
+    /// A cache that keeps keys restores the left padding of its rows.
+    func testIndexerCacheWithKeysRestoresItsLeftPadding() throws {
+        let cache = Self.keyedPaddedIndexerCache(
+            rows: Self.carriedPadding.count, tokens: Self.longRow.count)
+
+        let restored = try Qwen4ExpIndexerKeyCache.restore(
+            state: cache.state, metaState: cache.metaState)
+
+        XCTAssertEqual(Self.carried(restored), Self.carriedPadding)
+    }
+
+    /// A saved left padding whose rows are not the rows of the saved keys is refused.
+    func testIndexerCacheRefusesALeftPaddingOfOtherRows() {
+        let cache = Self.keyedPaddedIndexerCache(
+            rows: Self.carriedPadding.count + 1, tokens: Self.longRow.count)
+
+        XCTAssertThrowsError(
+            try Qwen4ExpIndexerKeyCache.restore(state: cache.state, metaState: cache.metaState))
     }
 }

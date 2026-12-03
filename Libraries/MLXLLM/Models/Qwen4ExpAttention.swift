@@ -120,6 +120,9 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache, PromptCacheR
     /// The arrays of the state of a cache that holds keys: the keys and the placeholder.
     private static let keysStateCount = 2
 
+    /// The axis of the rows in a `[batch, heads, tokens, dim]` key array.
+    private static let batchAxis = 0
+
     /// The axis of the tokens in a `[batch, heads, tokens, dim]` key array.
     private static let tokenAxis = 2
 
@@ -337,7 +340,7 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache, PromptCacheR
 
     /// Checks that the saved values are a cache of the mode of this one: the keys of `offset`
     /// tokens, or no array for a counting cache, and a left padding, when the file saves one,
-    /// that is a count for each row.
+    /// that is a count for each row of the saved keys.
     ///
     /// - Throws: ``KVCacheError`` when the values do not fit.
     func validatePromptCacheRestore(state: [MLXArray], metaState: [String]) throws {
@@ -347,7 +350,7 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache, PromptCacheR
             throw KVCacheError(
                 message: "The prompt cache holds an indexer cache of another mode or offset.")
         }
-        _ = try Self.leftPadding(in: metaState)
+        let padding = try Self.leftPadding(in: metaState)
         let fits =
             storesKeys
             ? (state.isEmpty && offset == 0)
@@ -359,6 +362,14 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache, PromptCacheR
         guard fits else {
             throw KVCacheError(
                 message: "The prompt cache holds indexer keys that do not fit their offset.")
+        }
+        if let rows = padding.rows?.count {
+            guard state.allSatisfy({ $0.dim(Self.batchAxis) == rows }) else {
+                throw KVCacheError(
+                    message:
+                        "The prompt cache holds an indexer left padding for other rows."
+                )
+            }
         }
     }
 
