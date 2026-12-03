@@ -70,10 +70,17 @@ enum Qwen4ExpTinyFixture {
     /// The tiny model with the weights of the checkpoint, loaded as the model factory loads
     /// them: through `prepareCheckpoint`, with the per-layer quantization of `config.json`, in
     /// inference mode, so that the decode kernels and the compiled decode schedule run.
-    static func loadModel() async throws -> Qwen4ExpModel {
+    ///
+    /// - Parameter adjust: Changes the text configuration before the model is made, for a size
+    ///   that no weight depends on, such as the indexer budget; nothing by default.
+    static func loadModel(
+        adjusting adjust: (inout Qwen4ExpTextConfiguration) -> Void = { _ in }
+    ) async throws -> Qwen4ExpModel {
         let data = try configData()
         let base = try baseConfiguration(from: data)
-        let model = Qwen4ExpModel(try configuration(from: data))
+        var configuration = try configuration(from: data)
+        adjust(&configuration.textConfiguration)
+        let model = Qwen4ExpModel(configuration)
         try await loadWeights(
             modelDirectory: try directory(), model: model,
             perLayerQuantization: base.perLayerQuantization)

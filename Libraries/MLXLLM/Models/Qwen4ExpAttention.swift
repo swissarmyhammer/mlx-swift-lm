@@ -260,6 +260,17 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache, PromptCacheR
         storage.innerState() + blockStorage.innerState()
     }
 
+    /// Every array the cache holds: the keys and their placeholder, and the pooled blocks and
+    /// theirs, which ``state`` leaves out.
+    ///
+    /// Nothing reads the placeholder of the blocks, so only this evaluation collapses the graph
+    /// that each append of blocks extends. Left to ``state``, that graph keeps a buffer of each
+    /// append alive for as long as the cache and its copies live, and a cluster worker that
+    /// keeps a session's cache for hundreds of calls reaches the Metal limit of live buffers.
+    override var evaluationState: [MLXArray] {
+        innerState()
+    }
+
     /// The keys and the value placeholder; the pooled blocks are not part of it (see
     /// ``Qwen4ExpIndexerKeyCache``). Setting it drops the pooled blocks.
     override var state: [MLXArray] {

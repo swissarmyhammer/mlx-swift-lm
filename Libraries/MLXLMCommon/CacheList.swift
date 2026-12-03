@@ -33,6 +33,12 @@ public class CacheList: BaseKVCache {
         caches.flatMap { $0.innerState() }
     }
 
+    /// The ``KVCache/evaluationState`` of each child, in order: a child that keeps arrays
+    /// outside its ``KVCache/state`` gives them there, and the state of the list would miss them.
+    public override var evaluationState: [MLXArray] {
+        caches.flatMap(\.evaluationState)
+    }
+
     /// The number of tokens that the list holds: the largest offset of its children.
     ///
     /// Each child moves its own offset when the model feeds tokens through it. The list has no

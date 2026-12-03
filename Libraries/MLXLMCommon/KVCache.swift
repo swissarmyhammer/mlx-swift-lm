@@ -373,6 +373,17 @@ open class BaseKVCache: KVCache {
         innerState().totalByteCount
     }
 
+    /// The serialized ``state``, which holds every array a plain cache keeps.
+    ///
+    /// `open` so that a subclass that keeps arrays outside its ``state``, or a
+    /// list that holds other caches, can override it. A call through
+    /// `any KVCache` then reaches the override by dynamic dispatch: the default
+    /// of the protocol extension would be the witness of every subclass, and an
+    /// array such a cache keeps outside its state would never be evaluated.
+    open var evaluationState: [MLXArray] {
+        state
+    }
+
     open func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
         fatalError("update(keys:values:) must be implemented by subclass")
     }
