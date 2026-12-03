@@ -100,17 +100,49 @@ import Testing
         return Dictionary(uniqueKeysWithValues: down + inject)
     }
 
-    @Test func blockInjectMergeAppendsTheInjectRowsToTheMixDown() {
+    @Test func blockInjectMergeAppendsTheInjectRowsToTheMixDown() throws {
         var weights = hyperConnectionWeights()
-        Qwen4ExpCheckpoint.mergeBlockInject(&weights)
+        try Qwen4ExpCheckpoint.mergeBlockInject(&weights)
         let merged = weights["model.layers.1.attn_hyper_connection.input_mix_weight_down.scales"]
         let expected = concatenated([MLXArray.zeros([3, 8]), MLXArray.ones([2, 8])])
         #expect(merged?.asArray(Float.self) == expected.asArray(Float.self))
     }
 
-    @Test func blockInjectMergeRemovesTheBlockInjectKeys() {
+    @Test func blockInjectMergeRemovesTheBlockInjectKeys() throws {
         var weights = hyperConnectionWeights()
-        Qwen4ExpCheckpoint.mergeBlockInject(&weights)
+        try Qwen4ExpCheckpoint.mergeBlockInject(&weights)
         #expect(!weights.keys.contains { $0.contains("block_inject_weight") })
+    }
+
+    /// A block inject whose mix down is missing is reported, not left unmerged.
+    @Test func blockInjectMergeRejectsABlockInjectWithoutAMixDown() {
+        let missing = "model.layers.1.attn_hyper_connection.input_mix_weight_down.weight"
+        var weights = hyperConnectionWeights()
+        weights.removeValue(forKey: missing)
+        #expect(throws: Qwen4ExpCheckpointError.linearPartMissing(key: missing)) {
+            try Qwen4ExpCheckpoint.mergeBlockInject(&weights)
+        }
+    }
+
+    /// A quantized block inject that has its scales but no weight is reported, not left
+    /// unmerged.
+    @Test func blockInjectMergeRejectsABlockInjectWithoutItsWeight() {
+        let prefix = "model.layers.1.attn_hyper_connection.block_inject_weight"
+        var weights = hyperConnectionWeights()
+        weights.removeValue(forKey: "\(prefix).weight")
+        weights.removeValue(forKey: "\(prefix).biases")
+        #expect(throws: Qwen4ExpCheckpointError.linearPartMissing(key: "\(prefix).weight")) {
+            try Qwen4ExpCheckpoint.mergeBlockInject(&weights)
+        }
+    }
+
+    /// A quantized block inject whose mix down has no scales is reported.
+    @Test func blockInjectMergeRejectsAMixDownWithoutTheInjectScales() {
+        let missing = "model.layers.1.attn_hyper_connection.input_mix_weight_down.scales"
+        var weights = hyperConnectionWeights()
+        weights.removeValue(forKey: missing)
+        #expect(throws: Qwen4ExpCheckpointError.linearPartMissing(key: missing)) {
+            try Qwen4ExpCheckpoint.mergeBlockInject(&weights)
+        }
     }
 }

@@ -614,15 +614,6 @@ struct DeepSeekV4IndexerTests {
 
     // MARK: - The layers that hold an indexer
 
-    /// The published `config.json` of `mlx-community/DeepSeek-V4-Flash-4bit`.
-    ///
-    /// - Returns: The decoded configuration.
-    private static func publishedConfiguration() throws -> DeepSeekV4Configuration {
-        let url = try #require(
-            Bundle.module.url(forResource: "DeepSeek-V4-Flash-4bit-config", withExtension: "json"))
-        return try JSONDecoder().decode(DeepSeekV4Configuration.self, from: Data(contentsOf: url))
-    }
-
     /// The first layer of the published checkpoint that holds an indexer.
     private static let firstPublishedIndexerLayer = 2
 
@@ -633,7 +624,7 @@ struct DeepSeekV4IndexerTests {
     private static let publishedIndexerLayerCount = 21
 
     @Test func thePublishedCheckpointHoldsAnIndexerOnTheEvenLayersFromTwoUp() throws {
-        let configuration = try Self.publishedConfiguration()
+        let configuration = try DeepSeekV4PublishedConfiguration.model()
         let expected = stride(
             from: Self.firstPublishedIndexerLayer,
             through: Self.lastPublishedIndexerLayer,

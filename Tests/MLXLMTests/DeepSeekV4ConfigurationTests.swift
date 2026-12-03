@@ -315,16 +315,6 @@ final class DeepSeekV4ConfigurationTests: XCTestCase {
         }
         """
 
-    private func decodeFixture() throws -> DeepSeekV4Configuration {
-        let name = "DeepSeek-V4-Flash-4bit-config"
-        guard let url = Bundle.module.url(forResource: name, withExtension: "json") else {
-            XCTFail("Missing fixture: \(name).json")
-            throw CocoaError(.fileNoSuchFile)
-        }
-        return try JSONDecoder().decode(
-            DeepSeekV4Configuration.self, from: Data(contentsOf: url))
-    }
-
     private func decode(_ json: String) throws -> DeepSeekV4Configuration {
         try JSONDecoder().decode(DeepSeekV4Configuration.self, from: Data(json.utf8))
     }
@@ -351,13 +341,13 @@ final class DeepSeekV4ConfigurationTests: XCTestCase {
     }
 
     func testFixtureDecodesEveryKey() throws {
-        let config = try decodeFixture()
+        let config = try DeepSeekV4PublishedConfiguration.model()
 
         ExpectedValues.publishedFixture.assertMatches(config)
     }
 
     func testFixtureHashLayersStopAfterNumHashLayers() throws {
-        let config = try decodeFixture()
+        let config = try DeepSeekV4PublishedConfiguration.model()
 
         XCTAssertTrue(config.isHashLayer(0))
         XCTAssertTrue(config.isHashLayer(1))
@@ -366,7 +356,7 @@ final class DeepSeekV4ConfigurationTests: XCTestCase {
     }
 
     func testFixtureCompressorLayersFollowCompressRatios() throws {
-        let config = try decodeFixture()
+        let config = try DeepSeekV4PublishedConfiguration.model()
 
         XCTAssertFalse(config.hasCompressor(layer: Self.plainLayer))
         XCTAssertTrue(config.hasCompressor(layer: Self.indexedLayer))
@@ -375,7 +365,7 @@ final class DeepSeekV4ConfigurationTests: XCTestCase {
     }
 
     func testFixtureRopeThetaFollowsCompressRatios() throws {
-        let config = try decodeFixture()
+        let config = try DeepSeekV4PublishedConfiguration.model()
 
         XCTAssertEqual(config.ropeTheta(forLayer: Self.plainLayer), 10000.0)
         XCTAssertEqual(config.ropeTheta(forLayer: Self.indexedLayer), 160_000.0)

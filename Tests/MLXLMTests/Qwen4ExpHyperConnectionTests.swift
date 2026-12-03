@@ -19,7 +19,7 @@ private let float32Tolerance: Float = 1e-5
         combinesBlock: Bool, parameters: [String: Qwen4ExpGoldenTensor]
     ) throws -> Qwen4ExpGatedResidual {
         let residual = Qwen4ExpGatedResidual(
-            hiddenSize: 4, streamCount: 2, lowRank: 3, eps: 1e-6, combinesBlock: combinesBlock)
+            hiddenSize: 4, streamCount: 2, lowRank: 3, epsilon: 1e-6, combinesBlock: combinesBlock)
         try residual.loadGolden(parameters)
         return residual
     }
@@ -95,11 +95,11 @@ struct Qwen4ExpHyperConnectionInjectNormTests {
     private static func opPath(_ layer: Qwen4ExpDecoderLayer, _ hyper: MLXArray, ids: MLXArray)
         throws -> MLXArray
     {
-        var h = hyper
+        var streams = hyper
         if let ple = layer.ple {
-            h = h + ple(h, ids: ids, cache: nil, mask: nil)
+            streams = streams + ple(streams, ids: ids, cache: nil, mask: nil)
         }
-        let attention = layer.attnHyperConnection.mixedWithInject(h)
+        let attention = layer.attnHyperConnection.mixedWithInject(streams)
         let mixed: MLXArray
         if let linearAttn = layer.linearAttn {
             mixed = linearAttn(attention.mixed, mask: nil, cache: nil)
@@ -107,9 +107,9 @@ struct Qwen4ExpHyperConnectionInjectNormTests {
             let selfAttn = try #require(layer.selfAttn)
             mixed = selfAttn(attention.mixed, mask: .causal, cache: nil)
         }
-        h = Qwen4ExpGatedResidual.inject(mixed, into: h, scales: attention.inject)
-        let mlp = layer.mlpHyperConnection.mixedWithInject(h)
-        return Qwen4ExpGatedResidual.inject(layer.mlp(mlp.mixed), into: h, scales: mlp.inject)
+        streams = Qwen4ExpGatedResidual.inject(mixed, into: streams, scales: attention.inject)
+        let mlp = layer.mlpHyperConnection.mixedWithInject(streams)
+        return Qwen4ExpGatedResidual.inject(layer.mlp(mlp.mixed), into: streams, scales: mlp.inject)
     }
 
     /// The streams of the general path of `model` over `ids`, through the unfused ops.

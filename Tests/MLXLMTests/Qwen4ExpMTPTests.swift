@@ -24,14 +24,24 @@ private let verifySeed: UInt64 = 900
 /// The token the target gives after the accepted drafts of a commit.
 private let commitFinalToken: Int32 = 5
 
-/// The drafter state after the prefill of the reference prompt.
+/// The drafter state after the prefill of `promptTokens`, the reference prompt by default.
+///
+/// - Parameters:
+///   - drafter: the drafter.
+///   - target: the target whose embedding and head the drafter reads.
+///   - promptTokens: the prompt, `[1, T]`, or `nil` for the reference prompt.
+///   - targetHidden: the target's hidden streams of the prompt, or `nil` for the reference's.
+///   - firstBonus: the token after the prompt, or `nil` for the reference's.
 private func preparedState(
-    _ drafter: Qwen4ExpMTPDraftModel, target: Qwen4ExpMTPFixtureTarget
+    _ drafter: Qwen4ExpMTPDraftModel, target: Qwen4ExpMTPFixtureTarget,
+    promptTokens: MLXArray? = nil, targetHidden: MLXArray? = nil, firstBonus: MLXArray? = nil
 ) throws -> MTPDrafterState {
     var state = drafter.makeState(parameters: nil)
     drafter.prepareDrafterState(
-        target: target, promptTokens: Fixtures.prompt, targetHidden: try Fixtures.targetHidden(),
-        firstBonus: Fixtures.bonus, positionDeltas: nil, state: &state, sampler: ArgMaxSampler())
+        target: target, promptTokens: promptTokens ?? Fixtures.prompt,
+        targetHidden: try targetHidden ?? Fixtures.targetHidden(),
+        firstBonus: firstBonus ?? Fixtures.bonus, positionDeltas: nil, state: &state,
+        sampler: ArgMaxSampler())
     return state
 }
 
@@ -132,21 +142,24 @@ struct Qwen4ExpMTPRealLayoutTests {
     /// The safetensors dtype names of the real file, as MLX dtypes.
     private static let dtypes: [String: DType] = ["BF16": .bfloat16, "U32": .uint32]
 
+    /// The tensors of the real MTP file.
+    private static let mtpTensorCount = 54
+
     @Test("The 54 tensors of model-mtp-00001-of-00001.safetensors fill the drafter of its config")
     func realTensorsFillTheDrafter() throws {
-        let data = Data(Qwen4ExpMTPCheckpointLayout.configJSON.utf8)
+        let data = try Qwen4ExpMTPCheckpointLayout.configData()
         let configuration = try JSONDecoder().decode(Qwen4ExpConfiguration.self, from: data)
         let base = try JSONDecoder().decode(BaseConfiguration.self, from: data)
         let drafter = Qwen4ExpMTPDraftModel(configuration)
         // Lazy zeros: the shapes and dtypes decide the load, and nothing evaluates.
-        let weights = try Dictionary(
-            uniqueKeysWithValues: Qwen4ExpMTPCheckpointLayout.tensors.map { tensor in
+        let weights = Dictionary(
+            uniqueKeysWithValues: try Qwen4ExpMTPCheckpointLayout.tensors().map { tensor in
                 (
                     tensor.name,
                     MLXArray.zeros(tensor.shape, dtype: try #require(Self.dtypes[tensor.dtype]))
                 )
             })
-        #expect(weights.count == 54)
+        #expect(weights.count == Self.mtpTensorCount)
 
         let checkpoint = try drafter.prepareCheckpoint(
             ModelCheckpoint(weights: weights, perLayerQuantization: base.perLayerQuantization))
@@ -185,12 +198,9 @@ struct Qwen4ExpMTPLoadingTests {
         for shard in shards {
             try Data("not a safetensors file".utf8).write(to: directory.appending(component: shard))
         }
-        var weightMap = Dictionary(
+        let weightMap = Dictionary(
             uniqueKeysWithValues: mtpWeights.keys.map { ($0, Qwen4ExpMTPCheckpointLayout.fileName) }
-        )
-        for (index, key) in targetKeys.enumerated() {
-            weightMap[key] = shards[index % shards.count]
-        }
+                + targetKeys.enumerated().map { ($1, shards[$0 % shards.count]) })
         let index = try JSONSerialization.data(withJSONObject: ["weight_map": weightMap])
         try index.write(to: directory.appending(component: "model.safetensors.index.json"))
     }
@@ -357,15 +367,13 @@ struct Qwen4ExpMTPStateTests {
             acceptedCount: accepted, finalToken: MLXArray([commitFinalToken]),
             positionDeltas: nil, state: &committed, sampler: ArgMaxSampler())
 
-        var cold = drafter.makeState(parameters: nil)
-        drafter.prepareDrafterState(
-            target: target,
+        let cold = try preparedState(
+            drafter, target: target,
             promptTokens: concatenated(
                 [Fixtures.prompt, Fixtures.bonus.reshaped(1, 1), drafts[0..., ..<accepted]],
                 axis: 1),
             targetHidden: concatenated([hidden, verifyHidden], axis: 1),
-            firstBonus: MLXArray([commitFinalToken]), positionDeltas: nil, state: &cold,
-            sampler: ArgMaxSampler())
+            firstBonus: MLXArray([commitFinalToken]))
 
         #expect(committed.nextPosition == cold.nextPosition)
         let committedSeed = try #require(committed.seedHidden)

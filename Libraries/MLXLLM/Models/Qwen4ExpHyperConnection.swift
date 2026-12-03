@@ -42,9 +42,11 @@ public final class Qwen4ExpGatedResidual: Module {
     ///   - hiddenSize: `hidden_size`, the width of one stream.
     ///   - streamCount: `hc_count`.
     ///   - lowRank: `hc_lowrank`.
-    ///   - eps: `rms_norm_eps`.
+    ///   - epsilon: `rms_norm_eps`.
     ///   - combinesBlock: `use_combine`: true in the decoder layers, false in the final mixer.
-    public init(hiddenSize: Int, streamCount: Int, lowRank: Int, eps: Float, combinesBlock: Bool) {
+    public init(
+        hiddenSize: Int, streamCount: Int, lowRank: Int, epsilon: Float, combinesBlock: Bool
+    ) {
         self.hiddenSize = hiddenSize
         self.streamCount = streamCount
         self.lowRank = lowRank
@@ -52,7 +54,7 @@ public final class Qwen4ExpGatedResidual: Module {
         let width = hiddenSize * streamCount
         let downRows = lowRank + (combinesBlock ? streamCount : 0)
         _hcNorm.wrappedValue = Qwen4ExpGroupedRMSNorm(
-            dimensions: width, groupSize: hiddenSize, eps: eps)
+            dimensions: width, groupSize: hiddenSize, epsilon: epsilon)
         _inputMixWeightDown.wrappedValue = Linear(width, downRows, bias: false)
         _inputMixWeightUp.wrappedValue = Linear(lowRank, width, bias: false)
         super.init()
@@ -107,8 +109,10 @@ public final class Qwen4ExpGatedResidual: Module {
     public static func inject(_ block: MLXArray, into hyper: MLXArray, scales: MLXArray)
         -> MLXArray
     {
-        let scaled = block[.ellipsis, .newAxis, 0...] * scales[.ellipsis, .newAxis]
-        return hyper + scaled.reshaped(block.shape.dropLast() + [-1])
+        let scaled =
+            block.expandedDimensions(axis: Qwen4ExpHyperStreams.streamAxis)
+            * scales[.ellipsis, .newAxis]
+        return hyper + scaled.mergedStreams()
     }
 
     /// The gated mean of the normalized streams, from the mix rows of `down`.
@@ -116,7 +120,7 @@ public final class Qwen4ExpGatedResidual: Module {
         let low = silu(down[.ellipsis, ..<lowRank] / Float(streamCount))
         let weights = sigmoid(inputMixWeightUp(low))
         return (weights.splitStreams(streamCount) * normed.splitStreams(streamCount)).mean(
-            axis: -2)
+            axis: Qwen4ExpHyperStreams.streamAxis)
     }
 }
 
@@ -127,6 +131,10 @@ public final class Qwen4ExpGatedResidual: Module {
 /// ``HyperConnectionInjectNormKernel`` dispatch, so a layer runs no inject of its own before a
 /// norm.
 struct Qwen4ExpHyperStreams {
+    /// The axis of the streams after ``MLXArray/splitStreams(_:)``: the one before the hidden
+    /// axis.
+    static let streamAxis = -2
+
     /// The streams before the pending inject, `[B, S, streamCount * hiddenSize]`.
     private let hyper: MLXArray
 
@@ -188,7 +196,7 @@ extension Qwen4ExpGroupedRMSNorm {
     func normalizingInject(of block: MLXArray, into hyper: MLXArray, scales: MLXArray) -> (
         streams: MLXArray, normed: MLXArray
     ) {
-        if let kernel = HyperConnectionInjectNormKernel(streamWidth: groupSize, eps: eps),
+        if let kernel = HyperConnectionInjectNormKernel(streamWidth: groupSize, eps: epsilon),
             let fused = kernel(block: block, into: hyper, scales: scales, weight: weight)
         {
             return fused
@@ -206,5 +214,13 @@ extension MLXArray {
     /// - Returns: the array with one more axis.
     func splitStreams(_ streamCount: Int) -> MLXArray {
         reshaped(shape.dropLast() + [streamCount, -1])
+    }
+
+    /// Joins the stream axis and the hidden axis of `qwen4_exp` hyper-connection streams, the
+    /// inverse of ``splitStreams(_:)``.
+    ///
+    /// - Returns: the array with one axis less.
+    func mergedStreams() -> MLXArray {
+        reshaped(Array(shape[..<(ndim + Qwen4ExpHyperStreams.streamAxis)]) + [-1])
     }
 }

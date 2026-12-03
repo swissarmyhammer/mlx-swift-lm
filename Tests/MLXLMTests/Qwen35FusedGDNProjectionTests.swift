@@ -3,6 +3,7 @@
 import Foundation
 import MLX
 import MLXLMCommon
+import MLXLMTestSupport
 import MLXNN
 import XCTest
 
@@ -225,9 +226,8 @@ final class Qwen35FusedGDNProjectionTests: XCTestCase {
                     )
                 )
             }
-            try layer.update(
-                modules: ModuleChildren.unflattened(replacements.map { ($0.0, $0.1 as Module) }),
-                verify: [])
+            try layer.replaceChildren(
+                Dictionary(uniqueKeysWithValues: replacements.map { ($0.0, $0.1 as Module) }))
             let checkpoint = Dictionary(uniqueKeysWithValues: layer.parameters().flattened())
             let input = MLXRandom.normal([1, 1, 64]).asType(.bfloat16)
             layer.fusedInputProjectionEnabled = false

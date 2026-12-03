@@ -50,6 +50,30 @@ public enum TensorParallelShares {
         return contiguous(concatenated(parts, axis: split.axis))
     }
 
+    /// A new module made by `make`, with the weights of `whole`, which a test then splits into
+    /// the share of one process.
+    ///
+    /// - Parameters:
+    ///   - whole: The module whose weights the copy takes.
+    ///   - make: Makes a module of the configuration of `whole`.
+    /// - Returns: The copy.
+    public static func copy<M: Module>(of whole: M, _ make: () throws -> M) throws -> M {
+        let module = try make()
+        try module.update(parameters: whole.parameters(), verify: .all)
+        return module
+    }
+
+    /// The sum over the processes of the output of each step.
+    ///
+    /// - Parameter rankOutputs: The outputs of each process, one per step, in step order; at
+    ///   least one process.
+    /// - Returns: The summed output of each step.
+    public static func sumOfSteps(_ rankOutputs: [[MLXArray]]) -> [MLXArray] {
+        rankOutputs[0].indices.map { step in
+            rankOutputs.dropFirst().reduce(rankOutputs[0][step]) { $0 + $1[step] }
+        }
+    }
+
     /// The sum over every process of `groupSize` processes of the partial output of its share,
     /// which the all-sum of a group of `groupSize` processes computes.
     ///

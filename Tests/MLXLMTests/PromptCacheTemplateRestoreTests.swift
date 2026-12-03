@@ -232,17 +232,6 @@ struct PromptCacheTemplateRestoreTests {
         tensor([batchSize, headCount, tokenCount, headDim], seed: seed)
     }
 
-    /// Decodes the DeepSeek-V4 configuration that the test bundle holds.
-    ///
-    /// - Returns: The configuration.
-    fileprivate static func deepSeekConfiguration() throws -> DeepSeekV4Configuration {
-        let url = try #require(
-            Bundle.module.url(
-                forResource: "DeepSeek-V4-Flash-4bit-config", withExtension: "json"))
-        return try JSONDecoder().decode(
-            DeepSeekV4Configuration.self, from: Data(contentsOf: url))
-    }
-
     /// Makes the five state slots of one DeepSeek-V4 branch.
     ///
     /// - Parameter seed: The seed of the random key.
@@ -1251,11 +1240,11 @@ enum CacheKind: String, CaseIterable, CustomTestStringConvertible, Sendable {
             return CacheList(KVCacheSimple(), MambaCache())
         case .deepSeekWithIndexer:
             return DeepSeekV4Cache(
-                configuration: try Fixture.deepSeekConfiguration(),
+                configuration: try DeepSeekV4PublishedConfiguration.model(),
                 layer: Fixture.deepSeekIndexerLayer)
         case .deepSeekWithoutIndexer:
             return DeepSeekV4Cache(
-                configuration: try Fixture.deepSeekConfiguration(),
+                configuration: try DeepSeekV4PublishedConfiguration.model(),
                 layer: Fixture.deepSeekPlainLayer)
         case .miniMaxWithIndex, .miniMaxWithoutIndex:
             return MiniMaxM3KVCache()

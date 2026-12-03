@@ -337,7 +337,8 @@ extension Qwen4ExpModelInner {
         let carry = arguments[Argument.carry]
         // Each block output stays pending until the `hc_norm` after it injects it.
         var hyper = Qwen4ExpHyperStreams(
-            index == 0 ? tiled(embedTokens(carry), repetitions: [1, 1, streamCount]) : carry)
+            index == decodeSchedule.segments.indices.first
+                ? tiled(embedTokens(carry), repetitions: [1, 1, streamCount]) : carry)
         var position = Argument.firstSlot
         if let tail = segment.attentionPostLayer {
             hyper = layers[tail].attentionTail(
@@ -345,16 +346,11 @@ extension Qwen4ExpModelInner {
                 attention: arguments[Argument.attention], gate: arguments[Argument.gate])
             position = Argument.firstSlotAfterTail
         }
-        var slots: [MLXArray] = []
-        for layer in segment.linearLayers {
-            let count = decodeSchedule.slotCounts[layer]
-            let step = layers[layer].linearDecodeBody(
-                hyper, ids: ids, slots: Array(arguments[position ..< position + count]),
-                keepsSnapshots: verify != nil)
-            hyper = step.hyper
-            slots += step.slots + step.rollback
-            position += count
-        }
+        let linear = runLinearLayers(
+            segment.linearLayers, from: hyper, ids: ids, arguments: arguments,
+            firstSlot: position, keepsSnapshots: verify != nil)
+        hyper = linear.hyper
+        let slots = linear.slots
         guard let head = segment.attentionPreLayer, let ropeOffsets = arguments.last else {
             let (streams, normed) = hyper.normed(by: hyperConnectionMixer.hcNorm)
             return [streams] + slots + [hyperConnectionMixer.mixed(normed: normed)]
@@ -365,6 +361,36 @@ extension Qwen4ExpModelInner {
             inject, projections.queries, projections.gate, projections.keys,
             projections.values, projections.indexer,
         ]
+    }
+
+    /// The linear layers `layerIndices` over `hyper`, each reading its slots from `arguments`.
+    ///
+    /// - Parameters:
+    ///   - layerIndices: The linear layers, in order.
+    ///   - hyper: The streams before the first of them.
+    ///   - ids: The token ids of the step.
+    ///   - arguments: The flat argument list of the segment.
+    ///   - firstSlot: The position in `arguments` of the first slot of the first layer.
+    ///   - keepsSnapshots: Whether the step is a verify, which keeps its rollback arrays.
+    /// - Returns: The streams after the last of them, and the slots of each after the tokens,
+    ///   each followed by its rollback arrays.
+    private func runLinearLayers(
+        _ layerIndices: [Int], from hyper: Qwen4ExpHyperStreams, ids: MLXArray,
+        arguments: [MLXArray], firstSlot: Int, keepsSnapshots: Bool
+    ) -> (hyper: Qwen4ExpHyperStreams, slots: [MLXArray]) {
+        let result = layerIndices.reduce(
+            into: (hyper: hyper, slots: [MLXArray](), position: firstSlot)
+        ) { state, layer in
+            let count = decodeSchedule.slotCounts[layer]
+            let step = layers[layer].linearDecodeBody(
+                state.hyper, ids: ids,
+                slots: Array(arguments[state.position ..< state.position + count]),
+                keepsSnapshots: keepsSnapshots)
+            state.hyper = step.hyper
+            state.slots += step.slots + step.rollback
+            state.position += count
+        }
+        return (result.hyper, result.slots)
     }
 
     /// The compile state of segment `index`: the layers it runs with their fused projections,
@@ -378,16 +404,12 @@ extension Qwen4ExpModelInner {
         -> [Module]
     {
         let segments = decodeSchedule.segments
-        var modules: [Module] = segments[index].layerIndices.flatMap {
+        let layerModules: [Module] = segments[index].layerIndices.flatMap {
             [layers[$0] as Module] + layers[$0].fusedProjectionTraceState(of: trace)
         }
-        if index == segments.indices.first {
-            modules.append(embedTokens)
-        }
-        if index == segments.indices.last {
-            modules.append(hyperConnectionMixer)
-        }
-        return modules
+        let embedding: [Module] = index == segments.indices.first ? [embedTokens] : []
+        let mixer: [Module] = index == segments.indices.last ? [hyperConnectionMixer] : []
+        return layerModules + embedding + mixer
     }
 
     /// One step through a compiled schedule, or `nil` when the step takes the general path: a
@@ -431,8 +453,7 @@ extension Qwen4ExpModelInner {
         return decodeSchedule.run(
             ids, caches: caches, verify: verify,
             segment: { index, arguments in
-                guard let verify else { return compiledSegments(self, at: index, arguments) }
-                return compiledVerifySegments(self, key: verify, at: index, arguments)
+                runCompiledSegment(index, arguments, verify: verify)
             },
             attention: { layer, cache, projections in
                 guard let attention = layers[layer].selfAttn else {
@@ -440,6 +461,21 @@ extension Qwen4ExpModelInner {
                 }
                 return attention.attend(rotated: projections, mask: mask, cache: cache)
             })
+    }
+
+    /// Runs segment `index` through the compiled trace of a decode step, or of a verify of
+    /// `verify`.
+    ///
+    /// - Parameters:
+    ///   - index: The segment.
+    ///   - arguments: The flat argument list.
+    ///   - verify: The shape of a verify, or `nil` for a decode step.
+    /// - Returns: The flat output list.
+    private func runCompiledSegment(
+        _ index: Int, _ arguments: [MLXArray], verify: CompiledVerifyShape?
+    ) -> [MLXArray] {
+        guard let verify else { return compiledSegments(self, at: index, arguments) }
+        return compiledVerifySegments(self, key: verify, at: index, arguments)
     }
 
     /// The compiled segment traces of a decode step that have run.

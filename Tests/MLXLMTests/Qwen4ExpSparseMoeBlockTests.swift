@@ -64,6 +64,14 @@ struct Qwen4ExpSparseMoeBlockTests {
             .asType(.bfloat16)
     }
 
+    /// The routed sum, in the dtype of `x`, plus the shared expert under its sigmoid gate: the
+    /// output of the block from its routed experts.
+    private static func combine(
+        _ block: Qwen4ExpSparseMoeBlock, _ x: MLXArray, routed: MLXArray
+    ) -> MLXArray {
+        routed.asType(x.dtype) + sigmoid(block.sharedExpertGate(x)) * block.sharedExpert(x)
+    }
+
     /// The output of the reference formula.
     private static func reference(_ block: Qwen4ExpSparseMoeBlock, _ x: MLXArray) -> MLXArray {
         let logits = block.gate(x.asType(.float32))
@@ -71,8 +79,7 @@ struct Qwen4ExpSparseMoeBlockTests {
             .ellipsis, ..<block.topK]
         let weights = softmax(takeAlong(logits, indices, axis: -1), axis: -1, precise: true)
         let routed = (block.switchMLP(x, indices) * weights[.ellipsis, .newAxis]).sum(axis: -2)
-        return routed.asType(x.dtype)
-            + sigmoid(block.sharedExpertGate(x)) * block.sharedExpert(x)
+        return combine(block, x, routed: routed)
     }
 
     /// The output of the block for `x` with the experts of the chain router
@@ -87,8 +94,7 @@ struct Qwen4ExpSparseMoeBlockTests {
             x.reshaped(tokenCount, x.dim(-1)), chain.indices.reshaped(tokenCount, block.topK),
             weights: weights.reshaped(tokenCount, block.topK), fuseSortedReduction: true
         ).reshaped(x.shape)
-        return routed.asType(x.dtype)
-            + sigmoid(block.sharedExpertGate(x)) * block.sharedExpert(x)
+        return combine(block, x, routed: routed)
     }
 
     @Test("a prefill equals the reference formula", arguments: [1, prefillTokens])

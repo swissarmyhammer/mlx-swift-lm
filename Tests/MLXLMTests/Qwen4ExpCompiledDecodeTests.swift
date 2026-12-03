@@ -44,6 +44,25 @@ struct Qwen4ExpCompiledDecodeTests {
         return (outputs, cache)
     }
 
+    /// Expects the caches of a compiled decode to have the offsets of the caches of the general
+    /// path, and each of their states to be `same` as the general path's.
+    ///
+    /// - Parameters:
+    ///   - compiled: the caches after the compiled decode.
+    ///   - general: the caches after the general path.
+    ///   - same: whether a state of the compiled decode matches the state of the general path.
+    private static func expectCachesMatch(
+        _ compiled: [KVCache], _ general: [KVCache], same: (MLXArray, MLXArray) -> Bool
+    ) throws {
+        #expect(compiled.map(\.offset) == general.map(\.offset))
+        for (layer, (got, expected)) in zip(compiled, general).enumerated() {
+            try #require(got.state.count == expected.state.count, "layer \(layer)")
+            for (gotState, expectedState) in zip(got.state, expected.state) {
+                #expect(same(gotState, expectedState), "layer \(layer)")
+            }
+        }
+    }
+
     @Test("decode steps through the compiled schedule give the streams of the general path")
     func compiledStepsMatchTheGeneralPath() async throws {
         let model = try await Qwen4ExpTinyFixture.loadModel()
@@ -64,14 +83,8 @@ struct Qwen4ExpCompiledDecodeTests {
         let general = try Self.decode(model, compiled: false)
         let compiled = try Self.decode(model, compiled: true)
 
-        #expect(compiled.caches.map(\.offset) == general.caches.map(\.offset))
-        for (layer, (got, expected)) in zip(compiled.caches, general.caches).enumerated() {
-            try #require(got.state.count == expected.state.count, "layer \(layer)")
-            for (gotState, expectedState) in zip(got.state, expected.state) {
-                #expect(
-                    qwen4ExpMaxDifference(gotState, expectedState.asType(.float32))
-                        <= Self.tolerance, "layer \(layer)")
-            }
+        try Self.expectCachesMatch(compiled.caches, general.caches) {
+            qwen4ExpMaxDifference($0, $1.asType(.float32)) <= Self.tolerance
         }
     }
 
@@ -187,12 +200,8 @@ struct Qwen4ExpCompiledDecodeTests {
         let general = try Self.decode(model, compiled: false, steps: Self.longDecodeSteps)
         let compiled = try Self.decode(model, compiled: true, steps: Self.longDecodeSteps)
 
-        #expect(compiled.caches.map(\.offset) == general.caches.map(\.offset))
-        for (layer, (got, expected)) in zip(compiled.caches, general.caches).enumerated() {
-            try #require(got.state.count == expected.state.count, "layer \(layer)")
-            for (gotState, expectedState) in zip(got.state, expected.state) {
-                #expect(arrayEqual(gotState, expectedState).item(Bool.self), "layer \(layer)")
-            }
+        try Self.expectCachesMatch(compiled.caches, general.caches) {
+            arrayEqual($0, $1).item(Bool.self)
         }
     }
 

@@ -294,6 +294,9 @@ let package = Package(
                 .copy("Resources/Qwen4ExpTinyGoldens.safetensors"),
                 // The QSA attention goldens of the mlx-lm reference.
                 .process("Resources/Qwen4ExpAttentionReference.json"),
+                // The MTP file and config.json of the real 4-bit-mtp checkpoint, from their
+                // headers.
+                .copy("Resources/Qwen4ExpMTPLayout.json"),
             ]
         ),
         .macro(

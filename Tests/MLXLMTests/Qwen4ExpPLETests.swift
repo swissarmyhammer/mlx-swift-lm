@@ -8,15 +8,55 @@ import Testing
 @testable import MLXLLM
 @testable import MLXLMCommon
 
+/// The n-gram hash values of the real Qwen3.8-Flash-Next text config.
+private enum RealTextConfig {
+    /// `vocab_size`.
+    static let vocabularySize = 248_320
+    /// The first `eos_token_id`.
+    static let eosTokenId = 248_044
+    /// `ngram_size`.
+    static let ngramSize = 3
+    /// `heads_per_ngram`.
+    static let headsPerNgram = 8
+    /// `ple_embed_dim`.
+    static let pleEmbeddingDimensions = 2560
+    /// `ngram_vocab_size_base`.
+    static let ngramVocabularySizeBase = 20_000_000
+    /// `seed`.
+    static let seed = 1234
+}
+
 /// The n-gram hash parameters of the real Qwen3.8-Flash-Next text config.
-private let realNGramConfiguration = Qwen4ExpNGramConfiguration(
-    vocabularySize: 248_320, eosTokenId: 248_044, ngramSize: 3, headsPerNgram: 8,
-    embeddingDimensions: 2560, vocabularySizeBase: 20_000_000, seed: 1234)
+let realNGramConfiguration = Qwen4ExpNGramConfiguration(
+    vocabularySize: RealTextConfig.vocabularySize, eosTokenId: RealTextConfig.eosTokenId,
+    ngramSize: RealTextConfig.ngramSize, headsPerNgram: RealTextConfig.headsPerNgram,
+    embeddingDimensions: RealTextConfig.pleEmbeddingDimensions,
+    vocabularySizeBase: RealTextConfig.ngramVocabularySizeBase, seed: RealTextConfig.seed)
+
+/// The n-gram hash values of the tiny config that `Qwen4ExpGoldens` was made with.
+private enum TinyGoldenConfig {
+    /// `vocab_size`.
+    static let vocabularySize = 50
+    /// The first `eos_token_id`.
+    static let eosTokenId = 7
+    /// `ngram_size`.
+    static let ngramSize = 3
+    /// `heads_per_ngram`.
+    static let headsPerNgram = 2
+    /// `ple_embed_dim`.
+    static let pleEmbeddingDimensions = 8
+    /// `ngram_vocab_size_base`.
+    static let ngramVocabularySizeBase = 11
+    /// `seed`.
+    static let seed = 1234
+}
 
 /// The n-gram hash parameters of the tiny config that `Qwen4ExpGoldens` was made with.
 let tinyNGramConfiguration = Qwen4ExpNGramConfiguration(
-    vocabularySize: 50, eosTokenId: 7, ngramSize: 3, headsPerNgram: 2,
-    embeddingDimensions: 8, vocabularySizeBase: 11, seed: 1234)
+    vocabularySize: TinyGoldenConfig.vocabularySize, eosTokenId: TinyGoldenConfig.eosTokenId,
+    ngramSize: TinyGoldenConfig.ngramSize, headsPerNgram: TinyGoldenConfig.headsPerNgram,
+    embeddingDimensions: TinyGoldenConfig.pleEmbeddingDimensions,
+    vocabularySizeBase: TinyGoldenConfig.ngramVocabularySizeBase, seed: TinyGoldenConfig.seed)
 
 /// The PLE index of the tiny goldens: index 1 exercises the per-layer seed and the table offset.
 let tinyPLELayerIndex = 1
@@ -54,17 +94,20 @@ private let float32Tolerance: Float = 1e-5
         #expect(realLayer0.headOffsets == Qwen4ExpGoldens.realOffsets.ints)
     }
 
+    /// The rows of the first real PLE layer for `ids`, from the start of a sequence.
+    private func realRows(ids: MLXArray) -> MLXArray {
+        realLayer0.rows(history: realLayer0.history(ids: ids, context: nil))
+    }
+
     @Test func realRowsEqualTheReference() {
-        let ids = Qwen4ExpGoldens.realIds.int32Array
-        let rows = realLayer0.rows(history: realLayer0.history(ids: ids, context: nil))
+        let rows = realRows(ids: Qwen4ExpGoldens.realIds.int32Array)
         #expect(rows.asArray(Int64.self) == Qwen4ExpGoldens.realRows.values)
     }
 
     /// Ids past the vocabulary make the int64 products wrap and the XOR negative; the rows
     /// then follow the mx `%`, which keeps the sign of the divisor.
     @Test func wrappedRowsEqualTheReference() {
-        let ids = Qwen4ExpGoldens.overflowIds.int32Array
-        let rows = realLayer0.rows(history: realLayer0.history(ids: ids, context: nil))
+        let rows = realRows(ids: Qwen4ExpGoldens.overflowIds.int32Array)
         #expect(rows.asArray(Int64.self) == Qwen4ExpGoldens.overflowRows.values)
     }
 
@@ -83,6 +126,9 @@ private let float32Tolerance: Float = 1e-5
 
 /// The tiny `qwen4_exp` n-gram embedding equals the mlx-lm reference, with and without a cache.
 @Suite struct Qwen4ExpNGramEmbeddingTests {
+    /// The token ranges of the calls of the cached run, which split the n-gram context.
+    private static let cachedCallRanges = [0 ..< 2, 2 ..< 3, 3 ..< 6]
+
     private func makeEmbedding() throws -> Qwen4ExpNGramEmbedding {
         let embedding = Qwen4ExpNGramEmbedding(
             tinyNGramConfiguration, pleLayerIndex: tinyPLELayerIndex)
@@ -100,7 +146,7 @@ private let float32Tolerance: Float = 1e-5
         let embedding = try makeEmbedding()
         let ids = Qwen4ExpGoldens.embeddingIds.int32Array
         let cache = ArraysCache(size: Qwen4ExpPLECacheSlot.count)
-        let steps = [0 ..< 2, 2 ..< 3, 3 ..< 6].map { range in
+        let steps = Self.cachedCallRanges.map { range in
             embedding(ids[0..., range], cache: cache)
         }
         #expect(
@@ -113,7 +159,7 @@ private let float32Tolerance: Float = 1e-5
         let cache = ArraysCache(size: Qwen4ExpPLECacheSlot.count)
         _ = try makeEmbedding()(ids, cache: cache)
         let eos = MLXArray(Int32(tinyNGramConfiguration.eosTokenId))
-        let expected = ids[0..., (-(tinyNGramConfiguration.ngramSize - 1))...] ^ eos
+        let expected = ids[0..., (-tinyNGramConfiguration.contextLength)...] ^ eos
         let context = try #require(cache[Qwen4ExpPLECacheSlot.ngramContext])
         #expect(context.asArray(Int32.self) == expected.asArray(Int32.self))
     }
@@ -122,9 +168,20 @@ private let float32Tolerance: Float = 1e-5
 /// The tiny `qwen4_exp` PLE layer equals the mlx-lm reference, with and without a cache, and
 /// with right padding.
 @Suite struct Qwen4ExpPLELayerTests {
+    /// `hidden_size` of the tiny PLE goldens.
+    private static let hiddenSize = 4
+    /// `hc_count` of the tiny PLE goldens.
+    private static let streamCount = 2
+    /// `ple_conv_kernel_size` of the tiny PLE goldens.
+    private static let convKernelSize = 4
+    /// `rms_norm_eps` of the tiny PLE goldens.
+    private static let rmsNormEps: Float = 1e-6
+    /// The token ranges of the calls of the cached golden run (`pleCachedOutput`).
+    private static let cachedCallRanges = [0 ..< 3, 3 ..< 4, 4 ..< 6]
+
     private static let configuration = Qwen4ExpPLEConfiguration(
-        ngram: tinyNGramConfiguration, hiddenSize: 4, streamCount: 2, convKernelSize: 4,
-        rmsNormEps: 1e-6)
+        ngram: tinyNGramConfiguration, hiddenSize: hiddenSize, streamCount: streamCount,
+        convKernelSize: convKernelSize, rmsNormEps: rmsNormEps)
 
     private func makeLayer() throws -> Qwen4ExpPLELayer {
         let layer = Qwen4ExpPLELayer(Self.configuration, pleLayerIndex: tinyPLELayerIndex)
@@ -145,7 +202,7 @@ private let float32Tolerance: Float = 1e-5
         let hidden = Qwen4ExpGoldens.pleHidden.array
         let ids = Qwen4ExpGoldens.pleIds.int32Array
         let cache = ArraysCache(size: Qwen4ExpPLECacheSlot.count)
-        let steps = [0 ..< 3, 3 ..< 4, 4 ..< 6].map { range in
+        let steps = Self.cachedCallRanges.map { range in
             layer(hidden[0..., range], ids: ids[0..., range], cache: cache, mask: nil)
         }
         #expect(
@@ -189,16 +246,23 @@ private let float32Tolerance: Float = 1e-5
 @Suite struct Qwen4ExpGroupedRMSNormTests {
     @Test func eachGroupIsNormalizedOnItsOwn() throws {
         let groupSize = 4
-        let eps: Float = 1e-6
-        let norm = Qwen4ExpGroupedRMSNorm(dimensions: 2 * groupSize, groupSize: groupSize, eps: eps)
-        let weight = MLXArray(stride(from: Float(0.5), to: 4.5, by: 0.5))
+        let groupCount = 2
+        let rowCount = 2
+        let width = groupCount * groupSize
+        let epsilon: Float = 1e-6
+        // A weight that differs per channel, and inputs of both signs around `inputCenter`.
+        let weightStep: Float = 0.5
+        let inputCenter: Float = 5
+        let norm = Qwen4ExpGroupedRMSNorm(dimensions: width, groupSize: groupSize, epsilon: epsilon)
+        let weight = MLXArray((1 ... width).map { Float($0) * weightStep })
         try norm.update(
             parameters: ModuleParameters.unflattened(["weight": weight]), verify: [.all])
-        let x = MLXArray((0 ..< 16).map { Float($0) - 5 }, [2, 8])
-        let groups = x.reshaped(2, 2, groupSize)
+        let input = MLXArray(
+            (0 ..< rowCount * width).map { Float($0) - inputCenter }, [rowCount, width])
+        let groups = input.reshaped(rowCount, groupCount, groupSize)
         let expected =
-            (groups * rsqrt((groups * groups).mean(axis: -1, keepDims: true) + eps))
-            .reshaped(2, 8) * weight
-        #expect(qwen4ExpMaxDifference(norm(x), expected) < float32Tolerance)
+            (groups * rsqrt((groups * groups).mean(axis: -1, keepDims: true) + epsilon))
+            .reshaped(rowCount, width) * weight
+        #expect(qwen4ExpMaxDifference(norm(input), expected) < float32Tolerance)
     }
 }

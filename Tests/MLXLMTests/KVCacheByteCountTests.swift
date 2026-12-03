@@ -153,7 +153,8 @@ struct KVCacheByteCountTests {
             VarianceNormalizedKVCache(),
             TurboQuantKVCache(),
             DeepSeekV4Cache(
-                configuration: try deepSeekConfiguration(), layer: deepSeekIndexerLayer),
+                configuration: try DeepSeekV4PublishedConfiguration.model(),
+                layer: deepSeekIndexerLayer),
             MiniMaxM3KVCache(),
         ]
     }
@@ -267,17 +268,6 @@ struct KVCacheByteCountTests {
             cache.residentByteCount == Self.keysAndValues * Self.paddedBufferBytes(dtype: .float16))
     }
 
-    /// Decodes the DeepSeek-V4 configuration that the test bundle holds.
-    ///
-    /// - Returns: The configuration.
-    private static func deepSeekConfiguration() throws -> DeepSeekV4Configuration {
-        let url = try #require(
-            Bundle.module.url(
-                forResource: "DeepSeek-V4-Flash-4bit-config", withExtension: "json"))
-        return try JSONDecoder().decode(
-            DeepSeekV4Configuration.self, from: Data(contentsOf: url))
-    }
-
     /// Builds the five state slots of one DeepSeek-V4 branch from lazy arrays.
     ///
     /// - Returns: The chunks, the projected values, the projected gate logits,
@@ -291,7 +281,7 @@ struct KVCacheByteCountTests {
 
     @Test("DeepSeekV4Cache counts the window and both chunk branches")
     func deepSeekCacheCountsWindowAndBranches() throws {
-        let configuration = try Self.deepSeekConfiguration()
+        let configuration = try DeepSeekV4PublishedConfiguration.model()
         #expect(configuration.hasIndexer(layer: Self.deepSeekIndexerLayer))
         var cache: any KVCache = DeepSeekV4Cache(
             configuration: configuration, layer: Self.deepSeekIndexerLayer)

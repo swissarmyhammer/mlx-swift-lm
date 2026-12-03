@@ -127,14 +127,8 @@ struct DeepSeekV4QuantizationPlanTests {
     // MARK: - Helpers
 
     private func decodeFixturePlan() throws -> BaseConfiguration.PerLayerQuantization {
-        let name = "DeepSeek-V4-Flash-4bit-config"
-        let url = try #require(
-            Bundle.module.url(forResource: name, withExtension: "json"),
-            "Missing fixture: \(name).json")
-        let configuration = try JSONDecoder().decode(
-            BaseConfiguration.self, from: Data(contentsOf: url))
-        return try #require(
-            configuration.perLayerQuantization,
+        try #require(
+            try DeepSeekV4PublishedConfiguration.base().perLayerQuantization,
             "The fixture holds a quantization block, thus the plan decodes")
     }
 

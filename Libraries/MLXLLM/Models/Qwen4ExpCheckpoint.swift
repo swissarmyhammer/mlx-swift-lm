@@ -64,6 +64,10 @@ public enum Qwen4ExpCheckpointError: Error, Equatable, LocalizedError {
     /// tables shorter than the checkpoint's.
     case ngramShardMissing(key: String)
 
+    /// A linear layer that a merge concatenates lacks a part (weight, scales or biases) that
+    /// the other layers of the merge have, so the merge would leave tensors unmerged.
+    case linearPartMissing(key: String)
+
     /// A description that names the constant and both values, or the tensor.
     public var errorDescription: String? {
         switch self {
@@ -77,6 +81,8 @@ public enum Qwen4ExpCheckpointError: Error, Equatable, LocalizedError {
                 + "hash parameters"
         case .ngramShardMissing(let key):
             "\(key): an n-gram shard is missing, so the shard numbers have a gap"
+        case .linearPartMissing(let key):
+            "\(key): missing, but the other layers of its merge have this part"
         case .noPLELayer(let key):
             "\(key): an n-gram tensor of a layer that `ple_layer_ids` does not name"
         }
@@ -87,6 +93,9 @@ public enum Qwen4ExpCheckpointError: Error, Equatable, LocalizedError {
 public enum Qwen4ExpCheckpoint {
     /// The parts of a linear layer, quantized or not, that a merge concatenates.
     private static let linearParts = ["weight", "scales", "biases"]
+
+    /// The output-row axis of a linear weight, its scales and its biases.
+    private static let outputRowAxis = -2
 
     /// Splits a table stored as equal row shards into tables of `sizes` rows (`_split_rows`).
     ///
@@ -122,25 +131,43 @@ public enum Qwen4ExpCheckpoint {
     /// connection, after the mix rows, with its scales and biases when quantized.
     ///
     /// - Parameter weights: the checkpoint weights; the block-inject keys are removed.
-    public static func mergeBlockInject(_ weights: inout [String: MLXArray]) {
-        let suffix = "block_inject_weight.weight"
-        for key in Array(weights.keys) where key.hasSuffix(suffix) {
-            let prefix = key.dropLast(suffix.count)
+    /// - Throws: ``Qwen4ExpCheckpointError/linearPartMissing(key:)`` when a block inject has no
+    ///   mix down, or when one of the two has a part (weight, scales or biases) the other lacks.
+    public static func mergeBlockInject(_ weights: inout [String: MLXArray]) throws {
+        let blockInject = "block_inject_weight"
+        // Each block inject is found by any of its parts, so one without its weight is still
+        // merged or reported.
+        let prefixes = Set(
+            weights.keys.flatMap { key in
+                linearParts.compactMap { part -> String? in
+                    let suffix = "\(blockInject).\(part)"
+                    return key.hasSuffix(suffix) ? String(key.dropLast(suffix.count)) : nil
+                }
+            })
+        for prefix in prefixes.sorted() {
             let down = "\(prefix)input_mix_weight_down"
-            mergeLinears(&weights, parts: [down, "\(prefix)block_inject_weight"], target: down)
+            try mergeLinears(&weights, parts: [down, "\(prefix)\(blockInject)"], target: down)
         }
     }
 
     /// Concatenates the linear layers `parts` into `target` along the output axis, with their
     /// scales and biases when quantized (`_merge_linears`).
+    ///
+    /// A part (weight, scales or biases) that no layer has is skipped, as an unquantized layer
+    /// has no scales; a part that only some layers have is an error, which `_merge_linears`
+    /// would leave unmerged.
     private static func mergeLinears(
         _ weights: inout [String: MLXArray], parts: [String], target: String
-    ) {
+    ) throws {
         for name in linearParts {
             let keys = parts.map { "\($0).\(name)" }
-            guard keys.allSatisfy({ weights[$0] != nil }) else { continue }
+            let missing = keys.filter { weights[$0] == nil }
+            if missing.count == keys.count { continue }
+            if let key = missing.first {
+                throw Qwen4ExpCheckpointError.linearPartMissing(key: key)
+            }
             let arrays = keys.compactMap { weights.removeValue(forKey: $0) }
-            weights["\(target).\(name)"] = concatenated(arrays, axis: -2)
+            weights["\(target).\(name)"] = concatenated(arrays, axis: outputRowAxis)
         }
     }
 
