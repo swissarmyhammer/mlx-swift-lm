@@ -598,8 +598,10 @@ final class Qwen4ExpIndexer: Module {
                 picked: top .< completeBlocks.expandedDimensions(axis: Self.blockAxis),
                 completeBlocks: completeBlocks)
         }
+        // MLX builds the block numbers of this fallback: a Swift range of every block, built on
+        // the host, costs about 50 ns a block, 1.1 ms of each layer at 90k keys (^kzjzz19).
         let visible = broadcast(
-            MLXArray(Int32(0) ..< Int32(blockCount))
+            MLXArray.arange(blockCount, dtype: .int32)
                 .< completeBlocks.expandedDimensions(axis: Self.blockAxis),
             to: [batch, tokens, blockCount])
         let top = argPartition(
@@ -657,7 +659,7 @@ final class Qwen4ExpIndexer: Module {
         // past the buffer is never visible.
         let gathered = minimum(
             leftPadding.asType(.int32).reshaped(-1, 1)
-                + MLXArray(Int32(0) ..< Int32(blockCount * compressRatio)),
+                + MLXArray.arange(blockCount * compressRatio, dtype: .int32),
             MLXArray(Int32(keyCount - 1)))
         return normalizedBlocks(
             takeAlong(keys, gathered.expandedDimensions(axis: -1), axis: 1), firstBlock: 0)
