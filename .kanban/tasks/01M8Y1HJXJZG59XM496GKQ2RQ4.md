@@ -128,8 +128,24 @@ comments:
     - evidence: swift build --build-tests (complete; touched MetalBufferCensus.swift and rebuilt: zero warnings from our sources; only the SwiftPM "missing creator for mutated node" bundle notice). xcrun xctest on each bundle, all exit 0: MLXLMTests 1325 XCTest + 3212 Swift Testing, 0 failures; MLXGuidedGenerationTests 96 passed; MLXFoundationModelsTests 779 passed; CXGrammarTests 7 passed; MLXHuggingFaceMacrosTests 11 XCTest passed. 0 skipped. MLXLMTests reports 3 known issues from withKnownIssue in untouched tests (AttentionKernelToleranceTests aNearTieRejectsATokenOutsideTheTwoBest, a negative test; ToolTests MiniCPM5 CDATA close tag), not caused by this change.
     - next: review
   timestamp: 2026-12-03T16:18:47.342031+00:00
-position_column: doing
-position_ordinal: '80'
+- actor: claude-code
+  id: 01m8yb9gf7yrn2sq3k8r8y33d5
+  text: |-
+    ### review — clean
+    - evidence: review sha HEAD~1..HEAD (72a48050): 0 findings (confirmed 0, refuted 1, attempted 7, failed 0); 1 file reviewed, 2 .kanban files skipped (no validator matched). The one prior finding (MetalBufferCensus.swift no_unchecked_sendable) is checked.
+    - next: none; card moved to done
+  timestamp: 2026-12-03T16:20:08.807306+00:00
+- actor: claude-code
+  id: 01m8yb9s5qs59phz4kfsdbbndf
+  text: |-
+    ### finish iteration 2 — clean
+    - implement: changed — Tests/MLXLMTestSupport/MetalBufferCensus.swift (OSAllocatedUnfairLock, no @unchecked Sendable)
+    - test: green — all five bundles; MLXLMTests XCTest 1325/0, Swift Testing 3212 passed
+    - commit: 72a48050
+    - review: clean — 0 findings; card done
+  timestamp: 2026-12-03T16:20:17.719297+00:00
+position_column: done
+position_ordinal: ffffffc280
 title: qwen4_exp worker hits the Metal buffer-count limit (499000) after ~400 cluster agent calls on 1d684ccb
 ---
 The 2-Mac bench cluster24n (Qwen3.8-Flash-Next-4bit + own MTP + kvBits 8; fmcluster-worker on mlx-swift-lm 1d684ccb, mlx-swift 4256565, Cluster 556b866) lost its m5u1 worker at 2026-12-03 07:26:40 CST with:
