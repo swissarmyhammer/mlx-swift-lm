@@ -31,7 +31,6 @@
 
 import Foundation
 import MLX
-import MLXLMTestSupport
 import MLXNN
 import Testing
 
@@ -128,12 +127,8 @@ struct DeepSeekV4QuantizationPlanTests {
     // MARK: - Helpers
 
     private func decodeFixturePlan() throws -> BaseConfiguration.PerLayerQuantization {
-        let configuration = try JSONDecoder().decode(
-            BaseConfiguration.self,
-            from: TestResource.data(
-                named: "DeepSeek-V4-Flash-4bit-config", extension: "json", in: .module))
-        return try #require(
-            configuration.perLayerQuantization,
+        try #require(
+            try DeepSeekV4PublishedConfiguration.base().perLayerQuantization,
             "The fixture holds a quantization block, thus the plan decodes")
     }
 

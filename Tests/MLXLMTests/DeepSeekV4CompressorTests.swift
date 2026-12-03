@@ -24,7 +24,6 @@
 
 import Foundation
 import MLX
-import MLXLMTestSupport
 import MLXNN
 import Testing
 
@@ -464,18 +463,8 @@ struct DeepSeekV4CompressorTests {
     /// The last layer of the published checkpoint that holds a compressor.
     private static let lastPublishedCompressorLayer = 42
 
-    /// The published `config.json` of `mlx-community/DeepSeek-V4-Flash-4bit`.
-    ///
-    /// - Returns: The decoded configuration.
-    private static func publishedConfiguration() throws -> DeepSeekV4Configuration {
-        try JSONDecoder().decode(
-            DeepSeekV4Configuration.self,
-            from: TestResource.data(
-                named: "DeepSeek-V4-Flash-4bit-config", extension: "json", in: .module))
-    }
-
     @Test func theCompressedLayersAreTheCompressRopeThetaLayers() throws {
-        let configuration = try Self.publishedConfiguration()
+        let configuration = try DeepSeekV4PublishedConfiguration.model()
         #expect(configuration.numHiddenLayers == Self.publishedLayerCount)
         #expect(
             configuration.compressRopeTheta != configuration.ropeTheta,

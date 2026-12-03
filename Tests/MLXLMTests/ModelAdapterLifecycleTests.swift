@@ -9,13 +9,16 @@ import XCTest
 @testable import MLXLMCommon
 
 private final class AdapterLifecycleModel: Module, LanguageModel, KVCacheDimensionProvider {
+    /// The width of the identity projection of the fixture, and of its replacement.
+    static let projectionWidth = 2
+
     @ModuleInfo(key: "projection") var projection: Linear
 
     let kvHeads: [Int] = []
     private(set) var preparationCount = 0
 
     override init() {
-        _projection.wrappedValue = Linear(weight: MLXArray.eye(2))
+        _projection.wrappedValue = Linear(weight: MLXArray.eye(Self.projectionWidth))
         super.init()
     }
 
@@ -67,28 +70,40 @@ private struct ReplacingModelAdapter: ModelAdapter {
     }
 
     private func replaceProjection(in model: AdapterLifecycleModel) throws {
-        try model.replaceChildren(["projection": Linear(weight: MLXArray.eye(2))])
+        try model.replaceChildren([
+            "projection": Linear(weight: MLXArray.eye(AdapterLifecycleModel.projectionWidth))
+        ])
     }
 }
 
 final class ModelAdapterLifecycleTests: XCTestCase {
+    /// The preparations the model has run after each topology boundary: one per boundary.
+    private enum PreparationCount {
+        static let afterLoad = 1
+        static let afterFuse = 2
+        static let afterUnload = 3
+        static let insidePerform = 4
+        static let afterPerform = 5
+        static let afterFailedLoad = 1
+    }
+
     func testConvenienceOperationsPrepareExactlyOncePerTopologyBoundary() throws {
         let model = AdapterLifecycleModel()
         let adapter = ReplacingModelAdapter()
 
         try model.load(adapter: adapter)
-        XCTAssertEqual(model.preparationCount, 1)
+        XCTAssertEqual(model.preparationCount, PreparationCount.afterLoad)
 
         try model.fuse(with: adapter)
-        XCTAssertEqual(model.preparationCount, 2)
+        XCTAssertEqual(model.preparationCount, PreparationCount.afterFuse)
 
         model.unload(adapter: adapter)
-        XCTAssertEqual(model.preparationCount, 3)
+        XCTAssertEqual(model.preparationCount, PreparationCount.afterUnload)
 
         try model.perform(with: adapter) {
-            XCTAssertEqual(model.preparationCount, 4)
+            XCTAssertEqual(model.preparationCount, PreparationCount.insidePerform)
         }
-        XCTAssertEqual(model.preparationCount, 5)
+        XCTAssertEqual(model.preparationCount, PreparationCount.afterPerform)
     }
 
     func testThrowingAdapterStillPreparesPartiallyMutatedModel() {
@@ -96,6 +111,6 @@ final class ModelAdapterLifecycleTests: XCTestCase {
         let adapter = ReplacingModelAdapter(failWhileLoading: true)
 
         XCTAssertThrowsError(try model.load(adapter: adapter))
-        XCTAssertEqual(model.preparationCount, 1)
+        XCTAssertEqual(model.preparationCount, PreparationCount.afterFailedLoad)
     }
 }
