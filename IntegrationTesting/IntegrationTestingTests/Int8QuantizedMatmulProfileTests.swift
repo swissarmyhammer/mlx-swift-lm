@@ -122,8 +122,11 @@ struct Int8QuantizedMatmulProfileTests {
         String(format: "%.2e", value)
     }
 
-    /// The milliseconds that `body` takes.
-    private static func milliseconds(_ body: () throws -> Void) rethrows -> Double {
+    /// Runs `body` and measures it.
+    ///
+    /// - Parameter body: The work to time.
+    /// - Returns: The milliseconds that `body` took.
+    private static func measure(_ body: () throws -> Void) rethrows -> Double {
         let clock = ContinuousClock()
         let start = clock.now
         try body()
@@ -147,15 +150,17 @@ struct Int8QuantizedMatmulProfileTests {
             try setInt8(enabled)
             for _ in 0 ..< warmUps { try body() }
         }
-        var times: [[Double]] = [[], []]
-        for sample in 0 ..< samples {
+        let timed = try (0 ..< samples).flatMap { sample in
             let order = sample.isMultiple(of: 2) ? [0, 1] : [1, 0]
-            for index in order {
+            return try order.map { index in
                 try setInt8(settings[index])
-                times[index].append(try milliseconds(body))
+                return (setting: index, milliseconds: try measure(body))
             }
         }
-        let medians = times.map { $0.sorted()[$0.count / 2] }
+        let medians = settings.indices.map { index in
+            let times = timed.filter { $0.setting == index }.map(\.milliseconds).sorted()
+            return times[times.count / 2]
+        }
         return (medians[0], medians[1])
     }
 
@@ -264,12 +269,11 @@ struct Int8QuantizedMatmulProfileTests {
                 let x = MLXRandom.normal([rows, projection.inputs], key: MLXRandom.key(seed))
                     .asType(.bfloat16)
                 let exact = matmul(x.asType(.float32), reference.transposed())
-                var outputs: [MLXArray] = []
-                for enabled in settings {
+                let outputs = try settings.map { enabled in
                     try setInt8(enabled)
                     let output = product(x)
                     eval(exact, output)
-                    outputs.append(output)
+                    return output
                 }
                 let ran = !arrayEqual(outputs[0], outputs[1]).item(Bool.self)
                 let exactRMS = rms(exact)
@@ -457,17 +461,16 @@ struct Int8QuantizedMatmulProfileTests {
     private static func prefill(
         _ model: any LanguageModel, _ tokens: MLXArray, cache: [KVCache]
     ) -> MLXArray {
-        let count = tokens.dim(1)
-        var start = 0
-        while count - start > prefillStepSize {
+        // The last step holds the last 1 to `prefillStepSize` tokens.
+        let lastStart = (tokens.dim(1) - 1) / prefillStepSize * prefillStepSize
+        for start in stride(from: 0, to: lastStart, by: prefillStepSize) {
             _ = model(
                 LMInput.Text(tokens: tokens[0..., start ..< start + prefillStepSize]),
                 cache: cache, state: nil)
             eval(cache)
-            start += prefillStepSize
         }
         let logits = model.nextTokenLogits(
-            LMInput.Text(tokens: tokens[0..., start...]), cache: cache, state: nil
+            LMInput.Text(tokens: tokens[0..., lastStart...]), cache: cache, state: nil
         ).logits[0, -1].asType(.float32)
         eval(logits, cache)
         return logits
@@ -497,10 +500,9 @@ struct Int8QuantizedMatmulProfileTests {
             ) {
                 _ = prefill(model, prompt, cache: try model.newCache(parameters: nil))
             }
-            var logits: [MLXArray] = []
-            for enabled in settings {
+            let logits = try settings.map { enabled in
                 try setInt8(enabled)
-                logits.append(prefill(model, prompt, cache: try model.newCache(parameters: nil)))
+                return prefill(model, prompt, cache: try model.newCache(parameters: nil))
             }
             log(
                 "\(name) prefill \(promptTokens) tokens: on \(format(medians.on)) ms "
@@ -516,14 +518,13 @@ struct Int8QuantizedMatmulProfileTests {
             let tokens = MLXRandom.randInt(
                 low: 0, high: vocabularySize, [1, reusePrefixTokens + continuation],
                 key: MLXRandom.key(seed &+ UInt64(continuation)))
-            var results: [(cold: MLXArray, warm: MLXArray)] = []
-            for enabled in settings {
+            let results = try settings.map { enabled in
                 try setInt8(enabled)
                 let cold = prefill(model, tokens, cache: try model.newCache(parameters: nil))
                 let cache = try model.newCache(parameters: nil)
                 _ = prefill(model, tokens[0..., ..<reusePrefixTokens], cache: cache)
                 let warm = prefill(model, tokens[0..., reusePrefixTokens...], cache: cache)
-                results.append((cold, warm))
+                return (cold: cold, warm: warm)
             }
             log(
                 "\(name) reuse \(reusePrefixTokens)+\(continuation) tokens: "
