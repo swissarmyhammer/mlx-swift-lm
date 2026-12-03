@@ -2,6 +2,7 @@
 
 import MLX
 import MLXLMCommon
+import MLXLMTestSupport
 import MLXNN
 import XCTest
 
@@ -66,10 +67,7 @@ private struct ReplacingModelAdapter: ModelAdapter {
     }
 
     private func replaceProjection(in model: AdapterLifecycleModel) throws {
-        try model.update(
-            modules: ModuleChildren(values: [
-                "projection": .value(Linear(weight: MLXArray.eye(2)))
-            ]), verify: [])
+        try model.replaceChildren(["projection": Linear(weight: MLXArray.eye(2))])
     }
 }
 

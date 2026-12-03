@@ -56,15 +56,22 @@ extension Qwen4ExpCheckpoint {
     /// The output-row axis of a stacked expert weight `(E, out, in)`.
     private static let expertOutputAxis = -2
 
-    /// The rank of a conv1d weight.
-    private static let convWeightRank = 3
+    /// The channel axis of a conv1d weight, in the torch layout `(C, 1, K)` and in the mlx
+    /// layout `(C, K, 1)`.
+    private static let convChannelAxis = 0
 
     /// The axis of a torch conv1d weight `(C, 1, K)` that holds its one input channel per
     /// group, and of the mlx layout `(C, K, 1)` that holds the kernel.
     private static let convMiddleAxis = 1
 
+    /// The kernel axis of a torch conv1d weight `(C, 1, K)`.
+    private static let torchConvKernelAxis = 2
+
     /// The axes of a torch conv1d weight `(C, 1, K)` in the order of the mlx layout `(C, K, 1)`.
-    private static let torchToMLXConvAxes = [0, 2, 1]
+    private static let torchToMLXConvAxes = [convChannelAxis, torchConvKernelAxis, convMiddleAxis]
+
+    /// The rank of a conv1d weight.
+    private static let convWeightRank = torchToMLXConvAxes.count
 
     /// Whether a checkpoint stores the `1 + w` norms as `w`: HF (``hfWrapperPrefix``) and
     /// mlx-vlm (``vlmWrapperPrefix`` with `shards.K` n-gram names) do; other checkpoints already
@@ -247,18 +254,20 @@ extension Qwen4ExpCheckpoint {
     /// The per-layer quantization with the setting of each n-gram table moved from its shards
     /// to its per-head tables.
     ///
-    /// - Throws: ``Qwen4ExpCheckpointError/noPLELayer(key:)`` for the setting of the shards of a
+    /// - Throws: ``Qwen4ExpCheckpointError/noPLELayer(key:)`` for the setting of any shard of a
     ///   layer that has no PLE, which no table would take.
     private static func perHeadQuantization(
         _ plan: BaseConfiguration.PerLayerQuantization, hashers: [Int: Qwen4ExpNGramHasher]
     ) throws -> BaseConfiguration.PerLayerQuantization {
         var plan = plan
         let firstShard = "\(shardSeparator)0"
-        for key in Array(plan.perLayerQuantization.keys) where key.contains(shardSeparator) {
+        for key in plan.perLayerQuantization.keys.sorted() where key.contains(shardSeparator) {
+            // Every shard's setting names its layer, which must have a PLE; the setting of the
+            // first shard then goes to each per-head table, and the others are dropped.
+            let hasher = try hasher(of: key, in: hashers)
             guard let option = plan.perLayerQuantization.removeValue(forKey: key),
                 key.hasSuffix(firstShard)
             else { continue }
-            let hasher = try hasher(of: key, in: hashers)
             let tables = tablesPrefix(ofFirstShard: key, suffix: firstShard)
             for head in hasher.headVocabularySizes.indices {
                 plan.perLayerQuantization["\(tables)\(head)"] = option

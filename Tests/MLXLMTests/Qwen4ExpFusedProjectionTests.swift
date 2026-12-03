@@ -2,6 +2,7 @@
 
 import Foundation
 import MLX
+import MLXLMTestSupport
 import MLXNN
 import Testing
 
@@ -42,15 +43,6 @@ struct Qwen4ExpFusedProjectionTests {
         argMax(logits[0..., -1, 0...], axis: -1).reshaped(1, 1)
     }
 
-    /// Replaces the projection `key` of `module` with a plain projection of the shape of
-    /// `projection`.
-    private static func replaceProjection(in module: Module, key: String, of projection: Linear)
-        throws
-    {
-        let replacement = Linear(projection.shape.1, projection.shape.0, bias: false)
-        try module.update(modules: ModuleChildren.unflattened([key: replacement]), verify: [])
-    }
-
     /// Runs one compiled decode step after the golden prompt, so the compiled decode segments
     /// hold traces.
     private static func runCompiledDecodeStep(_ model: Qwen4ExpModel) throws {
@@ -67,7 +59,8 @@ struct Qwen4ExpFusedProjectionTests {
         -> Qwen3NextMLP
     {
         let sharedExpert = try #require(model.model.layers.first).mlp.sharedExpert
-        try replaceProjection(in: sharedExpert, key: "gate_proj", of: sharedExpert.gateProj)
+        try sharedExpert.replaceWithPlainProjection(
+            at: "gate_proj", shapedLike: sharedExpert.gateProj)
         return sharedExpert
     }
 
@@ -127,8 +120,8 @@ struct Qwen4ExpFusedProjectionTests {
         let model = try await Qwen4ExpTinyFixture.loadModel()
         let attention = try #require(model.model.layers.compactMap(\.selfAttn).first)
 
-        try Self.replaceProjection(
-            in: attention, key: "indexer.index_qk_proj", of: attention.indexer.indexQKProj)
+        try attention.replaceWithPlainProjection(
+            at: "indexer.index_qk_proj", shapedLike: attention.indexer.indexQKProj)
 
         #expect(!attention.hasFusedProjection)
     }

@@ -165,33 +165,6 @@ struct Qwen4ExpBlockShareSumTests {
         return outputs
     }
 
-    /// A new module of the tiny shard configuration, made by `make`, with the weights of
-    /// `whole`.
-    private static func copy<M: Module>(
-        _ whole: M, _ make: (Qwen4ExpTextConfiguration) -> M
-    ) throws -> M {
-        let module = make(try Qwen4ExpShardFixture.textConfiguration())
-        try module.update(parameters: whole.parameters(), verify: .all)
-        return module
-    }
-
-    /// Replaces the projection `key` of `module` with the input shard of `whole` that process
-    /// `rank` holds.
-    ///
-    /// - Parameters:
-    ///   - module: the module that owns the projection.
-    ///   - key: the key of the projection in `module`.
-    ///   - whole: the whole projection.
-    ///   - path: the path of the projection in a decoder layer, for the shard's error messages.
-    ///   - rank: the process.
-    private static func replaceWithInputShard(
-        of module: Module, key: String, whole: Linear, path: String, rank: Int
-    ) throws {
-        let shard = try TensorParallel.makeInputShard(
-            whole, at: path, rank: rank, groupSize: groupSize)
-        module.update(modules: ModuleChildren(values: [key: .value(shard)]))
-    }
-
     /// The gated delta net of process `rank`: the heads of the process, with the rows, the
     /// conv channels and the per-head parameters of its heads, and the input shard of the output
     /// projection.
@@ -199,14 +172,16 @@ struct Qwen4ExpBlockShareSumTests {
         of whole: Qwen4ExpGatedDeltaNet, rank: Int, plan: Qwen4ExpTensorParallelPlan
     ) throws -> Qwen4ExpGatedDeltaNet {
         let configuration = try Qwen4ExpShardFixture.textConfiguration()
-        let source = try copy(whole, Qwen4ExpGatedDeltaNet.init)
+        let source = try TensorParallelShares.copy(of: whole) {
+            Qwen4ExpGatedDeltaNet(configuration)
+        }
         let conv = TensorParallel.Split(axis: 0, segments: plan.gatedDeltaInputSegments)
         TensorParallelShares.keep(
             rank: rank, of: groupSize, in: source,
             plan.gatedDeltaSplits.merging(["conv1d": conv]) { $1 })
-        try replaceWithInputShard(
+        try TensorParallelShares.replaceWithInputShard(
             of: source, key: "out_proj", whole: whole.outProj, path: "linear_attn.out_proj",
-            rank: rank)
+            rank: rank, groupSize: groupSize)
 
         var shareConfiguration = configuration
         shareConfiguration.linearKeyHeads = plan.linearKeyHeads
@@ -214,13 +189,6 @@ struct Qwen4ExpBlockShareSumTests {
         let net = Qwen4ExpGatedDeltaNet(shareConfiguration)
         try net.update(parameters: source.parameters(), verify: .all)
         return net
-    }
-
-    /// The sum of the outputs of each step over the processes.
-    private static func sums(_ rankOutputs: [[MLXArray]]) -> [MLXArray] {
-        rankOutputs[0].indices.map { step in
-            rankOutputs.dropFirst().reduce(rankOutputs[0][step]) { $0 + $1[step] }
-        }
     }
 
     @Test("the gated delta head shares sum to the whole net through a prefill and a decode")
@@ -237,7 +205,9 @@ struct Qwen4ExpBlockShareSumTests {
         }
 
         let largest =
-            zip(Self.sums(rankOutputs), expected).map { maxAbsoluteDifference($0, $1) }
+            zip(TensorParallelShares.sumOfSteps(rankOutputs), expected).map {
+                maxAbsoluteDifference($0, $1)
+            }
             .max() ?? 0
         #expect(largest < Self.tolerance)
     }
@@ -247,12 +217,15 @@ struct Qwen4ExpBlockShareSumTests {
     private static func share(
         of whole: Qwen4ExpSparseMoeBlock, rank: Int
     ) throws -> Qwen4ExpSparseMoeBlock {
-        let block = try copy(whole, Qwen4ExpSparseMoeBlock.init)
+        let configuration = try Qwen4ExpShardFixture.textConfiguration()
+        let block = try TensorParallelShares.copy(of: whole) {
+            Qwen4ExpSparseMoeBlock(configuration)
+        }
         TensorParallelShares.keep(
             rank: rank, of: groupSize, in: block, Qwen4ExpTensorParallelPlan.expertBlockSplits)
-        try replaceWithInputShard(
+        try TensorParallelShares.replaceWithInputShard(
             of: block.sharedExpert, key: "down_proj", whole: whole.sharedExpert.downProj,
-            path: "mlp.shared_expert.down_proj", rank: rank)
+            path: "mlp.shared_expert.down_proj", rank: rank, groupSize: groupSize)
         return block
     }
 

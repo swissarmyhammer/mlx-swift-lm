@@ -41,26 +41,61 @@ struct Qwen4ExpSanitizeTests {
         Qwen4ExpModel(try Qwen4ExpTinyFixture.configuration())
     }
 
-    /// The prepared tiny checkpoint and the model it is for.
-    ///
-    /// - Parameter model: the model to prepare it for, or `nil` for ``tinyModel()``.
-    private static func prepared(model: Qwen4ExpModel? = nil) throws -> (
-        checkpoint: ModelCheckpoint, model: Qwen4ExpModel
-    ) {
-        let model = try model ?? tinyModel()
-        return (try model.prepareCheckpoint(Qwen4ExpTinyFixture.rawCheckpoint()), model)
+    /// The tiny checkpoint prepared for ``tinyModel()``, and that model.
+    private static func prepared() throws -> (checkpoint: ModelCheckpoint, model: Qwen4ExpModel) {
+        try prepared(model: tinyModel())
     }
 
-    /// Expects the preparation of `checkpoint` (the tiny checkpoint when `nil`) for `model`
-    /// (``tinyModel()`` when `nil`) to throw a ``Qwen4ExpCheckpointError``.
+    /// The tiny checkpoint prepared for `model`, and `model`.
+    private static func prepared(model: Qwen4ExpModel) throws -> (
+        checkpoint: ModelCheckpoint, model: Qwen4ExpModel
+    ) {
+        (try model.prepareCheckpoint(Qwen4ExpTinyFixture.rawCheckpoint()), model)
+    }
+
+    /// Expects the preparation of `checkpoint` for ``tinyModel()`` to throw the
+    /// ``Qwen4ExpCheckpointError`` that `isExpected` accepts.
     private static func expectPrepareThrows(
-        _ checkpoint: ModelCheckpoint? = nil, model: Qwen4ExpModel? = nil
+        _ checkpoint: ModelCheckpoint, _ isExpected: (Qwen4ExpCheckpointError) -> Bool
     ) throws {
-        let model = try model ?? tinyModel()
-        let checkpoint = try checkpoint ?? Qwen4ExpTinyFixture.rawCheckpoint()
-        #expect(throws: Qwen4ExpCheckpointError.self) {
+        try expectPrepareThrows(checkpoint, model: tinyModel(), isExpected)
+    }
+
+    /// Expects the preparation of the tiny checkpoint for `model` to throw the
+    /// ``Qwen4ExpCheckpointError`` that `isExpected` accepts.
+    private static func expectPrepareThrows(
+        model: Qwen4ExpModel, _ isExpected: (Qwen4ExpCheckpointError) -> Bool
+    ) throws {
+        try expectPrepareThrows(Qwen4ExpTinyFixture.rawCheckpoint(), model: model, isExpected)
+    }
+
+    /// Expects the preparation of `checkpoint` for `model` to throw the
+    /// ``Qwen4ExpCheckpointError`` that `isExpected` accepts, and no other error.
+    private static func expectPrepareThrows(
+        _ checkpoint: ModelCheckpoint, model: Qwen4ExpModel,
+        _ isExpected: (Qwen4ExpCheckpointError) -> Bool
+    ) {
+        let error = #expect(throws: Qwen4ExpCheckpointError.self) {
             try model.prepareCheckpoint(checkpoint)
         }
+        #expect(error.map(isExpected) == true, "unexpected error \(String(describing: error))")
+    }
+
+    /// The tiny checkpoint with the quantization setting of `shard` of the n-gram tables of PLE
+    /// layer 0 copied to the same shard of layer 1, which has no PLE.
+    ///
+    /// - Returns: the checkpoint and the name of the copied setting after the rename.
+    private static func shardQuantizationOfALayerWithoutAPLE(shard: Int) throws -> (
+        checkpoint: ModelCheckpoint, key: String
+    ) {
+        var raw = try Qwen4ExpTinyFixture.rawCheckpoint()
+        var plan = try #require(raw.perLayerQuantization)
+        let source = "\(Self.ngramTables).shards.\(shard)"
+        let option = try #require(plan.perLayerQuantization["language_model.\(source)"])
+        let target = source.replacingOccurrences(of: ".layers.0.", with: ".layers.1.")
+        plan.perLayerQuantization["language_model.\(target)"] = option
+        raw.perLayerQuantization = plan
+        return (raw, target)
     }
 
     @Test("the text model drops the mtp and vision tensors and the language_model prefix")
@@ -149,27 +184,36 @@ struct Qwen4ExpSanitizeTests {
             raw.weights[renamed] = raw.weights.removeValue(forKey: key)
         }
 
-        try Self.expectPrepareThrows(raw)
+        try Self.expectPrepareThrows(raw) {
+            guard case .ngramShardMissing(let key) = $0 else { return false }
+            return key.contains(".shards.\(last).")
+        }
     }
 
     @Test(
         "n-gram shards that split_ngram_parts does not state throw, as a split would misplace them")
     func rejectsAnotherShardCount() throws {
         try Self.expectPrepareThrows(
-            model: try Self.model(ngramShardCount: Self.tinyShardCount + 1))
+            model: try Self.model(ngramShardCount: Self.tinyShardCount + 1)
+        ) {
+            guard case .ngramShardLayoutMismatch = $0 else { return false }
+            return true
+        }
     }
 
     @Test("the quantization of n-gram shards of a layer without a PLE throws, as no table takes it")
     func rejectsTheShardQuantizationOfALayerWithoutAPLE() throws {
-        var raw = try Qwen4ExpTinyFixture.rawCheckpoint()
-        var plan = try #require(raw.perLayerQuantization)
-        let shard = "language_model.\(Self.ngramTables).shards.0"
-        let option = try #require(plan.perLayerQuantization[shard])
-        let layerWithoutPLE = shard.replacingOccurrences(of: ".layers.0.", with: ".layers.1.")
-        plan.perLayerQuantization[layerWithoutPLE] = option
-        raw.perLayerQuantization = plan
+        let (raw, key) = try Self.shardQuantizationOfALayerWithoutAPLE(shard: 0)
 
-        try Self.expectPrepareThrows(raw)
+        try Self.expectPrepareThrows(raw) { $0 == .noPLELayer(key: key) }
+    }
+
+    @Test("the quantization of a later n-gram shard of a layer without a PLE throws too")
+    func rejectsALaterShardQuantizationOfALayerWithoutAPLE() throws {
+        let (raw, key) = try Self.shardQuantizationOfALayerWithoutAPLE(
+            shard: Self.tinyShardCount - 1)
+
+        try Self.expectPrepareThrows(raw) { $0 == .noPLELayer(key: key) }
     }
 
     @Test("the per-head tables keep the quantization of the shards")
@@ -194,7 +238,10 @@ struct Qwen4ExpSanitizeTests {
         let key = "language_model.model.layers.0.ple.ple_embedding.layer_multipliers"
         raw.weights[key] = try #require(raw.weights[key]) + 2
 
-        try Self.expectPrepareThrows(raw)
+        try Self.expectPrepareThrows(raw) {
+            guard case .ngramConstantMismatch(let constant, _, _) = $0 else { return false }
+            return constant == .layerMultipliers
+        }
     }
 
     @Test("an mlx-vlm checkpoint with n-gram shards stores w for the 1 + w norms")
@@ -229,6 +276,20 @@ struct Qwen4ExpSanitizeTests {
         let sanitized = try model.sanitize(weights: [key: norm])
 
         #expect(arrayEqual(try #require(sanitized[key]), norm).item(Bool.self))
+    }
+
+    @Test("two stored names of one model tensor throw on the sanitize path, as on prepare")
+    func sanitizeRejectsTwoNamesOfOneTensor() throws {
+        let model = try Self.tinyModel()
+        let path = "layers.0.attn_hyper_connection.hc_norm.weight"
+        let norm = MLXArray.zeros([4])
+
+        #expect(throws: ModelCheckpoint.MappingError.self) {
+            try model.sanitize(
+                weights: [
+                    "model.language_model.\(path)": norm, "language_model.model.\(path)": norm,
+                ])
+        }
     }
 
     @Test("an HF checkpoint under model.language_model folds its norms")

@@ -19,9 +19,9 @@ private enum RealTextConfig {
     /// `heads_per_ngram`.
     static let headsPerNgram = 8
     /// `ple_embed_dim`.
-    static let pleEmbedDim = 2560
+    static let pleEmbeddingDimensions = 2560
     /// `ngram_vocab_size_base`.
-    static let ngramVocabSizeBase = 20_000_000
+    static let ngramVocabularySizeBase = 20_000_000
     /// `seed`.
     static let seed = 1234
 }
@@ -30,8 +30,8 @@ private enum RealTextConfig {
 let realNGramConfiguration = Qwen4ExpNGramConfiguration(
     vocabularySize: RealTextConfig.vocabularySize, eosTokenId: RealTextConfig.eosTokenId,
     ngramSize: RealTextConfig.ngramSize, headsPerNgram: RealTextConfig.headsPerNgram,
-    embeddingDimensions: RealTextConfig.pleEmbedDim,
-    vocabularySizeBase: RealTextConfig.ngramVocabSizeBase, seed: RealTextConfig.seed)
+    embeddingDimensions: RealTextConfig.pleEmbeddingDimensions,
+    vocabularySizeBase: RealTextConfig.ngramVocabularySizeBase, seed: RealTextConfig.seed)
 
 /// The n-gram hash values of the tiny config that `Qwen4ExpGoldens` was made with.
 private enum TinyGoldenConfig {
@@ -44,9 +44,9 @@ private enum TinyGoldenConfig {
     /// `heads_per_ngram`.
     static let headsPerNgram = 2
     /// `ple_embed_dim`.
-    static let pleEmbedDim = 8
+    static let pleEmbeddingDimensions = 8
     /// `ngram_vocab_size_base`.
-    static let ngramVocabSizeBase = 11
+    static let ngramVocabularySizeBase = 11
     /// `seed`.
     static let seed = 1234
 }
@@ -55,8 +55,8 @@ private enum TinyGoldenConfig {
 let tinyNGramConfiguration = Qwen4ExpNGramConfiguration(
     vocabularySize: TinyGoldenConfig.vocabularySize, eosTokenId: TinyGoldenConfig.eosTokenId,
     ngramSize: TinyGoldenConfig.ngramSize, headsPerNgram: TinyGoldenConfig.headsPerNgram,
-    embeddingDimensions: TinyGoldenConfig.pleEmbedDim,
-    vocabularySizeBase: TinyGoldenConfig.ngramVocabSizeBase, seed: TinyGoldenConfig.seed)
+    embeddingDimensions: TinyGoldenConfig.pleEmbeddingDimensions,
+    vocabularySizeBase: TinyGoldenConfig.ngramVocabularySizeBase, seed: TinyGoldenConfig.seed)
 
 /// The PLE index of the tiny goldens: index 1 exercises the per-layer seed and the table offset.
 let tinyPLELayerIndex = 1

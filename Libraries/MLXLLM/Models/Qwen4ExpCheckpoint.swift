@@ -134,11 +134,19 @@ public enum Qwen4ExpCheckpoint {
     /// - Throws: ``Qwen4ExpCheckpointError/linearPartMissing(key:)`` when a block inject has no
     ///   mix down, or when one of the two has a part (weight, scales or biases) the other lacks.
     public static func mergeBlockInject(_ weights: inout [String: MLXArray]) throws {
-        let suffix = "block_inject_weight.weight"
-        for key in Array(weights.keys).sorted() where key.hasSuffix(suffix) {
-            let prefix = key.dropLast(suffix.count)
+        let blockInject = "block_inject_weight"
+        // Each block inject is found by any of its parts, so one without its weight is still
+        // merged or reported.
+        let prefixes = Set(
+            weights.keys.flatMap { key in
+                linearParts.compactMap { part -> String? in
+                    let suffix = "\(blockInject).\(part)"
+                    return key.hasSuffix(suffix) ? String(key.dropLast(suffix.count)) : nil
+                }
+            })
+        for prefix in prefixes.sorted() {
             let down = "\(prefix)input_mix_weight_down"
-            try mergeLinears(&weights, parts: [down, "\(prefix)block_inject_weight"], target: down)
+            try mergeLinears(&weights, parts: [down, "\(prefix)\(blockInject)"], target: down)
         }
     }
 

@@ -660,14 +660,14 @@ enum Qwen4ExpNGramMath {
     /// The second splitmix64 mixing multiplier.
     static let mix2: UInt64 = 0x94D0_49BB_1331_11EB
 
-    /// The right shift before the first splitmix64 mixing multiply.
-    static let shift1: UInt64 = 30
+    /// The xor-shift of splitmix64 before its multiply by ``mix1`` (the reference's `>> 30`).
+    static let xorShiftBeforeFirstMultiply: UInt64 = 30
 
-    /// The right shift before the second splitmix64 mixing multiply.
-    static let shift2: UInt64 = 27
+    /// The xor-shift of splitmix64 before its multiply by ``mix2`` (the reference's `>> 27`).
+    static let xorShiftBeforeSecondMultiply: UInt64 = 27
 
-    /// The right shift of the last splitmix64 mixing step.
-    static let shift3: UInt64 = 31
+    /// The xor-shift that ends splitmix64 (the reference's `>> 31`).
+    static let finalXorShift: UInt64 = 31
 
     /// The seed of PLE layer `i` is `seed + layerSeedStride * i` (`_PRIME_1`).
     static let layerSeedStride = 10007
@@ -690,9 +690,9 @@ enum Qwen4ExpNGramMath {
     /// splitmix64, with the 64-bit wraparound of the reference's `& _MASK64`.
     static func splitmix64(_ value: UInt64) -> UInt64 {
         var mixed = value &+ gamma
-        mixed = (mixed ^ (mixed >> shift1)) &* mix1
-        mixed = (mixed ^ (mixed >> shift2)) &* mix2
-        return mixed ^ (mixed >> shift3)
+        mixed = (mixed ^ (mixed >> xorShiftBeforeFirstMultiply)) &* mix1
+        mixed = (mixed ^ (mixed >> xorShiftBeforeSecondMultiply)) &* mix2
+        return mixed ^ (mixed >> finalXorShift)
     }
 
     /// Odd hash multipliers, small enough that `token * multiplier` fits in int64

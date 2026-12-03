@@ -21,6 +21,9 @@ enum Qwen4ExpMTPCheckpointLayout {
     /// The resource that holds the layout.
     private static let resourceName = "Qwen4ExpMTPLayout"
 
+    /// The extension of the resource.
+    private static let resourceExtension = "json"
+
     /// The parts of the resource that a test reads, other than the config.
     private struct Layout: Decodable {
         let fileName: String
@@ -29,7 +32,9 @@ enum Qwen4ExpMTPCheckpointLayout {
 
     /// The bytes of the resource.
     private static func resourceData() throws -> Data {
-        guard let url = Bundle.module.url(forResource: resourceName, withExtension: "json") else {
+        guard
+            let url = Bundle.module.url(forResource: resourceName, withExtension: resourceExtension)
+        else {
             throw CocoaError(.fileNoSuchFile)
         }
         return try Data(contentsOf: url)
