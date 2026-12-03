@@ -94,6 +94,40 @@ comments:
     - note: MLXLMTests reports "3 known issues" from pre-existing `withKnownIssue` blocks in untouched files (AttentionKernelToleranceTests aNearTieRejectsATokenOutsideTheTwoBest; MiniCPM5ToolCallParserTests keeps a function close tag inside CDATA); the run passes.
     - next: review/commit
   timestamp: 2026-12-03T15:43:21.637157+00:00
+- actor: claude-code
+  id: 01m8y9bwjzrw1r8ehqs9x66xe3
+  text: |-
+    ### review — findings
+    - evidence: review sha HEAD~1..HEAD (f091c693); 1 finding (1 confirmed, 1 refuted) — Tests/MLXLMTestSupport/MetalBufferCensus.swift:102 code-hygiene/disallowed-constructs-swift no_unchecked_sendable
+    - next: resolve the unchecked item in the 2026-12-03 09:44 Review Findings section, then re-review
+  timestamp: 2026-12-03T15:46:29.599312+00:00
+- actor: claude-code
+  id: 01m8y9c72ms7q8mqf5hdenyqry
+  text: |-
+    ### finish iteration 1 — findings
+    - implement: changed — 6 files (KVCache.swift, CacheList.swift, Qwen4ExpAttention.swift, MetalBufferCensus.swift, Qwen4ExpClusterBufferGrowthTests.swift, Qwen4ExpTinyFixture.swift)
+    - test: green — all five bundles; MLXLMTests XCTest 1325/0, Swift Testing 3212 passed
+    - commit: f091c693
+    - review: findings — Tests/MLXLMTestSupport/MetalBufferCensus.swift:102
+  timestamp: 2026-12-03T15:46:40.340661+00:00
+- actor: claude-code
+  id: 01m8y9grenr1xnrapedkzh838a
+  text: 'Resolved the no_unchecked_sendable finding in Tests/MLXLMTestSupport/MetalBufferCensus.swift: LockedCounter (the only @unchecked Sendable in the file) is now a checked `final class LockedCounter: Sendable` whose only stored property is `let count = OSAllocatedUnfairLock(initialState: 0)` (`import os`). This follows the pattern already in the repo (SampleTests.CallCounter, GenerationBufferPoolClearingTests). `Mutex` (Synchronization) was not used: it needs macOS 15, and the package floor is macOS 14 / iOS 17. No disable comment was needed. The census does the same thing as before: +1 when a buffer is made, -1 in Tracker.deinit, and reads are under the lock. Fail-proof check: a temporary XCTFail probe in testModelSteps... showed that the census reads 294 live buffers (not 0). The probe was reverted.'
+  timestamp: 2026-12-03T15:49:09.205629+00:00
+- actor: claude-code
+  id: 01m8y9gtpfgmw3vkeqhvaye4e8
+  text: |-
+    ### implement — changed
+    - evidence: 1 file — Tests/MLXLMTestSupport/MetalBufferCensus.swift (swift-format applied); `swift build --build-tests` Build complete, zero compiler warnings (only the known SwiftPM note "missing creator for mutated node ... mlx-swift_Cmlx.bundle"); `xcrun xctest -XCTest MLXLMTests.Qwen4ExpClusterBufferGrowthTests .build/out/Products/Debug/MLXLMTests.xctest`: 4 tests, 0 failures; no @unchecked Sendable left in the file
+    - next: review
+  timestamp: 2026-12-03T15:49:11.503188+00:00
+- actor: claude-code
+  id: 01m8yb70xehy7dwnj8fd0n34a9
+  text: |-
+    ### test — green
+    - evidence: swift build --build-tests (complete; touched MetalBufferCensus.swift and rebuilt: zero warnings from our sources; only the SwiftPM "missing creator for mutated node" bundle notice). xcrun xctest on each bundle, all exit 0: MLXLMTests 1325 XCTest + 3212 Swift Testing, 0 failures; MLXGuidedGenerationTests 96 passed; MLXFoundationModelsTests 779 passed; CXGrammarTests 7 passed; MLXHuggingFaceMacrosTests 11 XCTest passed. 0 skipped. MLXLMTests reports 3 known issues from withKnownIssue in untouched tests (AttentionKernelToleranceTests aNearTieRejectsATokenOutsideTheTwoBest, a negative test; ToolTests MiniCPM5 CDATA close tag), not caused by this change.
+    - next: review
+  timestamp: 2026-12-03T16:18:47.342031+00:00
 position_column: doing
 position_ordinal: '80'
 title: qwen4_exp worker hits the Metal buffer-count limit (499000) after ~400 cluster agent calls on 1d684ccb
@@ -110,3 +144,13 @@ MLX/ErrorHandler.swift:345: Fatal error: [metal::malloc] Resource limit (499000)
 Repro: one worker process, a few hundred MTP+KV8 generation calls with prompt-cache reuse at 50-60k. Log the MLX active buffer count every call and find what grows.
 Done when: the fix is test-first, a long-run test shows a flat buffer count, and it is on stable.
 Evidence: FoundationModelsACPAgent bench/run.cluster24n.log and bench/preds.cluster24n.telemetry.jsonl. #bug
+
+## Review Findings (2026-12-03 09:44)
+
+> Scope: `review sha HEAD~1..HEAD` — reviewed the diffs only — lines this change added or modified. 6 file(s) reviewed, 2 not reviewed.
+
+> 2 file(s) not reviewed — no validator matched:
+> - `.kanban/tasks/01M8Y1HJXJZG59XM496GKQ2RQ4.jsonl` — no validator matches this file
+> - `.kanban/tasks/01M8Y1HJXJZG59XM496GKQ2RQ4.md` — no validator matches this file
+
+- [x] `Tests/MLXLMTestSupport/MetalBufferCensus.swift:102` `code-hygiene/disallowed-constructs-swift` — no_unchecked_sendable: Instead of @unchecked Sendable, write a plain Sendable conformance or a @preconcurrency import. If the type really must be @unchecked Sendable, write // swiftlint:disable:next no_unchecked_sendable above it with the synchronization invariant that makes the type thread-safe.

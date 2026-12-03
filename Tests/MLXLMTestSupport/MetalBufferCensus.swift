@@ -3,6 +3,7 @@
 import Foundation
 import Metal
 import ObjectiveC
+import os
 
 /// The count of the Metal buffers alive in the process: the buffers MLX holds for its arrays and
 /// those its allocator keeps in its buffer cache.
@@ -99,19 +100,16 @@ public enum MetalBufferCensus {
     }
 
     /// An integer under a lock.
-    private final class LockedCounter: @unchecked Sendable {
-        /// Guards ``count``.
-        private let lock = NSLock()
-
-        /// The integer.
-        private var count = 0
+    private final class LockedCounter: Sendable {
+        /// The integer, guarded by its lock.
+        private let count = OSAllocatedUnfairLock(initialState: 0)
 
         /// The integer, read under the lock.
-        var value: Int { lock.withLock { count } }
+        var value: Int { count.withLock { $0 } }
 
         /// Adds `delta` to the integer under the lock.
         func add(_ delta: Int) {
-            lock.withLock { count += delta }
+            count.withLock { $0 += delta }
         }
     }
 }
