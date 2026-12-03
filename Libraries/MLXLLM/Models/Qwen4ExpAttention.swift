@@ -169,7 +169,8 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache, PromptCacheR
     private var storage = KVCacheSimple()
 
     /// The pooled key blocks, shape `[batch, 1, blocks, headDim]`, beside a placeholder for the
-    /// values.
+    /// values. The indexer keeps them in float32, the dtype it scores them in, so that a step
+    /// does not convert every block again.
     private var blockStorage = KVCacheSimple()
 
     /// The keys of one pooled block, from the first append of blocks on.
@@ -731,12 +732,21 @@ final class Qwen4ExpIndexer: Module {
         let queryPositions = positions.firstPositions + MLXArray(Int32(0) ..< Int32(tokens))
         let completeBlocks = floorDivide(
             maximum(queryPositions + 1, 0), MLXArray(Int32(compressRatio)))
+        let topCount = min(blockTopK, blockCount)
+        if Qwen4ExpBlockTopKKernel.canRun(k: topCount, blocks: blockCount) {
+            // The blocks of the stable partition below, in its order, in one dispatch.
+            let top = Qwen4ExpBlockTopKKernel.topBlocks(
+                scores: scores, completeBlocks: broadcast(completeBlocks, to: [batch, tokens]),
+                k: topCount)
+            return ChunkSelection(
+                top: top,
+                picked: top .< completeBlocks.expandedDimensions(axis: Self.blockAxis),
+                completeBlocks: completeBlocks)
+        }
         let visible = broadcast(
             MLXArray(Int32(0) ..< Int32(blockCount))
                 .< completeBlocks.expandedDimensions(axis: Self.blockAxis),
             to: [batch, tokens, blockCount])
-
-        let topCount = min(blockTopK, blockCount)
         let top = argPartition(
             -which(visible, scores, MLXArray(-Float.infinity)), kth: topCount - 1,
             axis: Self.blockAxis
@@ -754,7 +764,8 @@ final class Qwen4ExpIndexer: Module {
     ///   - keys: Every key of the cache, shape `[batch, keys, headDim]`.
     ///   - cache: The indexer cache, which holds `keys`.
     ///   - positions: The positions of the call.
-    /// - Returns: The pooled blocks, shape `[batch, blocks, headDim]`.
+    /// - Returns: The pooled blocks, shape `[batch, blocks, headDim]`, in float32 when the cache
+    ///   keeps them.
     private func cachedBlocks(
         _ keys: MLXArray, cache: Qwen4ExpIndexerKeyCache, positions: Qwen4ExpPositions
     ) -> MLXArray {
@@ -765,8 +776,11 @@ final class Qwen4ExpIndexer: Module {
         if cachedCount == blockCount, let blocks = cache.blocks {
             return blocks
         }
+        // Float32 holds each pooled value exactly, and the scores read the blocks in float32,
+        // so the cache keeps them in float32 and a step converts none of them.
         return cache.appendBlocks(
-            pooledBlocks(keys, blocks: cachedCount ..< blockCount), tokensPerBlock: compressRatio)
+            pooledBlocks(keys, blocks: cachedCount ..< blockCount).asType(.float32),
+            tokensPerBlock: compressRatio)
     }
 
     /// The mean of each block of ``compressRatio`` keys after a row's padding, normalized and
