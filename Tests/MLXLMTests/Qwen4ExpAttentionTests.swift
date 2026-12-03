@@ -4,6 +4,7 @@ import Foundation
 import MLX
 import MLXNN
 import XCTest
+import os
 
 @testable import MLXLLM
 @testable import MLXLMCommon
@@ -441,12 +442,12 @@ final class Qwen4ExpAttentionTests: XCTestCase {
 }
 
 /// The levels of the messages that loggers of one label wrote.
-private final class Qwen4ExpLogRecorder: @unchecked Sendable {
+private final class Qwen4ExpLogRecorder: Sendable {
     /// The label whose messages the recorder keeps.
     let label: String
 
-    private let lock = NSLock()
-    private var recorded: [LogLevel] = []
+    /// The recorded levels, in order, behind a lock.
+    private let recorded = OSAllocatedUnfairLock(initialState: [LogLevel]())
 
     init(label: String) {
         self.label = label
@@ -454,12 +455,12 @@ private final class Qwen4ExpLogRecorder: @unchecked Sendable {
 
     /// The levels of the recorded messages, in order.
     var levels: [LogLevel] {
-        lock.withLock { recorded }
+        recorded.withLock { $0 }
     }
 
     /// Records one message of `level`.
     func record(_ level: LogLevel) {
-        lock.withLock { recorded.append(level) }
+        recorded.withLock { $0.append(level) }
     }
 }
 
