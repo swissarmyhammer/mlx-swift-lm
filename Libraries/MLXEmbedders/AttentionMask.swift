@@ -36,7 +36,7 @@ func createBidirectionalAttentionMask(
     if let halfWindow, halfWindow < length - 1 {
         // Band |i - j| <= halfWindow. A window covering the whole sequence
         // skips this branch, which also keeps Int.max away from Int32.
-        let positions = MLXArray(0 ..< length)
+        let positions = MLXArray.arange(length, dtype: .int32)
         let distance = abs(positions[0..., .newAxis] - positions[.newAxis, 0...])
         mask = distance .<= MLXArray(Int32(halfWindow))
     } else {

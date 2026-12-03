@@ -655,8 +655,8 @@ package func applyAttentionMask(
     switch mask {
     case .causal:
         let (qL, kL) = (scores.dim(rowAxisFromEnd), scores.dim(-1))
-        let qIndices = MLXArray(0 ..< qL) + MLXArray(kL - qL)
-        let kIndices = MLXArray(0 ..< kL)
+        let qIndices = MLXArray.arange(qL, dtype: .int32) + MLXArray(kL - qL)
+        let kIndices = MLXArray.arange(kL, dtype: .int32)
         let causalMask = greaterEqual(
             expandedDimensions(qIndices, axis: -1),
             expandedDimensions(kIndices, axis: rowAxisFromEnd))

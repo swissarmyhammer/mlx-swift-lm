@@ -760,7 +760,7 @@ enum EmbeddingGemma2Span {
             // Row `b` of `indices` gathers block `b`'s keys from the sequence padded with
             // `radius` positions on both sides.
             let indices =
-                (MLXArray(0 ..< blocks).reshaped(blocks, 1) * radius
+                (MLXArray.arange(blocks, dtype: .int32).reshaped(blocks, 1) * radius
                 + MLXArray(0 ..< span).reshaped(1, span)).flattened()
             let tail = blocks * radius - length
             let context = IntOrPair((radius, radius + tail))
@@ -811,8 +811,8 @@ enum EmbeddingGemma2Masks {
 
     /// Keys within `radius` of the query, both endpoints included.
     static func slidingWindowPattern(seqLen: Int, radius: Int) -> MLXArray {
-        let rows = MLXArray(0 ..< seqLen).reshaped(seqLen, 1)
-        let columns = MLXArray(0 ..< seqLen).reshaped(1, seqLen)
+        let rows = MLXArray.arange(seqLen, dtype: .int32).reshaped(seqLen, 1)
+        let columns = MLXArray.arange(seqLen, dtype: .int32).reshaped(1, seqLen)
         return (abs(rows - columns) .<= MLXArray(Int32(radius))).reshaped(1, 1, seqLen, seqLen)
     }
 
@@ -824,8 +824,8 @@ enum EmbeddingGemma2Masks {
         guard let paddingMask else { return pattern }
         let validKeys = paddingMask.asType(.bool).reshaped(batch, 1, 1, seqLen)
         let diagonal =
-            (MLXArray(0 ..< seqLen).reshaped(seqLen, 1)
-            .== MLXArray(0 ..< seqLen).reshaped(1, seqLen))
+            (MLXArray.arange(seqLen, dtype: .int32).reshaped(seqLen, 1)
+            .== MLXArray.arange(seqLen, dtype: .int32).reshaped(1, seqLen))
             .reshaped(1, 1, seqLen, seqLen)
         return (pattern .&& validKeys) .|| diagonal
     }
