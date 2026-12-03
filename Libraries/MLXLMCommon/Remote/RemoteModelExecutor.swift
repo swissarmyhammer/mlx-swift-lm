@@ -309,44 +309,41 @@ public final class RemoteModelExecutor {
     }
 
     /// Runs `tokens` into the caches of `id`, as a local generation runs them, and hands them
-    /// to the drafter state of rank 0.
+    /// to the drafter state of rank 0. The forward first releases the snapshot slots of a
+    /// verify and the decode-step checkpoints, which the caches keep until the op after the one
+    /// that made them.
     ///
     /// - Parameters:
     ///   - tokens: The tokens, at most one chunk.
     ///   - id: The handle of the caches.
     ///   - allPositions: Whether the output holds the logits of every position, else of the
     ///     last.
-    ///   - discardsCheckpoints: Whether the forward first releases the snapshot slots of a
-    ///     verify and the decode-step checkpoints, as the first forward of an op does. A later
-    ///     step of a decode keeps the checkpoints of the steps before it.
     /// - Returns: The output of the model, which ``settle(_:after:evaluating:)`` keeps.
-    private func feed(
-        _ tokens: [Int32], into id: RemoteCacheID, allPositions: Bool,
-        discardsCheckpoints: Bool = true
-    ) throws -> LMOutput {
+    private func feed(_ tokens: [Int32], into id: RemoteCacheID, allPositions: Bool) throws
+        -> LMOutput
+    {
         guard !tokens.isEmpty else { throw RemoteModelExecutorError.emptyForward }
         guard tokens.count <= RemoteModelProtocol.maximumChunkTokenCount else {
             throw RemoteModelProtocolError.chunkTooLong(tokenCount: tokens.count)
         }
         let handle = try handle(of: id)
-        // A verify keeps the snapshot slots of its tokens until the op after it, and a decode
-        // the checkpoints of its steps.
-        if discardsCheckpoints {
-            discardSpeculativePromptCacheCheckpoints(handle.layers)
-        }
-        let position = Self.position(of: handle)
-        let output = run(
-            tokens, on: handle, allPositions: allPositions,
-            state: handle.drafter?.emitting(handle.state) ?? handle.state)
-        handles[id]?.drafter?.didForward(
-            tokens, at: position, hidden: output.state?[mtpLastHiddenStatesKey])
-        return output
+        discardSpeculativePromptCacheCheckpoints(handle.layers)
+        let step = try run(MLXArray(tokens)[.newAxis], on: id, allPositions: allPositions)
+        handles[id]?.drafter?.didForward(tokens, at: step.position, hidden: step.hidden)
+        return step.output
     }
 
     /// Runs the steps of a decode on the caches of its handle: see ``RemoteDecodeStep``.
     ///
     /// Rank 0 samples the token of each step with the sampling stream it keeps beside the
-    /// caches, and every other rank takes it from the draft exchange, before it feeds it.
+    /// caches, and every rank takes it from the draft exchange
+    /// (``RemoteDraftExchange/sampledTokenWords(_:)``), before it feeds it.
+    ///
+    /// The steps run as a local generation runs them: the graph of each step reads the token of
+    /// the step before as an array, and the executor builds it while the GPU runs the step
+    /// before (`asyncEval`), so no step waits on the host. The executor reads the tokens once
+    /// the last step ran. The drafter of rank 0 then takes the tokens of each step, in order, as
+    /// a forward hands them.
     ///
     /// Before each step after the first, every rank keeps a checkpoint of each recurrent layer
     /// (``MambaCache/pushStepCheckpoint()``), so a ``RemoteModelOp/trim(_:count:)`` after the op
@@ -356,25 +353,49 @@ public final class RemoteModelExecutor {
         try step.validate()
         let id = step.cache
         var stream = rank == .leader ? try samplingStream(of: id, for: step.sampling) : nil
-        var fed = step.tokens
-        // The tokens rank 0 sampled; empty on every other rank.
-        var sampled: [Int32] = []
+        // A verify keeps the snapshot slots of its tokens until the op after it, and a decode
+        // the checkpoints of its steps.
+        discardSpeculativePromptCacheCheckpoints(try handle(of: id).layers)
+        var input = MLXArray(step.tokens)[.newAxis]
+        // The tokens rank 0 drew, one per step; empty on every other rank.
+        var drawn: [MLXArray] = []
+        // The words of each exchange: the token each step after the first feeds.
+        var exchanged: [MLXArray] = []
+        var steps: [ExecutedStep] = []
         for index in 0 ..< step.stepCount {
-            let isFirstStep = index == 0
-            if !isFirstStep {
-                fed = [try draftExchange.sampledToken(sampled.last)]
+            if index > 0 {
+                let words = try draftExchange.sampledTokenWords(drawn.last)
+                exchanged.append(words)
+                input = RemoteDraftExchange.sampledToken(in: words)
                 Self.pushStepCheckpoints(on: try handle(of: id).layers)
             }
-            let output = try feed(
-                fed, into: id, allPositions: false, discardsCheckpoints: isFirstStep)
-            let token = stream?.draw(from: output.logits[0..., -1, 0...])
-            _ = try settle(id, after: output, evaluating: token.map { [$0] } ?? [])
+            let executed = try run(input, on: id, allPositions: false)
+            steps.append(executed)
+            // The next step runs with the model state this one left.
+            keepState(of: id, after: executed.output)
+            let token = stream?.draw(from: executed.output.logits[0..., -1, 0...])
             if let token {
-                sampled.append(token.item(Int32.self))
+                drawn.append(token)
+            }
+            asyncEval(
+                [executed.output.logits] + (token.map { [$0] } ?? [])
+                    + (try handle(of: id).layers.flatMap(\.evaluationState)))
+        }
+        eval(drawn + exchanged)
+        try exchanged.forEach(RemoteDraftExchange.checkSampledToken(words:))
+        let sampled = drawn.map { $0.asType(.int32).item(Int32.self) }
+        if handles[id]?.drafter != nil {
+            // The tokens each step fed: the tokens of the op, then each token rank 0 sampled but
+            // the last.
+            let fed = [step.tokens] + sampled.dropLast().map { [$0] }
+            for (tokens, executed) in zip(fed, steps) {
+                handles[id]?.drafter?.didForward(
+                    tokens, at: executed.position, hidden: executed.hidden)
             }
         }
         handles[id]?.sampling = stream
-        return .decoded(try status(of: id), tokens: sampled)
+        guard let last = steps.last else { throw RemoteModelExecutorError.emptyForward }
+        return .decoded(try settle(id, after: last.output), tokens: sampled)
     }
 
     /// Keeps a checkpoint of each cache of `layers` that keeps decode-step checkpoints
@@ -403,16 +424,55 @@ public final class RemoteModelExecutor {
         return kept
     }
 
-    /// Runs `tokens` into the caches of `handle` with `state`: the logits of every position
-    /// when `allPositions` is true, else of the last.
+    /// One forward of the tokens of an op on the caches of a handle.
+    private struct ExecutedStep {
+
+        /// The output of the model.
+        let output: LMOutput
+
+        /// The cache position of the first token of the forward.
+        let position: Int
+
+        /// The target hidden row of each token, which the drafter of rank 0 reads, or nil when
+        /// the forward emitted none.
+        var hidden: MLXArray? { output.state?[mtpLastHiddenStatesKey] }
+    }
+
+    /// Runs `tokens`, shape `[1, tokens]`, into the caches of `id` with the model state the
+    /// handle keeps, and the hidden rows the drafter of rank 0 reads: the logits of every
+    /// position when `allPositions` is true, else of the last. The handle keeps the model state
+    /// the forward leaves.
+    private func run(_ tokens: MLXArray, on id: RemoteCacheID, allPositions: Bool) throws
+        -> ExecutedStep
+    {
+        let handle = try handle(of: id)
+        let position = Self.position(of: handle)
+        let output = run(
+            tokens, on: handle, allPositions: allPositions,
+            state: handle.drafter?.emitting(handle.state) ?? handle.state)
+        return ExecutedStep(output: output, position: position)
+    }
+
+    /// Runs `tokens`, shape `[1, tokens]`, into the caches of `handle` with `state`: the logits
+    /// of every position when `allPositions` is true, else of the last.
     private func run(
-        _ tokens: [Int32], on handle: RemoteCacheHandle, allPositions: Bool,
+        _ tokens: MLXArray, on handle: RemoteCacheHandle, allPositions: Bool,
         state: LMOutput.State?
     ) -> LMOutput {
-        let input = LMInput.Text(tokens: MLXArray(tokens)[.newAxis])
+        let input = LMInput.Text(tokens: tokens)
         return allPositions
             ? model(input, cache: handle.layers, state: state)
             : model.nextTokenLogits(input, cache: handle.layers, state: state)
+    }
+
+    /// Keeps the model state `output` left for `id`, without the arrays the MTP exchange adds,
+    /// for the next forward of the handle.
+    ///
+    /// - Parameters:
+    ///   - id: The handle of the caches.
+    ///   - output: The output of the forward.
+    private func keepState(of id: RemoteCacheID, after output: LMOutput) {
+        handles[id]?.state = output.state?.withoutMTPExchange
     }
 
     /// Keeps the model state `output` left for `id`, evaluates the logits, the caches, the
@@ -425,7 +485,7 @@ public final class RemoteModelExecutor {
     private func settle(
         _ id: RemoteCacheID, after output: LMOutput, evaluating arrays: [MLXArray] = []
     ) throws -> RemoteCacheStatus {
-        handles[id]?.state = output.state?.withoutMTPExchange
+        keepState(of: id, after: output)
         let handle = try handle(of: id)
         eval(
             [output.logits] + arrays + handle.layers.flatMap(\.evaluationState)
@@ -496,7 +556,7 @@ public final class RemoteModelExecutor {
             round.draftLimit > 0
             ? try draftExchange.drafts(proposed, draftLimit: round.draftLimit) : []
         let output = run(
-            round.verifiedTokens(drafts: drafts), on: try handle(of: id),
+            MLXArray(round.verifiedTokens(drafts: drafts))[.newAxis], on: try handle(of: id),
             allPositions: !drafts.isEmpty, state: try verifyState(of: id, drafting: !drafts.isEmpty)
         )
         handles[id]?.drafter?.didVerify(

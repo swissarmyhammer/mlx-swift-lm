@@ -50,6 +50,10 @@ struct ClusterDecodeTests {
     /// The steps of a decode of an executor test.
     private static let executorStepCount = 2
 
+    /// The steps of a decode of an executor test whose steps run as one pipelined graph: the
+    /// steps of the longest op.
+    private static let pipelinedStepCount = RemoteModelProtocol.maximumDecodeStepCount
+
     /// The ranks other than 0 of a cluster of two ranks.
     private static let followerCount = 1
 
@@ -566,12 +570,16 @@ struct ClusterDecodeTests {
     }
 
     /// The tokens of the decodes of `stepCounts` steps in turn, each fed the last token the one
-    /// before sampled, on a new executor after the prompt.
-    private static func decodedTokens(stepCounts: [Int]) throws -> [Int32] {
-        let fixture = try Qwen35MTPFixture()
+    /// before sampled, on a new executor over `model` (the target of the tiny Qwen 3.5 fixture
+    /// when nil) with `exchange` after the prompt.
+    private static func decodedTokens(
+        stepCounts: [Int], model: (any LanguageModel)? = nil,
+        exchange: RemoteDraftExchange = .alone
+    ) throws -> [Int32] {
         let executor = RemoteModelExecutor(
-            model: fixture.target,
-            configuration: .init(vocabularySize: Qwen35MTPFixture.vocabularySize))
+            model: try model ?? Qwen35MTPFixture().target,
+            configuration: .init(vocabularySize: Qwen35MTPFixture.vocabularySize),
+            draftExchange: exchange)
         var sequence: UInt64 = 0
         func run(_ op: RemoteModelOp) throws -> RemoteModelReply {
             sequence += 1
@@ -606,6 +614,49 @@ struct ClusterDecodeTests {
             stepCounts: Array(repeating: 1, count: Self.executorStepCount))
 
         #expect(oneOp == twoOps)
+    }
+
+    @Test("a decode of several steps samples what decodes of one step sample on qwen4_exp")
+    func aDecodeOfSeveralStepsSamplesWhatDecodesOfOneStepSampleOnQwen4Exp() async throws {
+        let model = try await Qwen4ExpTinyFixture.loadModel()
+
+        let oneOp = try Self.decodedTokens(stepCounts: [Self.pipelinedStepCount], model: model)
+
+        let ops = try Self.decodedTokens(
+            stepCounts: Array(repeating: 1, count: Self.pipelinedStepCount), model: model)
+        #expect(oneOp == ops)
+    }
+
+    @Test("a decode over an exchange that reads its words on the host samples the same tokens")
+    func aDecodeOverAnExchangeThatReadsItsWordsOnTheHostSamplesTheSameTokens() throws {
+        let arrays = try Self.decodedTokens(stepCounts: [Self.pipelinedStepCount])
+
+        let host = try Self.decodedTokens(
+            stepCounts: [Self.pipelinedStepCount],
+            exchange: RemoteDraftExchange { words, wordCount in
+                words ?? RemoteDraftExchange.zeroWordValues(wordCount)
+            })
+
+        #expect(host == arrays)
+    }
+
+    @Test("a decode step hands the sampled token to every rank as words of one token")
+    func aDecodeStepHandsTheSampledTokenToEveryRankAsWordsOfOneToken() throws {
+        let token: Int32 = 42
+        let words = try RemoteDraftExchange.alone.sampledTokenWords(MLXArray([token]))
+
+        #expect(words.asArray(Int32.self) == [1, token])
+        #expect(RemoteDraftExchange.sampledToken(in: words).asArray(Int32.self) == [token])
+        #expect(throws: Never.self) { try RemoteDraftExchange.checkSampledToken(words: words) }
+    }
+
+    @Test("words of no token fail the decode step that reads them")
+    func wordsOfNoTokenFailTheDecodeStepThatReadsThem() throws {
+        let words = try RemoteDraftExchange.alone.sampledTokenWords(nil)
+
+        #expect(throws: RemoteModelExecutorError.self) {
+            try RemoteDraftExchange.checkSampledToken(words: words)
+        }
     }
 
     @Test("a decode announce reads back as the decode")

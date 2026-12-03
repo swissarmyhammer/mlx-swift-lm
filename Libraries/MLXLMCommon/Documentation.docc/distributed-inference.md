@@ -195,6 +195,14 @@ older worker a cache of a recurrent layer runs one step per op. An older worker 
 verify window of an Inkling 2 convolution as its rewind limit, so it cannot rewind the steps of
 an op on Inkling 2; serve Inkling 2 from a worker of this version.
 
+The steps of one op run as a local generation runs them: each rank hands the token rank 0
+sampled to the next step through the all-sum of ``RemoteDraftExchange/group(_:)`` inside the
+graph of that step, and builds the graph of the next step while the GPU runs the one before, so
+no step waits on the host. Give every executor ``RemoteDraftExchange/group(_:)`` (or
+``RemoteDraftExchange/alone`` on one rank): an exchange made with
+``RemoteDraftExchange/init(_:)`` alone reads the words of each step on the host, and the steps
+of an op wait for it.
+
 Rank 0 announces each request to every rank as ``RemoteOpAnnouncement`` words: a fixed-size
 `Int32` buffer that ``RemoteOpAnnouncement/exchange(_:group:)`` sums across the group, rank 0
 writing the op and every other rank zeros. Between turns rank 0 announces a park
