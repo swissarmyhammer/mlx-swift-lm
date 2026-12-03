@@ -93,6 +93,9 @@ enum Qwen4ExpAttentionCacheChild {
 /// cannot give, so the window bounds the past of each query instead and the indexer gives no
 /// mask (see ``Qwen4ExpIndexer``). The cache then counts the tokens only, to stay in step with
 /// the attention cache through trims, rewinds and saves.
+///
+/// It also carries the left padding of a left-padded batch for the attention side (see
+/// ``leftPadding``).
 final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache, PromptCacheRestorable {
     /// The class name of the cache in a prompt cache file.
     override class var serializedClassName: String? { "MLXLLM.Qwen4ExpIndexerKeyCache" }
@@ -125,8 +128,12 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache, PromptCacheR
     /// The meta state of a cache that counts the tokens only.
     private static let countMode = "count"
 
-    /// The values of the meta state: the mode, then the offset.
+    /// The values of the meta state without a left padding: the mode, then the offset.
     private static let metaStateCount = 2
+
+    /// The values of the meta state with a left padding: the mode, the offset, then the left
+    /// padding of each row, joined by commas.
+    private static let paddedMetaStateCount = 3
 
     /// The place of the mode in the meta state.
     private static let modeIndex = 0
@@ -134,8 +141,17 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache, PromptCacheR
     /// The place of the offset in the meta state.
     private static let offsetIndex = 1
 
+    /// The place of the left padding in the meta state.
+    private static let leftPaddingIndex = 2
+
+    /// The separator of the rows of the left padding in the meta state.
+    private static let leftPaddingSeparator: Character = ","
+
     /// The arrays of the state of a cache that holds keys: the keys and the placeholder.
     private static let keysStateCount = 2
+
+    /// The axis of the rows in a `[batch, heads, tokens, dim]` key array.
+    private static let batchAxis = 0
 
     /// The axis of the tokens in a `[batch, heads, tokens, dim]` key array.
     private static let tokenAxis = 2
@@ -158,6 +174,19 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache, PromptCacheR
 
     /// The keys of one pooled block, from the first append of blocks on.
     private var tokensPerBlock: Int?
+
+    /// The left padding of each row of a left-padded batch, `[B]`, or `nil` for a batch
+    /// without padding.
+    ///
+    /// The fork has no batch attention cache, which keeps the padding in mlx-lm
+    /// (`BatchKVCache.left_padding`). The linear caches hold it too
+    /// (``ArraysCache/sequenceLeftPadding``), but ``ArraysCache/finalize()`` clears it after
+    /// each call that `withPreparedCache` runs, as mlx-lm does. ``Qwen4ExpModelInner`` copies
+    /// the padding here at the first call of the batch; this cache keeps it through
+    /// ``finalize()``, copies, rewinds and prompt cache files, so the attention layers mask the
+    /// padding of each row at every call. A trim that empties the cache drops it: no row holds
+    /// a token then.
+    var leftPadding: MLXArray?
 
     /// A cache that keeps the keys, or beside a window one that counts the tokens only.
     ///
@@ -245,36 +274,86 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache, PromptCacheR
         }
     }
 
-    /// The mode and the offset. Setting it takes the offset of a meta state that
-    /// ``validatedOffset(_:)`` accepts, and logs a warning for any other and keeps the cache as
-    /// it was: a prompt cache file is checked by
+    /// The mode, the offset and, for a left-padded batch, the left padding of each row joined
+    /// by commas. Setting it takes the offset and the left padding of a meta state that
+    /// ``validatedMetaState(_:)`` accepts, and logs a warning for any other and keeps the cache
+    /// as it was: a prompt cache file is checked by
     /// ``validatePromptCacheRestore(state:metaState:)``, which throws a ``KVCacheError`` for a
     /// malformed meta state before any setter runs.
     override var metaState: [String] {
-        get { [mode, String(offset)] }
+        get {
+            let base = [mode, String(offset)]
+            guard let leftPadding else { return base }
+            return base
+                + [
+                    leftPadding.asArray(Int.self).map(String.init)
+                        .joined(separator: String(Self.leftPaddingSeparator))
+                ]
+        }
         set {
             do {
-                offset = try validatedOffset(newValue)
+                let validated = try validatedMetaState(newValue)
+                offset = validated.offset
+                leftPadding = validated.leftPadding.rows.map { MLXArray($0) }
             } catch {
                 Self.logger.warning("Ignored the meta state \(newValue): \(error)")
             }
         }
     }
 
-    /// The offset of a meta state of the mode of this cache.
+    /// The lengths of a meta state: without and with a left padding.
+    private static let metaStateCounts = metaStateCount ... paddedMetaStateCount
+
+    /// The left padding that a meta state saves.
+    private struct SavedLeftPadding {
+        /// The left padding of each row, or `nil` when the meta state saves none.
+        let rows: [Int]?
+    }
+
+    /// The values of a meta state that ``validatedMetaState(_:)`` accepts.
+    private struct ValidatedMetaState {
+        /// The offset, which is not negative.
+        let offset: Int
+        /// The left padding the meta state saves.
+        let leftPadding: SavedLeftPadding
+    }
+
+    /// The offset and the left padding of a meta state of the mode of this cache.
     ///
-    /// - Parameter metaState: The mode, then the offset.
-    /// - Returns: The offset, which is not negative.
+    /// - Parameter metaState: The mode, the offset and, optionally, the left padding of each
+    ///   row.
+    /// - Returns: The offset, which is not negative, and the saved left padding.
     /// - Throws: ``KVCacheError`` when the meta state does not hold the mode of this cache and
-    ///   an offset.
-    private func validatedOffset(_ metaState: [String]) throws -> Int {
-        guard metaState.count == Self.metaStateCount, metaState[Self.modeIndex] == mode,
+    ///   an offset, or when its left padding is not a count for each row.
+    private func validatedMetaState(_ metaState: [String]) throws -> ValidatedMetaState {
+        guard Self.metaStateCounts.contains(metaState.count), metaState[Self.modeIndex] == mode,
             let offset = Int(metaState[Self.offsetIndex]), offset >= 0
         else {
             throw KVCacheError(
                 message: "The prompt cache holds an indexer cache of another mode or offset.")
         }
-        return offset
+        return ValidatedMetaState(
+            offset: offset, leftPadding: try Self.leftPadding(in: metaState))
+    }
+
+    /// The left padding of a meta state.
+    ///
+    /// - Parameter metaState: The meta state.
+    /// - Returns: The left padding it saves, which holds no rows when it saves none.
+    /// - Throws: ``KVCacheError`` when the saved padding is not a count for each row.
+    private static func leftPadding(in metaState: [String]) throws -> SavedLeftPadding {
+        guard metaState.indices.contains(leftPaddingIndex) else {
+            return SavedLeftPadding(rows: nil)
+        }
+        let rows = metaState[leftPaddingIndex].split(
+            separator: leftPaddingSeparator, omittingEmptySubsequences: false)
+        let padding = rows.compactMap { Int($0) }
+        guard padding.count == rows.count, padding.allSatisfy({ $0 >= 0 }) else {
+            throw KVCacheError(
+                message:
+                    "The prompt cache holds an indexer left padding that is not a count per row.")
+        }
+        return SavedLeftPadding(rows: padding)
     }
 
     override var isTrimmable: Bool { true }
@@ -286,6 +365,9 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache, PromptCacheR
             storage.trim(trimmed)
         }
         offset -= trimmed
+        if offset == 0 {
+            leftPadding = nil
+        }
         if let tokensPerBlock {
             blockStorage.trim(max(0, blockCount - offset / tokensPerBlock))
         }
@@ -298,6 +380,7 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache, PromptCacheR
         copy.blockStorage = Self.copied(blockStorage)
         copy.tokensPerBlock = tokensPerBlock
         copy.offset = offset
+        copy.leftPadding = leftPadding
         return copy
     }
 
@@ -314,11 +397,14 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache, PromptCacheR
     // MARK: - Prompt cache files
 
     /// Checks that the saved values are a cache of the mode of this one: the keys of `offset`
-    /// tokens, or no array for a counting cache.
+    /// tokens, or no array for a counting cache, and a left padding, when the file saves one,
+    /// that is a count for each row of the saved keys.
     ///
     /// - Throws: ``KVCacheError`` when the values do not fit.
     func validatePromptCacheRestore(state: [MLXArray], metaState: [String]) throws {
-        let offset = try validatedOffset(metaState)
+        let validated = try validatedMetaState(metaState)
+        let offset = validated.offset
+        let padding = validated.leftPadding
         let fits =
             storesKeys
             ? (state.isEmpty && offset == 0)
@@ -330,6 +416,14 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache, PromptCacheR
         guard fits else {
             throw KVCacheError(
                 message: "The prompt cache holds indexer keys that do not fit their offset.")
+        }
+        if let rows = padding.rows?.count {
+            guard state.allSatisfy({ $0.dim(Self.batchAxis) == rows }) else {
+                throw KVCacheError(
+                    message:
+                        "The prompt cache holds an indexer left padding for other rows."
+                )
+            }
         }
     }
 
