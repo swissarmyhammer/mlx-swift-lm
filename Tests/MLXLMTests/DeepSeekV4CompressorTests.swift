@@ -24,6 +24,7 @@
 
 import Foundation
 import MLX
+import MLXLMTestSupport
 import MLXNN
 import Testing
 
@@ -467,9 +468,10 @@ struct DeepSeekV4CompressorTests {
     ///
     /// - Returns: The decoded configuration.
     private static func publishedConfiguration() throws -> DeepSeekV4Configuration {
-        let url = try #require(
-            Bundle.module.url(forResource: "DeepSeek-V4-Flash-4bit-config", withExtension: "json"))
-        return try JSONDecoder().decode(DeepSeekV4Configuration.self, from: Data(contentsOf: url))
+        try JSONDecoder().decode(
+            DeepSeekV4Configuration.self,
+            from: TestResource.data(
+                named: "DeepSeek-V4-Flash-4bit-config", extension: "json", in: .module))
     }
 
     @Test func theCompressedLayersAreTheCompressRopeThetaLayers() throws {

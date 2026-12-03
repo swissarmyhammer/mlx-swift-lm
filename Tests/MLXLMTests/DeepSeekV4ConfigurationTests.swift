@@ -28,6 +28,7 @@
 import Foundation
 import MLXLLM
 import MLXLMCommon
+import MLXLMTestSupport
 import XCTest
 
 /// The value each property of one decoded configuration must hold.
@@ -316,13 +317,10 @@ final class DeepSeekV4ConfigurationTests: XCTestCase {
         """
 
     private func decodeFixture() throws -> DeepSeekV4Configuration {
-        let name = "DeepSeek-V4-Flash-4bit-config"
-        guard let url = Bundle.module.url(forResource: name, withExtension: "json") else {
-            XCTFail("Missing fixture: \(name).json")
-            throw CocoaError(.fileNoSuchFile)
-        }
-        return try JSONDecoder().decode(
-            DeepSeekV4Configuration.self, from: Data(contentsOf: url))
+        try JSONDecoder().decode(
+            DeepSeekV4Configuration.self,
+            from: TestResource.data(
+                named: "DeepSeek-V4-Flash-4bit-config", extension: "json", in: .module))
     }
 
     private func decode(_ json: String) throws -> DeepSeekV4Configuration {

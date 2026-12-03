@@ -1,6 +1,7 @@
 // Copyright © 2026 Apple Inc.
 
 import Foundation
+import MLXLMTestSupport
 
 /// The MTP file of the real 4-bit-mtp checkpoint, as its header describes it.
 ///
@@ -32,12 +33,7 @@ enum Qwen4ExpMTPCheckpointLayout {
 
     /// The bytes of the resource.
     private static func resourceData() throws -> Data {
-        guard
-            let url = Bundle.module.url(forResource: resourceName, withExtension: resourceExtension)
-        else {
-            throw CocoaError(.fileNoSuchFile)
-        }
-        return try Data(contentsOf: url)
+        try TestResource.data(named: resourceName, extension: resourceExtension, in: .module)
     }
 
     /// The file the drafter reads.
