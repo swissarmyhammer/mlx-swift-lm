@@ -40,6 +40,11 @@ enum Qwen4ExpShardFixture {
     static func plan() throws -> Qwen4ExpTensorParallelPlan {
         try Qwen4ExpTensorParallelPlan(configuration: textConfiguration(), groupSize: groupSize)
     }
+
+    /// The model of the tiny shard checkpoint.
+    static func model() async throws -> Qwen4ExpModel {
+        try #require(try await TinyShardCheckpoint.makeModel(of: family) as? Qwen4ExpModel)
+    }
 }
 
 struct Qwen4ExpTensorParallelPlanTests {
@@ -160,6 +165,33 @@ struct Qwen4ExpBlockShareSumTests {
         return outputs
     }
 
+    /// A new module of the tiny shard configuration, made by `make`, with the weights of
+    /// `whole`.
+    private static func copy<M: Module>(
+        _ whole: M, _ make: (Qwen4ExpTextConfiguration) -> M
+    ) throws -> M {
+        let module = make(try Qwen4ExpShardFixture.textConfiguration())
+        try module.update(parameters: whole.parameters(), verify: .all)
+        return module
+    }
+
+    /// Replaces the projection `key` of `module` with the input shard of `whole` that process
+    /// `rank` holds.
+    ///
+    /// - Parameters:
+    ///   - module: the module that owns the projection.
+    ///   - key: the key of the projection in `module`.
+    ///   - whole: the whole projection.
+    ///   - path: the path of the projection in a decoder layer, for the shard's error messages.
+    ///   - rank: the process.
+    private static func replaceWithInputShard(
+        of module: Module, key: String, whole: Linear, path: String, rank: Int
+    ) throws {
+        let shard = try TensorParallel.makeInputShard(
+            whole, at: path, rank: rank, groupSize: groupSize)
+        module.update(modules: ModuleChildren(values: [key: .value(shard)]))
+    }
+
     /// The gated delta net of process `rank`: the heads of the process, with the rows, the
     /// conv channels and the per-head parameters of its heads, and the input shard of the output
     /// projection.
@@ -167,15 +199,14 @@ struct Qwen4ExpBlockShareSumTests {
         of whole: Qwen4ExpGatedDeltaNet, rank: Int, plan: Qwen4ExpTensorParallelPlan
     ) throws -> Qwen4ExpGatedDeltaNet {
         let configuration = try Qwen4ExpShardFixture.textConfiguration()
-        let source = Qwen4ExpGatedDeltaNet(configuration)
-        try source.update(parameters: whole.parameters(), verify: .all)
+        let source = try copy(whole, Qwen4ExpGatedDeltaNet.init)
         let conv = TensorParallel.Split(axis: 0, segments: plan.gatedDeltaInputSegments)
         TensorParallelShares.keep(
             rank: rank, of: groupSize, in: source,
             plan.gatedDeltaSplits.merging(["conv1d": conv]) { $1 })
-        let output = try TensorParallel.makeInputShard(
-            whole.outProj, at: "linear_attn.out_proj", rank: rank, groupSize: groupSize)
-        source.update(modules: ModuleChildren(values: ["out_proj": .value(output)]))
+        try replaceWithInputShard(
+            of: source, key: "out_proj", whole: whole.outProj, path: "linear_attn.out_proj",
+            rank: rank)
 
         var shareConfiguration = configuration
         shareConfiguration.linearKeyHeads = plan.linearKeyHeads
@@ -216,14 +247,12 @@ struct Qwen4ExpBlockShareSumTests {
     private static func share(
         of whole: Qwen4ExpSparseMoeBlock, rank: Int
     ) throws -> Qwen4ExpSparseMoeBlock {
-        let block = Qwen4ExpSparseMoeBlock(try Qwen4ExpShardFixture.textConfiguration())
-        try block.update(parameters: whole.parameters(), verify: .all)
+        let block = try copy(whole, Qwen4ExpSparseMoeBlock.init)
         TensorParallelShares.keep(
             rank: rank, of: groupSize, in: block, Qwen4ExpTensorParallelPlan.expertBlockSplits)
-        let down = try TensorParallel.makeInputShard(
-            whole.sharedExpert.downProj, at: "mlp.shared_expert.down_proj", rank: rank,
-            groupSize: groupSize)
-        block.sharedExpert.update(modules: ModuleChildren(values: ["down_proj": .value(down)]))
+        try replaceWithInputShard(
+            of: block.sharedExpert, key: "down_proj", whole: whole.sharedExpert.downProj,
+            path: "mlp.shared_expert.down_proj", rank: rank)
         return block
     }
 
@@ -301,26 +330,29 @@ struct Qwen4ExpPlacementTests {
 
     @Test("the plan places every tensor of each decoder layer as agreed")
     func layerTensorsArePlacedAsAgreed() async throws {
-        let model = try #require(
-            try await TinyShardCheckpoint.makeModel(of: Qwen4ExpShardFixture.family)
-                as? Qwen4ExpModel)
+        let model = try await Qwen4ExpShardFixture.model()
         let plan = try Qwen4ExpShardFixture.plan()
 
-        let mismatches = try model.parameters().flattened().compactMap { path, _ -> String? in
-            guard let (layer, relative) = try Self.layerTensor(path) else { return nil }
-            let kind = model.model.layers[layer].kind
-            let placed = plan.placement(ofLayerTensor: relative, kind: kind)
-            return placed == Self.agreedPlacement(ofLayerTensor: relative) ? nil : path
+        let layerTensors = try model.parameters().flattened().compactMap { path, _ in
+            try Self.layerTensor(path).map { (path: path, layer: $0.layer, relative: $0.path) }
+        }
+        let unnamed = layerTensors.filter {
+            Self.agreedPlacement(ofLayerTensor: $0.relative) == nil
+        }
+        let mismatches = layerTensors.compactMap { tensor -> String? in
+            let kind = model.model.layers[tensor.layer].kind
+            let placed = plan.placement(ofLayerTensor: tensor.relative, kind: kind)
+            return placed == Self.agreedPlacement(ofLayerTensor: tensor.relative)
+                ? nil : tensor.path
         }
 
+        #expect(unnamed.map(\.path) == [])
         #expect(mismatches == [])
     }
 
     @Test("every tensor outside the decoder layers is one the agreement keeps whole")
     func modelTensorsAreWhole() async throws {
-        let model = try #require(
-            try await TinyShardCheckpoint.makeModel(of: Qwen4ExpShardFixture.family)
-                as? Qwen4ExpModel)
+        let model = try await Qwen4ExpShardFixture.model()
 
         let unnamed = model.parameters().flattened().map(\.0).filter { path in
             !path.hasPrefix(Self.layersPrefix)

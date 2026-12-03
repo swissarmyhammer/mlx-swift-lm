@@ -292,6 +292,9 @@ let package = Package(
                 // mlx-lm reference; tools/qwen4exp_model_goldens.py writes both.
                 .copy("Resources/Qwen4ExpTiny"),
                 .copy("Resources/Qwen4ExpTinyGoldens.safetensors"),
+                // The MTP file and config.json of the real 4-bit-mtp checkpoint, from their
+                // headers.
+                .copy("Resources/Qwen4ExpMTPLayout.json"),
             ]
         ),
         .macro(

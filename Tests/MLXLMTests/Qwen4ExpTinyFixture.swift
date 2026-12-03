@@ -26,30 +26,46 @@ enum Qwen4ExpTinyFixture {
     /// The extension of a weight file.
     private static let weightsExtension = "safetensors"
 
+    /// The token count of each chunk the reference prefilled in its chunked run, in order
+    /// (`tools/qwen4exp_model_goldens.py`).
+    private static let referenceChunkLengths = [7, 6, 7]
+
     /// The tokens the reference prefilled in its chunked run, `[start, end)` each.
-    static let referenceChunks = [0 ..< 7, 7 ..< 13, 13 ..< 20]
+    static let referenceChunks = referenceChunkLengths.reduce(into: [Range<Int>]()) {
+        chunks, length in
+        let start = chunks.last?.upperBound ?? 0
+        chunks.append(start ..< start + length)
+    }
 
     /// The directory of the tiny checkpoint.
     static func directory() throws -> URL {
         try #require(Bundle.module.url(forResource: checkpointName, withExtension: nil))
     }
 
+    /// The bytes of the `config.json` of the tiny checkpoint.
+    private static func configData() throws -> Data {
+        try Data(contentsOf: directory().appendingPathComponent("config.json"))
+    }
+
+    /// The base configuration of the tiny checkpoint, with its per-layer quantization.
+    private static func baseConfiguration() throws -> BaseConfiguration {
+        try JSONDecoder().decode(BaseConfiguration.self, from: configData())
+    }
+
     /// The configuration of the tiny checkpoint.
     static func configuration() throws -> Qwen4ExpConfiguration {
-        let data = try Data(contentsOf: directory().appendingPathComponent("config.json"))
-        return try JSONDecoder().decode(Qwen4ExpConfiguration.self, from: data)
+        try JSONDecoder().decode(Qwen4ExpConfiguration.self, from: configData())
     }
 
     /// The tiny model with the weights of the checkpoint, loaded as the model factory loads
     /// them: through `prepareCheckpoint`, with the per-layer quantization of `config.json`, in
     /// inference mode, so that the decode kernels and the compiled decode schedule run.
     static func loadModel() async throws -> Qwen4ExpModel {
-        let directory = try directory()
-        let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
+        let data = try configData()
         let base = try JSONDecoder().decode(BaseConfiguration.self, from: data)
-        let model = Qwen4ExpModel(try configuration())
+        let model = Qwen4ExpModel(try JSONDecoder().decode(Qwen4ExpConfiguration.self, from: data))
         try await loadWeights(
-            modelDirectory: directory, model: model,
+            modelDirectory: try directory(), model: model,
             perLayerQuantization: base.perLayerQuantization)
         model.train(false)
         return model
@@ -57,12 +73,10 @@ enum Qwen4ExpTinyFixture {
 
     /// The raw tensors of the checkpoint, before any sanitize.
     static func rawCheckpoint() throws -> ModelCheckpoint {
-        let directory = try directory()
-        let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
-        let base = try JSONDecoder().decode(BaseConfiguration.self, from: data)
         let weights = try loadArrays(
-            url: directory.appendingPathComponent("model.\(weightsExtension)"))
-        return ModelCheckpoint(weights: weights, perLayerQuantization: base.perLayerQuantization)
+            url: directory().appendingPathComponent("model.\(weightsExtension)"))
+        return ModelCheckpoint(
+            weights: weights, perLayerQuantization: try baseConfiguration().perLayerQuantization)
     }
 
     /// The goldens of the reference, by name: `ids`, `logits`, `hyperStreams`,

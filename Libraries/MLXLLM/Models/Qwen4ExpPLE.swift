@@ -135,19 +135,19 @@ public final class Qwen4ExpGroupedRMSNorm: Module, UnaryLayer {
     public let groupSize: Int
 
     /// The epsilon of the norm.
-    public let eps: Float
+    public let epsilon: Float
 
     /// Creates a grouped RMSNorm of unit weight.
     ///
     /// - Parameters:
     ///   - dimensions: the full width; a multiple of `groupSize`.
     ///   - groupSize: the width of each group.
-    ///   - eps: the epsilon of the norm.
-    public init(dimensions: Int, groupSize: Int, eps: Float) {
+    ///   - epsilon: the epsilon of the norm.
+    public init(dimensions: Int, groupSize: Int, epsilon: Float) {
         precondition(dimensions % groupSize == 0, "\(dimensions) is not a multiple of \(groupSize)")
         self.weight = MLXArray.ones([dimensions])
         self.groupSize = groupSize
-        self.eps = eps
+        self.epsilon = epsilon
         super.init()
     }
 
@@ -159,7 +159,7 @@ public final class Qwen4ExpGroupedRMSNorm: Module, UnaryLayer {
         let shape = x.shape
         let groups = x.reshaped(shape.dropLast() + [-1, groupSize])
         let unit = MLXArray.ones([groupSize], dtype: x.dtype)
-        return MLXFast.rmsNorm(groups, weight: unit, eps: eps).reshaped(shape) * weight
+        return MLXFast.rmsNorm(groups, weight: unit, eps: epsilon).reshaped(shape) * weight
     }
 }
 
@@ -191,7 +191,9 @@ public struct Qwen4ExpNGramHasher: Sendable {
     ///   - configuration: the hash parameters.
     ///   - pleLayerIndex: the index of the PLE layer among the PLE layers.
     public init(configuration: Qwen4ExpNGramConfiguration, pleLayerIndex: Int) {
-        precondition(configuration.ngramSize >= 2, "an n-gram has at least 2 tokens")
+        precondition(
+            configuration.ngramSize >= Qwen4ExpNGramMath.shortestNGram,
+            "an n-gram has at least \(Qwen4ExpNGramMath.shortestNGram) tokens")
         self.configuration = configuration
         self.pleLayerIndex = pleLayerIndex
         let sizes = Qwen4ExpNGramMath.primes(
@@ -216,9 +218,16 @@ public struct Qwen4ExpNGramHasher: Sendable {
         let previous =
             context
             ?? MLXArray.full(
-                [ids.dim(0), configuration.contextLength],
-                values: MLXArray(Int32(configuration.eosTokenId)), dtype: ids.dtype)
+                [ids.dim(0), configuration.contextLength], values: eosToken(dtype: ids.dtype))
         return concatenated([previous, ids], axis: 1)
+    }
+
+    /// The EOS token id as a scalar of `dtype`.
+    ///
+    /// - Parameter dtype: the dtype of the token ids it is compared or combined with.
+    /// - Returns: a scalar array.
+    func eosToken(dtype: DType) -> MLXArray {
+        MLXArray(Int64(configuration.eosTokenId)).asType(dtype)
     }
 
     /// The row of each head's table for each new token of `history`.
@@ -252,11 +261,15 @@ public struct Qwen4ExpNGramHasher: Sendable {
     private func ngramTokens(_ history: MLXArray) -> [MLXArray] {
         let context = configuration.contextLength
         let newCount = history.dim(1) - context
-        let eos = MLXArray(Int64(configuration.eosTokenId))
+        let eos = eosToken(dtype: history.dtype)
         func back(_ step: Int) -> MLXArray {
             history[0..., (context - step) ..< (context - step + newCount)]
         }
-        return (2 ..< configuration.ngramSize).reduce(into: [back(0), back(1)]) { tokens, step in
+        // The tokens of the shortest n-gram are read as they are; each older token reads as EOS
+        // when the token after it is EOS.
+        let shortest = Qwen4ExpNGramMath.shortestNGram
+        return (shortest ..< configuration.ngramSize).reduce(into: (0 ..< shortest).map(back)) {
+            tokens, step in
             tokens.append(MLX.where(tokens[tokens.count - 1] .== eos, eos, back(step)))
         }
     }
@@ -319,12 +332,10 @@ public final class Qwen4ExpNGramEmbedding: Module {
             ids, storedContext: cache?[Qwen4ExpPLECacheSlot.ngramContext],
             lengths: cache?.currentLengths, after: hidden)
         if let cache {
-            cache[Qwen4ExpPLECacheSlot.ngramContext] = step.storedContext
-            if keepsSnapshots {
-                Qwen4ExpPLELayer.saveVerifyWindow(
-                    step.storedHistory, of: cache, slot: Qwen4ExpPLECacheSlot.ngramContext,
-                    stateRows: hasher.configuration.contextLength)
-            }
+            Qwen4ExpPLELayer.store(
+                step.storedContext, window: step.storedHistory, in: cache,
+                slot: Qwen4ExpPLECacheSlot.ngramContext,
+                stateRows: hasher.configuration.contextLength, keepsSnapshots: keepsSnapshots)
         }
         return step.embedding
     }
@@ -344,7 +355,7 @@ public final class Qwen4ExpNGramEmbedding: Module {
     func embedding(
         _ ids: MLXArray, storedContext: MLXArray?, lengths: MLXArray?, after hidden: MLXArray?
     ) -> (embedding: MLXArray, storedContext: MLXArray, storedHistory: MLXArray) {
-        let eos = MLXArray(Int32(hasher.configuration.eosTokenId)).asType(ids.dtype)
+        let eos = hasher.eosToken(dtype: ids.dtype)
         let history = hasher.history(ids: ids, context: storedContext.map { $0 ^ eos })
         let context = Qwen4ExpPLELayer.keepLast(
             history, count: hasher.configuration.contextLength, lengths: lengths)
@@ -441,8 +452,8 @@ public final class Qwen4ExpPLELayer: Module {
     /// The n-gram hash tables.
     @ModuleInfo(key: "ple_embedding") public var pleEmbedding: Qwen4ExpNGramEmbedding
 
-    @ModuleInfo(key: "key_proj") var keyProj: Linear
-    @ModuleInfo(key: "value_proj") var valueProj: Linear
+    @ModuleInfo(key: "key_proj") var keyProjection: Linear
+    @ModuleInfo(key: "value_proj") var valueProjection: Linear
     @ModuleInfo(key: "norm_key") var normKey: Qwen4ExpGroupedRMSNorm
     @ModuleInfo(key: "norm_query") var normQuery: Qwen4ExpGroupedRMSNorm
     @ModuleInfo(key: "norm_conv") var normConv: Qwen4ExpGroupedRMSNorm
@@ -460,20 +471,20 @@ public final class Qwen4ExpPLELayer: Module {
         let width = configuration.streamsDimensions
         let hidden = configuration.hiddenSize
         let embedding = configuration.ngram.embeddingDimensions
-        let eps = configuration.rmsNormEps
+        let epsilon = configuration.rmsNormEps
         self.hiddenSize = hidden
         self.streamCount = configuration.streamCount
         self.convStateLength = (configuration.convKernelSize - 1) * configuration.ngram.ngramSize
         _pleEmbedding.wrappedValue = Qwen4ExpNGramEmbedding(
             configuration.ngram, pleLayerIndex: pleLayerIndex)
-        _keyProj.wrappedValue = Linear(embedding, width, bias: false)
-        _valueProj.wrappedValue = Linear(embedding, hidden, bias: false)
+        _keyProjection.wrappedValue = Linear(embedding, width, bias: false)
+        _valueProjection.wrappedValue = Linear(embedding, hidden, bias: false)
         _normKey.wrappedValue = Qwen4ExpGroupedRMSNorm(
-            dimensions: width, groupSize: hidden, eps: eps)
+            dimensions: width, groupSize: hidden, epsilon: epsilon)
         _normQuery.wrappedValue = Qwen4ExpGroupedRMSNorm(
-            dimensions: width, groupSize: hidden, eps: eps)
+            dimensions: width, groupSize: hidden, epsilon: epsilon)
         _normConv.wrappedValue = Qwen4ExpGroupedRMSNorm(
-            dimensions: width, groupSize: hidden, eps: eps)
+            dimensions: width, groupSize: hidden, epsilon: epsilon)
         _conv1d.wrappedValue = Conv1d(
             inputChannels: width, outputChannels: width, kernelSize: configuration.convKernelSize,
             stride: 1, padding: 0, dilation: configuration.ngram.ngramSize, groups: width,
@@ -502,16 +513,15 @@ public final class Qwen4ExpPLELayer: Module {
             ngramContext: cache?[Qwen4ExpPLECacheSlot.ngramContext], mask: mask,
             lengths: cache?.currentLengths)
         if let cache {
-            cache[Qwen4ExpPLECacheSlot.convState] = step.convState
-            cache[Qwen4ExpPLECacheSlot.ngramContext] = step.ngramContext
-            if keepsSnapshots {
-                Self.saveVerifyWindow(
-                    step.ngramWindow, of: cache, slot: Qwen4ExpPLECacheSlot.ngramContext,
-                    stateRows: pleEmbedding.hasher.configuration.contextLength)
-                Self.saveVerifyWindow(
-                    step.convWindow, of: cache, slot: Qwen4ExpPLECacheSlot.convState,
-                    stateRows: convStateLength)
-            }
+            Self.store(
+                step.convState, window: step.convWindow, in: cache,
+                slot: Qwen4ExpPLECacheSlot.convState, stateRows: convStateLength,
+                keepsSnapshots: keepsSnapshots)
+            Self.store(
+                step.ngramContext, window: step.ngramWindow, in: cache,
+                slot: Qwen4ExpPLECacheSlot.ngramContext,
+                stateRows: pleEmbedding.hasher.configuration.contextLength,
+                keepsSnapshots: keepsSnapshots)
         }
         return step.update
     }
@@ -531,20 +541,21 @@ public final class Qwen4ExpPLELayer: Module {
         _ hidden: MLXArray, ids: MLXArray, convState: MLXArray?, ngramContext: MLXArray?,
         mask: MLXArray?, lengths: MLXArray?
     ) -> Qwen4ExpPLEStep {
-        let eos = MLXArray(Int32(pleEmbedding.hasher.configuration.eosTokenId)).asType(ids.dtype)
+        let eos = pleEmbedding.hasher.eosToken(dtype: ids.dtype)
         let maskedIds = mask.map { MLX.where($0, ids, eos) } ?? ids
         let lookup = pleEmbedding.embedding(
             maskedIds, storedContext: ngramContext, lengths: lengths, after: hidden)
         let embedding = lookup.embedding
 
-        let key = normKey(keyProj(embedding)).splitStreams(streamCount)
-        let value = valueProj(embedding)
+        let key = normKey(keyProjection(embedding)).splitStreams(streamCount)
+        let value = valueProjection(embedding)
         let query = normQuery(hidden).splitStreams(streamCount)
 
         var gate = (key * query).sum(axis: -1, keepDims: true) / Float(hiddenSize).squareRoot()
         gate = sqrt(maximum(abs(gate), Self.gateFloor)) * sign(gate)
-        var gated = sigmoid(gate) * value[.ellipsis, .newAxis, 0...]
-        gated = gated.reshaped(gated.shape.dropLast(2) + [-1])
+        var gated =
+            (sigmoid(gate) * value.expandedDimensions(axis: Qwen4ExpHyperStreams.streamAxis))
+            .mergedStreams()
         if let mask {
             gated = MLX.where(mask[.ellipsis, .newAxis], gated, MLXArray.zeros(like: gated))
         }
@@ -561,6 +572,26 @@ public final class Qwen4ExpPLELayer: Module {
             convState: Self.keepLast(window, count: convStateLength, lengths: lengths),
             ngramContext: lookup.storedContext, convWindow: window,
             ngramWindow: lookup.storedHistory)
+    }
+
+    /// Writes a PLE slot after a call and, for a verify that keeps snapshots, the input window of
+    /// the slot over the call.
+    ///
+    /// - Parameters:
+    ///   - value: The slot after the call.
+    ///   - window: The state of the slot before the call, then one row per token of the call.
+    ///   - cache: The layer cache.
+    ///   - slot: The PLE slot of ``Qwen4ExpPLECacheSlot``.
+    ///   - stateRows: The rows of state the slot keeps.
+    ///   - keepsSnapshots: Whether the call is a verify whose rollback needs the window.
+    static func store(
+        _ value: MLXArray, window: MLXArray, in cache: ArraysCache, slot: Int, stateRows: Int,
+        keepsSnapshots: Bool
+    ) {
+        cache[slot] = value
+        if keepsSnapshots {
+            saveVerifyWindow(window, of: cache, slot: slot, stateRows: stateRows)
+        }
     }
 
     /// Records the input window of a PLE slot over a speculative verify pass, so that a rollback
@@ -596,7 +627,7 @@ public final class Qwen4ExpPLELayer: Module {
         var positions =
             clip(lengths, min: 0, max: x.dim(1) - count)[0..., .newAxis]
             + MLXArray(0 ..< count)
-        if x.ndim == 3 {
+        if x.ndim > positions.ndim {
             positions = positions[.ellipsis, .newAxis]
         }
         return takeAlong(x, positions, axis: 1)
@@ -629,25 +660,49 @@ enum Qwen4ExpNGramMath {
     /// The second splitmix64 mixing multiplier.
     static let mix2: UInt64 = 0x94D0_49BB_1331_11EB
 
+    /// The right shift before the first splitmix64 mixing multiply.
+    static let shift1: UInt64 = 30
+
+    /// The right shift before the second splitmix64 mixing multiply.
+    static let shift2: UInt64 = 27
+
+    /// The right shift of the last splitmix64 mixing step.
+    static let shift3: UInt64 = 31
+
     /// The seed of PLE layer `i` is `seed + layerSeedStride * i` (`_PRIME_1`).
     static let layerSeedStride = 10007
 
+    /// The tokens of the shortest n-gram the hash reads: a token and the one before it.
+    static let shortestNGram = 2
+
+    /// Each multiplier is odd: `oddStep * k + 1` (`2 * (x % half) + 1`).
+    static let oddStep: UInt64 = 2
+
+    /// The headroom of a product: `token * multiplier` stays below `Int64.max / productHeadroom`.
+    static let productHeadroom: Int64 = 2
+
+    /// The smallest prime, the only even one; the odd candidate divisors step by it.
+    static let smallestPrime = 2
+
+    /// The smallest odd prime, the first divisor an odd candidate is tried against.
+    static let smallestOddPrime = 3
+
     /// splitmix64, with the 64-bit wraparound of the reference's `& _MASK64`.
     static func splitmix64(_ value: UInt64) -> UInt64 {
-        var v = value &+ gamma
-        v = (v ^ (v >> 30)) &* mix1
-        v = (v ^ (v >> 27)) &* mix2
-        return v ^ (v >> 31)
+        var mixed = value &+ gamma
+        mixed = (mixed ^ (mixed >> shift1)) &* mix1
+        mixed = (mixed ^ (mixed >> shift2)) &* mix2
+        return mixed ^ (mixed >> shift3)
     }
 
     /// Odd hash multipliers, small enough that `token * multiplier` fits in int64
     /// (`_ngram_multipliers`).
     static func multipliers(vocabularySize: Int, ngramSize: Int, seed: Int) -> [Int64] {
-        let half = UInt64(max(1, Int64.max / Int64(max(vocabularySize, 1)) / 2))
+        let half = UInt64(max(1, Int64.max / Int64(max(vocabularySize, 1)) / productHeadroom))
         let base = UInt64(bitPattern: Int64(seed))
-        return (0 ..< ngramSize).map { index in
-            let mixed = splitmix64(base &+ gamma &* UInt64(index + 1))
-            return Int64(2 * (mixed % half) + 1)
+        return (1 ... ngramSize).map { position in
+            let mixed = splitmix64(base &+ gamma &* UInt64(position))
+            return Int64(oddStep * (mixed % half) + 1)
         }
     }
 
@@ -658,12 +713,12 @@ enum Qwen4ExpNGramMath {
 
     /// Whether `value` is prime (`_is_prime`).
     static func isPrime(_ value: Int) -> Bool {
-        guard value >= 2 else { return false }
-        guard value % 2 != 0 else { return value == 2 }
-        var divisor = 3
+        guard value >= smallestPrime else { return false }
+        guard !value.isMultiple(of: smallestPrime) else { return value == smallestPrime }
+        var divisor = smallestOddPrime
         while divisor * divisor <= value {
-            if value % divisor == 0 { return false }
-            divisor += 2
+            if value.isMultiple(of: divisor) { return false }
+            divisor += smallestPrime
         }
         return true
     }

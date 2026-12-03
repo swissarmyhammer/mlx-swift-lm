@@ -116,7 +116,8 @@ struct HyperConnectionInjectNormKernelTests {
     /// is random around one, in `dtype`.
     private static func norm(streamWidth: Int, dtype: DType) throws -> Qwen4ExpGroupedRMSNorm {
         let width = streamCount * streamWidth
-        let norm = Qwen4ExpGroupedRMSNorm(dimensions: width, groupSize: streamWidth, eps: normEps)
+        let norm = Qwen4ExpGroupedRMSNorm(
+            dimensions: width, groupSize: streamWidth, epsilon: normEps)
         let weight =
             1 + randomArray([width], seed: Seed.weight, spread: normWeightSpread, dtype: .float32)
         try norm.update(

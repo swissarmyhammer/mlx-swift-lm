@@ -51,7 +51,7 @@ final class Qwen4ExpMTPPredictor: Module {
         }
         _hyperConnectionMixer.wrappedValue = Qwen4ExpGatedResidual(
             hiddenSize: text.hiddenSize, streamCount: text.hyperConnectionCount,
-            lowRank: text.hyperConnectionLowRank, eps: text.rmsNormEps, combinesBlock: false)
+            lowRank: text.hyperConnectionLowRank, epsilon: text.rmsNormEps, combinesBlock: false)
         super.init()
     }
 
@@ -159,6 +159,10 @@ public final class Qwen4ExpMTPDraftModel: Module, ResumableMTPDrafterModel,
 
     /// The fused gate and up projections of the experts hold the gate, then the up rows.
     private static let gateUpParts = 2
+
+    /// The output-row axis of a stacked expert tensor `(E, out, in)` and of its scales and
+    /// biases.
+    private static let expertOutputAxis = -2
 
     /// Creates the drafter of a checkpoint's configuration, with random weights.
     ///
@@ -300,7 +304,7 @@ public final class Qwen4ExpMTPDraftModel: Module, ResumableMTPDrafterModel,
             sanitized[name] = Self.foldsNorm(name) ? 1 + value : value
         }
         Self.splitExperts(&sanitized)
-        Qwen4ExpCheckpoint.mergeBlockInject(&sanitized)
+        try Qwen4ExpCheckpoint.mergeBlockInject(&sanitized)
         return sanitized
     }
 
@@ -328,9 +332,10 @@ public final class Qwen4ExpMTPDraftModel: Module, ResumableMTPDrafterModel,
             else { continue }
             switch tensor.projection {
             case .gateUp:
-                let halves = value.split(parts: gateUpParts, axis: -2)
-                weights[tensor.switchName("gate_proj")] = halves[0]
-                weights[tensor.switchName("up_proj")] = halves[1]
+                let halves = value.split(parts: gateUpParts, axis: expertOutputAxis)
+                for (name, half) in zip(["gate_proj", "up_proj"], halves) {
+                    weights[tensor.switchName(name)] = half
+                }
             case .down:
                 weights[tensor.switchName("down_proj")] = value
             }

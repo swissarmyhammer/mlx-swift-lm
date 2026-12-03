@@ -37,14 +37,27 @@ struct Qwen4ExpFusedProjectionTests {
         }
     }
 
+    /// The greedy token of the last row of `logits`, `[1, 1]`.
+    private static func greedyToken(_ logits: MLXArray) -> MLXArray {
+        argMax(logits[0..., -1, 0...], axis: -1).reshaped(1, 1)
+    }
+
+    /// Replaces the projection `key` of `module` with a plain projection of the shape of
+    /// `projection`.
+    private static func replaceProjection(in module: Module, key: String, of projection: Linear)
+        throws
+    {
+        let replacement = Linear(projection.shape.1, projection.shape.0, bias: false)
+        try module.update(modules: ModuleChildren.unflattened([key: replacement]), verify: [])
+    }
+
     /// Runs one compiled decode step after the golden prompt, so the compiled decode segments
     /// hold traces.
     private static func runCompiledDecodeStep(_ model: Qwen4ExpModel) throws {
         let cache = try model.newCache(parameters: nil)
         let streams = model.model.hyperStreams(
             try Qwen4ExpTinyFixture.golden("ids"), cache: cache)
-        let token = argMax(model.logits(ofStreams: streams)[0..., -1, 0...], axis: -1)
-            .reshaped(1, 1)
+        let token = greedyToken(model.logits(ofStreams: streams))
         eval(model.model.hyperStreams(token, cache: cache, compiledDecode: true))
     }
 
@@ -54,10 +67,7 @@ struct Qwen4ExpFusedProjectionTests {
         -> Qwen3NextMLP
     {
         let sharedExpert = try #require(model.model.layers.first).mlp.sharedExpert
-        let projection = sharedExpert.gateProj
-        let replacement = Linear(projection.shape.1, projection.shape.0, bias: false)
-        try sharedExpert.update(
-            modules: ModuleChildren.unflattened(["gate_proj": replacement]), verify: [])
+        try replaceProjection(in: sharedExpert, key: "gate_proj", of: sharedExpert.gateProj)
         return sharedExpert
     }
 
@@ -67,12 +77,12 @@ struct Qwen4ExpFusedProjectionTests {
     ) {
         let cache = try model.newCache(parameters: nil)
         let prefill = model(try Qwen4ExpTinyFixture.golden("ids"), cache: cache)
-        var token = argMax(prefill[0..., -1, 0...], axis: -1).reshaped(1, 1)
+        var token = greedyToken(prefill)
         var decoded: [MLXArray] = []
         for _ in 0 ..< decodeSteps {
             let step = model(token, cache: cache)
             decoded.append(step)
-            token = argMax(step[0..., -1, 0...], axis: -1).reshaped(1, 1)
+            token = greedyToken(step)
         }
         let decode = concatenated(decoded, axis: 1)
         eval(prefill, decode)
@@ -116,13 +126,9 @@ struct Qwen4ExpFusedProjectionTests {
     func replacingTheIndexerProjectionTurnsTheFusionOff() async throws {
         let model = try await Qwen4ExpTinyFixture.loadModel()
         let attention = try #require(model.model.layers.compactMap(\.selfAttn).first)
-        let projection = attention.indexer.indexQKProj
-        let replacement = Linear(
-            projection.shape.1, projection.shape.0, bias: false)
 
-        try attention.update(
-            modules: ModuleChildren.unflattened(["indexer.index_qk_proj": replacement]),
-            verify: [])
+        try Self.replaceProjection(
+            in: attention, key: "indexer.index_qk_proj", of: attention.indexer.indexQKProj)
 
         #expect(!attention.hasFusedProjection)
     }

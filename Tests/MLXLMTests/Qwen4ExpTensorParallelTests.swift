@@ -18,6 +18,23 @@ import Testing
 /// The processes the shares of this file stand for.
 private let groupSize = 2
 
+/// The plan of the n-gram shards of `hasher`'s tables over ``groupSize`` processes.
+private func makeNGramShardPlan(hasher: Qwen4ExpNGramHasher, shardCount: Int) throws
+    -> Qwen4ExpNGramShardPlan
+{
+    try Qwen4ExpNGramShardPlan(hasher: hasher, shardCount: shardCount, groupSize: groupSize)
+}
+
+/// The sum over the processes of the output of each step.
+///
+/// - Parameter rankOutputs: the outputs of each process, one per step, in step order.
+/// - Returns: the summed output of each step.
+private func sumOfRanks(_ rankOutputs: [[MLXArray]]) -> [MLXArray] {
+    rankOutputs[0].indices.map { step in
+        rankOutputs.dropFirst().reduce(rankOutputs[0][step]) { $0 + $1[step] }
+    }
+}
+
 /// The QSA attention head split: the query projection (queries and gate of each head), the key
 /// and value projections and the inputs of the output projection split; the indexer stays
 /// whole.
@@ -119,19 +136,12 @@ struct Qwen4ExpAttentionTensorParallelTests {
         let rankOutputs = try (0 ..< groupSize).map { rank in
             Self.run(try Self.share(of: whole, rank: rank, shares))
         }
-        let sums = expected.indices.map { step in
-            rankOutputs.dropFirst().reduce(rankOutputs[0][step]) { $0 + $1[step] }
-        }
+        let sums = sumOfRanks(rankOutputs)
 
         let largest = zip(sums, expected).map { maxAbsoluteDifference($0, $1) }.max() ?? 0
         #expect(largest < Self.tolerance)
     }
 }
-
-/// The n-gram hash parameters of the real Qwen3.8-Flash-Next text config.
-private let realNGramConfiguration = Qwen4ExpNGramConfiguration(
-    vocabularySize: 248_320, eosTokenId: 248_044, ngramSize: 3, headsPerNgram: 8,
-    embeddingDimensions: 2560, vocabularySizeBase: 20_000_000, seed: 1234)
 
 /// The rows of the n-gram embedding of the real checkpoint that each process keeps:
 /// `split_ngram_parts` 128 shards of 2,500,012 rows, 64 on each process.
@@ -139,6 +149,9 @@ struct Qwen4ExpRealNGramShardTests {
 
     /// The `split_ngram_parts` of the real config.
     private static let shardCount = 128
+
+    /// The rows of each shard of the real checkpoint.
+    private static let realShardRows = 2_500_012
 
     /// The head whose table holds the first row of process 1.
     private static let straddlingHead = 8
@@ -153,8 +166,7 @@ struct Qwen4ExpRealNGramShardTests {
         configuration: realNGramConfiguration, pleLayerIndex: 0)
 
     private static func makePlan() throws -> Qwen4ExpNGramShardPlan {
-        try Qwen4ExpNGramShardPlan(
-            hasher: hasher, shardCount: shardCount, groupSize: groupSize)
+        try makeNGramShardPlan(hasher: hasher, shardCount: shardCount)
     }
 
     /// The heads of which process `rank` holds rows.
@@ -165,7 +177,7 @@ struct Qwen4ExpRealNGramShardTests {
 
     @Test("each shard of the real checkpoint holds 2,500,012 rows")
     func shardRows() throws {
-        #expect(try Self.makePlan().shardRows == 2_500_012)
+        #expect(try Self.makePlan().shardRows == Self.realShardRows)
     }
 
     @Test("process 0 holds rows of heads 0 to 8")
@@ -240,15 +252,17 @@ struct Qwen4ExpNGramEmbeddingTensorParallelTests {
     /// The decode token ids after the prompt.
     private static let decodeTokens: [Int32] = [12, 7, 48]
 
-    private static let configuration = Qwen4ExpNGramConfiguration(
-        vocabularySize: 50, eosTokenId: 7, ngramSize: 3, headsPerNgram: 2,
-        embeddingDimensions: embeddingDimensions, vocabularySizeBase: 11, seed: 1234)
+    /// The hash of the tiny goldens, with tables of ``embeddingDimensions``.
+    private static let configuration = {
+        var configuration = tinyNGramConfiguration
+        configuration.embeddingDimensions = embeddingDimensions
+        return configuration
+    }()
 
     private static func makePlan(_ embedding: Qwen4ExpNGramEmbedding) throws
         -> Qwen4ExpNGramShardPlan
     {
-        try Qwen4ExpNGramShardPlan(
-            hasher: embedding.hasher, shardCount: shardCount, groupSize: groupSize)
+        try makeNGramShardPlan(hasher: embedding.hasher, shardCount: shardCount)
     }
 
     /// The embedding on seeded random weights, quantized as the real tables are.
@@ -336,9 +350,7 @@ struct Qwen4ExpNGramEmbeddingTensorParallelTests {
         let rankOutputs = try (0 ..< groupSize).map {
             Self.run(try Self.share(of: whole, rank: $0))
         }
-        let sums = expected.indices.map { step in
-            rankOutputs.dropFirst().reduce(rankOutputs[0][step]) { $0 + $1[step] }
-        }
+        let sums = sumOfRanks(rankOutputs)
 
         #expect(zip(sums, expected).allSatisfy { arrayEqual($0, $1).item(Bool.self) })
     }

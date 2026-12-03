@@ -38,6 +38,22 @@ struct Qwen4ExpModelTests {
         #expect(qwen4ExpMaxDifference(logits, expected) <= Self.referenceTolerance)
     }
 
+    /// The logits of a greedy decode of `tokens`, one token per step through `caches`.
+    ///
+    /// - Parameters:
+    ///   - model: the model.
+    ///   - tokens: the tokens to decode, `[1, T]`.
+    ///   - caches: the caches of the prompt before `tokens`, which the steps advance.
+    /// - Returns: the logits of every step, `[1, T, vocabularySize]`.
+    private static func decodeLogits(
+        _ model: Qwen4ExpModel, _ tokens: MLXArray, caches: [KVCache]
+    ) -> MLXArray {
+        concatenated(
+            (0 ..< tokens.dim(1)).map {
+                logits(model, tokens[0..., $0 ..< ($0 + 1)], caches: caches)
+            }, axis: 1)
+    }
+
     @Test("the logits without a cache match the reference")
     func uncachedLogitsMatchTheReference() async throws {
         let model = try await Qwen4ExpTinyFixture.loadModel()
@@ -60,10 +76,7 @@ struct Qwen4ExpModelTests {
                 Self.logits(model, ids[0..., $0], caches: caches)
             }, axis: 1)
         let tokens = try Qwen4ExpTinyFixture.golden("decodeTokens")
-        let decoded = concatenated(
-            (0 ..< tokens.dim(1)).map {
-                Self.logits(model, tokens[0..., $0 ..< ($0 + 1)], caches: caches)
-            }, axis: 1)
+        let decoded = Self.decodeLogits(model, tokens, caches: caches)
 
         #expect(
             qwen4ExpMaxDifference(chunked, try Qwen4ExpTinyFixture.golden("chunkedLogits"))
@@ -83,10 +96,7 @@ struct Qwen4ExpModelTests {
             _ = Self.logits(model, ids[0..., chunk], caches: caches)
         }
 
-        let stepped = concatenated(
-            (0 ..< tokens.dim(1)).map {
-                Self.logits(model, tokens[0..., $0 ..< ($0 + 1)], caches: caches)
-            }, axis: 1)
+        let stepped = Self.decodeLogits(model, tokens, caches: caches)
         let oneShot = Self.logits(
             model, concatenated([ids, tokens], axis: 1),
             caches: try model.newCache(parameters: nil))[0..., ids.dim(1)..., 0...]
@@ -161,12 +171,24 @@ extension Qwen4ExpModelTests {
     /// The tokens of the prompt the cache holds before each tail.
     private static let promptLength = 8
 
-    /// The tail lengths: one token, the 33 rows that no trim drops, one tile past them, and a
-    /// tail of many tiles.
-    private static let tailLengths = [1, 33, 97, 600]
+    /// The tail of one token.
+    private static let singleTokenTailLength = 1
+
+    /// The tail of the 33 rows that no trim drops.
+    private static let untrimmedTailLength = 33
+
+    /// The rows of one tile of the LM-head projection.
+    private static let tileRows = 64
 
     /// The tail of many tiles, whose projection the trim shortens.
     private static let longTailLength = 600
+
+    /// The tail lengths: one token, the rows that no trim drops, one tile past them, and a
+    /// tail of many tiles.
+    private static let tailLengths = [
+        singleTokenTailLength, untrimmedTailLength, untrimmedTailLength + tileRows,
+        longTailLength,
+    ]
 
     /// The seed of the weights of the quantized bfloat16 build.
     private static let weightSeed: UInt64 = 20_261_204

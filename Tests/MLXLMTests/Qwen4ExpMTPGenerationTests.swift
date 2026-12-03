@@ -43,15 +43,13 @@ struct Qwen4ExpMTPGenerationTests {
     func greedyMatchesPlainGreedy() async throws {
         let target = try await Qwen4ExpTinyFixture.loadModel()
         let input = LMInput(tokens: MLXArray(Self.prompt))
-        var baseline = try TokenIterator(input: input, model: target, parameters: Self.parameters)
-        var iterator = try MTPSpeculativeTokenIterator(
+        let baseline = try TokenIterator(input: input, model: target, parameters: Self.parameters)
+        let iterator = try MTPSpeculativeTokenIterator(
             input: input, mainModel: target, drafter: try Self.drafter(),
             parameters: Self.parameters, blockSize: Self.blockSize)
 
-        var expected: [Int] = []
-        while let token = baseline.next() { expected.append(token) }
-        var output: [Int] = []
-        while let token = iterator.next() { output.append(token) }
+        let expected = Array(baseline)
+        let output = Array(iterator)
 
         #expect(output == expected)
     }
@@ -62,10 +60,8 @@ struct Qwen4ExpMTPGenerationTests {
     func everyRejectedDraftCountMatchesPlainGreedy(blockSize: Int) async throws {
         let target = try await Qwen4ExpTinyFixture.loadModel()
         let input = LMInput(tokens: MLXArray(Self.prompt))
-        var baseline = try TokenIterator(
-            input: input, model: target, parameters: Self.scriptedParameters)
-        var expected: [Int] = []
-        while let token = baseline.next() { expected.append(token) }
+        let expected = Array(
+            try TokenIterator(input: input, model: target, parameters: Self.scriptedParameters))
         let drafter = ScriptedRejectionDrafter(
             plan: ScriptedDraftPlan(
                 script: Self.prompt.map(Int.init) + expected, promptLength: Self.prompt.count,

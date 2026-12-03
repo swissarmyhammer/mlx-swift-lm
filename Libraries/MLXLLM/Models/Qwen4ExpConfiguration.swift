@@ -141,67 +141,78 @@ public struct Qwen4ExpTextConfiguration: Codable, Sendable {
         static let partialRotaryFactor: Float = 1
     }
 
+    /// Decodes the `text_config` of a `qwen4_exp` checkpoint; a key the config may omit takes
+    /// its default from `Defaults`.
+    ///
+    /// - Parameter decoder: the decoder of the `text_config` object.
+    /// - Throws: `DecodingError` when a required key is missing or has the wrong type.
     public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let container = try decoder.container(keyedBy: CodingKeys.self)
         let extra = try decoder.container(keyedBy: DecodingOnlyKeys.self)
-        hiddenSize = try c.decode(Int.self, forKey: .hiddenSize)
-        hiddenLayers = try c.decode(Int.self, forKey: .hiddenLayers)
-        attentionHeads = try c.decode(Int.self, forKey: .attentionHeads)
-        kvHeads = try c.decode(Int.self, forKey: .kvHeads)
-        headDim = try c.decode(Int.self, forKey: .headDim)
-        vocabularySize = try c.decode(Int.self, forKey: .vocabularySize)
-        rmsNormEps = try c.decode(Float.self, forKey: .rmsNormEps)
-        ropeParameters = try c.decode([String: StringOrNumber].self, forKey: .ropeParameters)
-        eosTokenId = try c.decode(IntOrIntArray.self, forKey: .eosTokenId)
-        expertCount = try c.decode(Int.self, forKey: .expertCount)
-        expertsPerToken = try c.decode(Int.self, forKey: .expertsPerToken)
-        moeIntermediateSize = try c.decode(Int.self, forKey: .moeIntermediateSize)
-        sharedExpertIntermediateSize = try c.decode(
+        hiddenSize = try container.decode(Int.self, forKey: .hiddenSize)
+        hiddenLayers = try container.decode(Int.self, forKey: .hiddenLayers)
+        attentionHeads = try container.decode(Int.self, forKey: .attentionHeads)
+        kvHeads = try container.decode(Int.self, forKey: .kvHeads)
+        headDim = try container.decode(Int.self, forKey: .headDim)
+        vocabularySize = try container.decode(Int.self, forKey: .vocabularySize)
+        rmsNormEps = try container.decode(Float.self, forKey: .rmsNormEps)
+        ropeParameters = try container.decode(
+            [String: StringOrNumber].self, forKey: .ropeParameters)
+        eosTokenId = try container.decode(IntOrIntArray.self, forKey: .eosTokenId)
+        expertCount = try container.decode(Int.self, forKey: .expertCount)
+        expertsPerToken = try container.decode(Int.self, forKey: .expertsPerToken)
+        moeIntermediateSize = try container.decode(Int.self, forKey: .moeIntermediateSize)
+        sharedExpertIntermediateSize = try container.decode(
             Int.self, forKey: .sharedExpertIntermediateSize)
-        linearKeyHeads = try c.decode(Int.self, forKey: .linearKeyHeads)
-        linearValueHeads = try c.decode(Int.self, forKey: .linearValueHeads)
-        linearKeyHeadDim = try c.decode(Int.self, forKey: .linearKeyHeadDim)
-        linearValueHeadDim = try c.decode(Int.self, forKey: .linearValueHeadDim)
-        linearConvKernelSize = try c.decode(Int.self, forKey: .linearConvKernelSize)
-        hyperConnectionCount = try c.decode(Int.self, forKey: .hyperConnectionCount)
-        hyperConnectionLowRank = try c.decode(Int.self, forKey: .hyperConnectionLowRank)
-        indexerHeads = try c.decode(Int.self, forKey: .indexerHeads)
-        indexerKVHeads = try c.decode(Int.self, forKey: .indexerKVHeads)
-        indexerHeadDim = try c.decode(Int.self, forKey: .indexerHeadDim)
-        indexerBudget = try c.decode(Int.self, forKey: .indexerBudget)
-        indexerCompressRatio = try c.decode(Int.self, forKey: .indexerCompressRatio)
-        ngramSize = try c.decode(Int.self, forKey: .ngramSize)
-        headsPerNgram = try c.decode(Int.self, forKey: .headsPerNgram)
-        ngramVocabularySizeBase = try c.decode(Int.self, forKey: .ngramVocabularySizeBase)
-        pleEmbeddingDimensions = try c.decode(Int.self, forKey: .pleEmbeddingDimensions)
-        pleLayerIds = try c.decode([Int].self, forKey: .pleLayerIds)
+        linearKeyHeads = try container.decode(Int.self, forKey: .linearKeyHeads)
+        linearValueHeads = try container.decode(Int.self, forKey: .linearValueHeads)
+        linearKeyHeadDim = try container.decode(Int.self, forKey: .linearKeyHeadDim)
+        linearValueHeadDim = try container.decode(Int.self, forKey: .linearValueHeadDim)
+        linearConvKernelSize = try container.decode(Int.self, forKey: .linearConvKernelSize)
+        hyperConnectionCount = try container.decode(Int.self, forKey: .hyperConnectionCount)
+        hyperConnectionLowRank = try container.decode(Int.self, forKey: .hyperConnectionLowRank)
+        indexerHeads = try container.decode(Int.self, forKey: .indexerHeads)
+        indexerKVHeads = try container.decode(Int.self, forKey: .indexerKVHeads)
+        indexerHeadDim = try container.decode(Int.self, forKey: .indexerHeadDim)
+        indexerBudget = try container.decode(Int.self, forKey: .indexerBudget)
+        indexerCompressRatio = try container.decode(Int.self, forKey: .indexerCompressRatio)
+        ngramSize = try container.decode(Int.self, forKey: .ngramSize)
+        headsPerNgram = try container.decode(Int.self, forKey: .headsPerNgram)
+        ngramVocabularySizeBase = try container.decode(Int.self, forKey: .ngramVocabularySizeBase)
+        pleEmbeddingDimensions = try container.decode(Int.self, forKey: .pleEmbeddingDimensions)
+        pleLayerIds = try container.decode([Int].self, forKey: .pleLayerIds)
         pleConvKernelSize =
-            try c.decodeIfPresent(Int.self, forKey: .pleConvKernelSize)
+            try container.decodeIfPresent(Int.self, forKey: .pleConvKernelSize)
             ?? Defaults.pleConvKernelSize
-        ngramShardCount = try c.decodeIfPresent(Int.self, forKey: .ngramShardCount)
-        seed = try c.decodeIfPresent(Int.self, forKey: .seed) ?? Defaults.seed
+        ngramShardCount = try container.decodeIfPresent(Int.self, forKey: .ngramShardCount)
+        seed = try container.decodeIfPresent(Int.self, forKey: .seed) ?? Defaults.seed
         layerTypes = try HybridAttentionSchedule(
             hiddenLayerCount: hiddenLayers,
             fullAttentionInterval: try extra.decodeIfPresent(
                 Int.self, forKey: .fullAttentionInterval) ?? Defaults.fullAttentionInterval,
-            explicitLayerTypes: try c.decodeIfPresent([String].self, forKey: .layerTypes)
+            explicitLayerTypes: try container.decodeIfPresent([String].self, forKey: .layerTypes)
                 .flatMap { $0.isEmpty ? nil : $0 }
         ).layerTypes
         outputGateType =
-            try c.decodeIfPresent(String.self, forKey: .outputGateType)
+            try container.decodeIfPresent(String.self, forKey: .outputGateType)
             ?? extra.decodeIfPresent(String.self, forKey: .hiddenAct) ?? Defaults.hiddenAct
         tieWordEmbeddings =
-            try c.decodeIfPresent(Bool.self, forKey: .tieWordEmbeddings) ?? false
+            try container.decodeIfPresent(Bool.self, forKey: .tieWordEmbeddings) ?? false
     }
 
     /// `rope_theta` of `rope_parameters`.
     public var ropeTheta: Float {
-        ropeParameters["rope_theta"]?.asFloat() ?? 0
+        ropeParameter("rope_theta") ?? 0
     }
 
     /// `partial_rotary_factor` of `rope_parameters` (1 when it has none).
     public var partialRotaryFactor: Float {
-        ropeParameters["partial_rotary_factor"]?.asFloat() ?? Defaults.partialRotaryFactor
+        ropeParameter("partial_rotary_factor") ?? Defaults.partialRotaryFactor
+    }
+
+    /// The value of `key` in `rope_parameters` as a float, or `nil` when it has none.
+    private func ropeParameter(_ key: String) -> Float? {
+        ropeParameters[key]?.asFloat()
     }
 
     /// Whether layer `index` is a gated delta (linear-attention) layer.
@@ -245,7 +256,7 @@ extension Qwen4ExpTextConfiguration: ModelConfigurationValidating {
     ///
     /// - Throws: `ModelFactoryError.invalidConfiguration` naming the field.
     public func validateModelConfiguration() throws {
-        guard ropeParameters["rope_theta"]?.asFloat() != nil else {
+        guard ropeParameter("rope_theta") != nil else {
             throw ModelFactoryError.invalidConfiguration("rope_parameters has no rope_theta")
         }
         for id in pleLayerIds {

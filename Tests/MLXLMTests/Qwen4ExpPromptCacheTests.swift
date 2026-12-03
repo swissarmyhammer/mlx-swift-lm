@@ -151,8 +151,7 @@ struct Qwen4ExpPromptCacheTests {
         let first = try await respond(session, to: Self.firstTurn)
         let second = try await respond(session, to: Self.secondTurn)
         continuation.finish()
-        var prompts: [[Int]] = []
-        for await render in renders { prompts.append(render) }
+        let prompts = await renders.reduce(into: [[Int]]()) { $0.append($1) }
 
         let firstInfo = try #require(first.info)
         let secondInfo = try #require(second.info)
@@ -180,8 +179,7 @@ struct Qwen4ExpPromptCacheTests {
         let first = try await respond(session, to: Self.firstTurn)
         let second = try await respond(session, to: Self.secondTurn)
         continuation.finish()
-        var prompts: [[Int]] = []
-        for await render in renders { prompts.append(render) }
+        let prompts = await renders.reduce(into: [[Int]]()) { $0.append($1) }
 
         let firstInfo = try #require(first.info)
         let secondInfo = try #require(second.info)

@@ -14,12 +14,18 @@ extension Qwen4ExpCheckpoint {
         "vision_tower", "model.visual", "visual",
     ]
 
+    /// The namespace of the text model in an HF checkpoint.
+    private static let hfWrapperPrefix = "model.language_model"
+
+    /// The namespace of the text model in an mlx-vlm checkpoint.
+    private static let vlmWrapperPrefix = "language_model"
+
     /// The names of the text model: the MTP head and the vision tower dropped, and the HF
-    /// (`model.language_model.`) and mlx-vlm (`language_model.`) wrappers removed.
+    /// (``hfWrapperPrefix``) and mlx-vlm (``vlmWrapperPrefix``) wrappers removed.
     static let nameMapping = CheckpointNameMapping(
         excludedNamespaces.map { .excludePrefix($0) } + [
-            .replacePrefix("model.language_model", with: "model"),
-            .replacePrefix("language_model", with: ""),
+            .replacePrefix(hfWrapperPrefix, with: "model"),
+            .replacePrefix(vlmWrapperPrefix, with: ""),
         ])
 
     /// The norms a checkpoint can store as `w` for a `1 + w` scale (`_FOLD_ONE`); the gated
@@ -47,15 +53,28 @@ extension Qwen4ExpCheckpoint {
     /// The halves of ``expertGateUp``: the gate rows and the up rows.
     private static let gateUpHalves = 2
 
-    /// Whether a checkpoint stores the `1 + w` norms as `w`: HF (`model.language_model.`) and
-    /// mlx-vlm (`language_model.` with `shards.K` n-gram names) do; other checkpoints already
+    /// The output-row axis of a stacked expert weight `(E, out, in)`.
+    private static let expertOutputAxis = -2
+
+    /// The rank of a conv1d weight.
+    private static let convWeightRank = 3
+
+    /// The axis of a torch conv1d weight `(C, 1, K)` that holds its one input channel per
+    /// group, and of the mlx layout `(C, K, 1)` that holds the kernel.
+    private static let convMiddleAxis = 1
+
+    /// The axes of a torch conv1d weight `(C, 1, K)` in the order of the mlx layout `(C, K, 1)`.
+    private static let torchToMLXConvAxes = [0, 2, 1]
+
+    /// Whether a checkpoint stores the `1 + w` norms as `w`: HF (``hfWrapperPrefix``) and
+    /// mlx-vlm (``vlmWrapperPrefix`` with `shards.K` n-gram names) do; other checkpoints already
     /// hold `1 + w`. The reference decides from the names as stored.
     ///
     /// - Parameter names: the names of the checkpoint tensors, before any rename.
     static func storesUnitOffsetNorms(_ names: some Sequence<String>) -> Bool {
         names.contains {
-            $0.hasPrefix("model.language_model.")
-                || ($0.hasPrefix("language_model.") && $0.contains(shardSeparator))
+            $0.hasPrefix("\(hfWrapperPrefix).")
+                || ($0.hasPrefix("\(vlmWrapperPrefix).") && $0.contains(shardSeparator))
         }
     }
 
@@ -77,8 +96,9 @@ extension Qwen4ExpCheckpoint {
     ///   - checkpoint: the checkpoint as stored.
     ///   - model: the model it loads into.
     /// - Returns: the prepared checkpoint.
-    /// - Throws: ``Qwen4ExpCheckpointError`` for an n-gram tensor that does not fit the config,
-    ///   or `ModelCheckpoint.MappingError` when two names collide.
+    /// - Throws: ``Qwen4ExpCheckpointError`` for an n-gram tensor or an n-gram quantization
+    ///   setting that does not fit the config, or `ModelCheckpoint.MappingError` when two names
+    ///   collide.
     static func prepare(_ checkpoint: ModelCheckpoint, for model: Qwen4ExpModel) throws
         -> ModelCheckpoint
     {
@@ -89,30 +109,25 @@ extension Qwen4ExpCheckpoint {
             prepared.weights, foldsNorms: folds, hashers: hashers,
             ngramShardCount: model.configuration.textConfiguration.ngramShardCount,
             tiedWordEmbeddings: model.configuration.textConfiguration.tieWordEmbeddings)
-        prepared.perLayerQuantization = prepared.perLayerQuantization.map {
-            perHeadQuantization($0, hashers: hashers)
+        prepared.perLayerQuantization = try prepared.perLayerQuantization.map {
+            try perHeadQuantization($0, hashers: hashers)
         }
         return prepared
     }
 
-    /// The reference `sanitize` of the tensors of a checkpoint as stored.
+    /// The reference `sanitize` of the tensors of a checkpoint as stored: ``prepare(_:for:)``
+    /// of a checkpoint of these tensors alone.
     ///
     /// - Parameters:
     ///   - weights: the checkpoint tensors.
     ///   - model: the model they load into.
     /// - Returns: the tensors of the model.
-    /// - Throws: ``Qwen4ExpCheckpointError`` for an n-gram tensor that does not fit the config.
+    /// - Throws: ``Qwen4ExpCheckpointError`` for an n-gram tensor that does not fit the config,
+    ///   or `ModelCheckpoint.MappingError` when two names collide.
     static func sanitize(_ weights: [String: MLXArray], for model: Qwen4ExpModel) throws
         -> [String: MLXArray]
     {
-        let renamed = Dictionary(
-            weights.compactMap { key, value in textModelName(key).map { ($0, value) } },
-            uniquingKeysWith: { first, _ in first })
-        return try sanitizeTextWeights(
-            renamed, foldsNorms: storesUnitOffsetNorms(weights.keys),
-            hashers: model.ngramHashers,
-            ngramShardCount: model.configuration.textConfiguration.ngramShardCount,
-            tiedWordEmbeddings: model.configuration.textConfiguration.tieWordEmbeddings)
+        try prepare(ModelCheckpoint(weights: weights), for: model).weights
     }
 
     /// The rules of the reference `sanitize` after the rename: the hash constants checked and
@@ -133,7 +148,7 @@ extension Qwen4ExpCheckpoint {
             if splitExperts(key: key, value: value, into: &out) { continue }
             out[key] = modelLayout(key: key, value: value, foldsNorms: foldsNorms)
         }
-        mergeBlockInject(&out)
+        try mergeBlockInject(&out)
         try splitNGramShards(&out, hashers: hashers, shardCount: ngramShardCount)
         return filterLMHeadWeights(from: out, tiedWordEmbeddings: tiedWordEmbeddings)
     }
@@ -141,11 +156,13 @@ extension Qwen4ExpCheckpoint {
     /// `value` in the layout and scale of the model: a torch conv `(C, 1, K)` moved to the mlx
     /// layout `(C, K, 1)`, and a `w` norm folded to `1 + w` when `foldsNorms`.
     private static func modelLayout(key: String, value: MLXArray, foldsNorms: Bool) -> MLXArray {
-        if key.hasSuffix("conv1d.weight"), value.ndim == 3, value.dim(1) == 1 {
-            return value.transposed(0, 2, 1)
+        if key.hasSuffix("conv1d.weight"), value.ndim == convWeightRank,
+            value.dim(convMiddleAxis) == 1
+        {
+            return value.transposed(axes: torchToMLXConvAxes)
         }
         if foldsNorms, foldedNormSuffixes.contains(where: key.hasSuffix) {
-            return value + MLXArray(1, dtype: value.dtype)
+            return value + MLXArray.ones([], dtype: value.dtype)
         }
         return value
     }
@@ -158,7 +175,7 @@ extension Qwen4ExpCheckpoint {
     ) -> Bool {
         if key.hasSuffix("mlp.\(expertGateUp)") {
             let base = key.dropLast(expertGateUp.count)
-            let middle = value.dim(-2) / gateUpHalves
+            let middle = value.dim(expertOutputAxis) / gateUpHalves
             out["\(base)switch_mlp.gate_proj.weight"] = value[.ellipsis, ..<middle, 0...]
             out["\(base)switch_mlp.up_proj.weight"] = value[.ellipsis, middle..., 0...]
             return true
@@ -186,7 +203,7 @@ extension Qwen4ExpCheckpoint {
     ) throws {
         let firstShard = "\(shardSeparator)0.weight"
         for key in Array(weights.keys) where key.hasSuffix(firstShard) {
-            let tables = "\(key.dropLast(firstShard.count)).ngram_embedding."
+            let tables = tablesPrefix(ofFirstShard: key, suffix: firstShard)
             let shardPrefix = "\(tables)shards."
             let count = weights.keys.filter {
                 $0.hasPrefix(shardPrefix) && $0.hasSuffix(".weight")
@@ -229,21 +246,35 @@ extension Qwen4ExpCheckpoint {
 
     /// The per-layer quantization with the setting of each n-gram table moved from its shards
     /// to its per-head tables.
+    ///
+    /// - Throws: ``Qwen4ExpCheckpointError/noPLELayer(key:)`` for the setting of the shards of a
+    ///   layer that has no PLE, which no table would take.
     private static func perHeadQuantization(
         _ plan: BaseConfiguration.PerLayerQuantization, hashers: [Int: Qwen4ExpNGramHasher]
-    ) -> BaseConfiguration.PerLayerQuantization {
+    ) throws -> BaseConfiguration.PerLayerQuantization {
         var plan = plan
         let firstShard = "\(shardSeparator)0"
         for key in Array(plan.perLayerQuantization.keys) where key.contains(shardSeparator) {
             guard let option = plan.perLayerQuantization.removeValue(forKey: key),
-                key.hasSuffix(firstShard), let hasher = try? hasher(of: key, in: hashers)
+                key.hasSuffix(firstShard)
             else { continue }
-            let tables = "\(key.dropLast(firstShard.count)).ngram_embedding."
+            let hasher = try hasher(of: key, in: hashers)
+            let tables = tablesPrefix(ofFirstShard: key, suffix: firstShard)
             for head in hasher.headVocabularySizes.indices {
                 plan.perLayerQuantization["\(tables)\(head)"] = option
             }
         }
         return plan
+    }
+
+    /// The prefix of the per-head n-gram tables, `<layer>.ngram_embedding.`, of the name of a
+    /// first shard.
+    ///
+    /// - Parameters:
+    ///   - key: the name of the first shard, a tensor or a quantized layer.
+    ///   - suffix: the end of `key` from ``shardSeparator`` on, such as `.ngram_embedding.shards.0`.
+    private static func tablesPrefix(ofFirstShard key: String, suffix: String) -> String {
+        "\(key.dropLast(suffix.count)).ngram_embedding."
     }
 
     /// The hash of the PLE layer that `key` belongs to.
