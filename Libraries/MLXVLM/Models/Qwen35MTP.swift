@@ -309,7 +309,7 @@ func qwen35MTPPositionIds(
     batchSize: Int,
     positionDeltas: MLXArray?
 ) -> MLXArray {
-    var base = MLXArray.arange(length, dtype: .int32)[.newAxis, 0...] + Int32(offset)
+    var base = MLXArray(0 ..< length).asType(.int32)[.newAxis, 0...] + Int32(offset)
     base = broadcast(base, to: [batchSize, length])
     if var delta = positionDeltas {
         delta = delta.asType(.int32)

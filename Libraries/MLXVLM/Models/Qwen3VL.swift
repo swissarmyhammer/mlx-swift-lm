@@ -1389,7 +1389,7 @@ enum Qwen3VLLanguage {
                         let seqLength = inputEmbeddings!.dim(1)
                         let currentOffset = cache.first?.offset ?? 0
 
-                        var base = MLXArray.arange(seqLength, dtype: .int32)
+                        var base = MLXArray(0 ..< seqLength).asType(.int32)
                         base = tiled(base[.newAxis, 0...], repetitions: [batch, 1])
                         let offsetValue = MLXArray(currentOffset).asType(.int32)
                         base = base + offsetValue
@@ -1451,7 +1451,7 @@ extension Qwen3VLLanguage {
 
         let (batchSize, seqLength) = (inputIds.dim(0), inputIds.dim(1))
 
-        var positionIds = MLXArray.arange(seqLength, dtype: .int32)
+        var positionIds = MLXArray(0 ..< seqLength).asType(.int32)
         positionIds = broadcast(positionIds[.newAxis, 0...], to: [batchSize, seqLength])
 
         guard inputIds.ndim > 0, imageGridTHW != nil || videoGridTHW != nil else {
@@ -1485,8 +1485,7 @@ extension Qwen3VLLanguage {
             // Count images and videos in this sequence
             let visionStartMask = (batchInputIds .== MLXArray(visionStartTokenId))
             let visionStartWeighted = `where`(
-                visionStartMask, MLXArray.arange(seqLength, dtype: .int32),
-                zeros(like: batchInputIds))
+                visionStartMask, MLXArray(0 ..< seqLength), zeros(like: batchInputIds))
             let visionStartIdx = argMax(visionStartWeighted).item(Int.self)
 
             guard visionStartIdx < seqLength - 1 else {

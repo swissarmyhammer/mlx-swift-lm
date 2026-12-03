@@ -177,7 +177,7 @@ public class ArraysCache: BaseKVCache {
 
     /// Create attention mask based on left padding or prepared sequence lengths
     public func makeMask(N: Int) -> MLXArray? {
-        let positions = MLXArray.arange(N, dtype: .int32)
+        let positions = MLXArray(0 ..< N)
         if let leftPadding {
             return positions .>= leftPadding[0..., .newAxis]
         } else if let lengths {

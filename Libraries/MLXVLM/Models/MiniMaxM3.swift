@@ -1817,8 +1817,8 @@ struct MiniMaxM3Indexer {
             idxQueries.asType(.float32), idxKeys.asType(.float32).swappedAxes(-1, -2))
         scores = scores * scale
 
-        let qPositions = MLXArray.arange(qStart, qStart + L, dtype: .int32)
-        let kPositions = MLXArray.arange(totalLen, dtype: .int32)
+        let qPositions = MLXArray(Int32(qStart) ..< Int32(qStart + L))
+        let kPositions = MLXArray(Int32(0) ..< Int32(totalLen))
         let tokenCausal = kPositions.reshaped(1, totalLen) .<= qPositions.reshaped(L, 1)
         scores = which(tokenCausal, scores, neg)
 
@@ -1830,7 +1830,7 @@ struct MiniMaxM3Indexer {
                 value: neg)
         }
 
-        let blocks = MLXArray.arange(numBlocks, dtype: .int32)
+        let blocks = MLXArray(Int32(0) ..< Int32(numBlocks))
         let curBlock = qPositions.floorDivide(blockSize)
         let causalBlock = blocks.reshaped(1, numBlocks) .<= curBlock.reshaped(L, 1)
 
@@ -1877,15 +1877,15 @@ struct MiniMaxM3Indexer {
     func buildBlockMask(blockIndices: MLXArray, keyLength: Int, qStart: Int) -> MLXArray {
         let (B, L, _) = (blockIndices.dim(0), blockIndices.dim(1), blockIndices.dim(2))
         let numBlocks = (keyLength + blockSize - 1) / blockSize
-        let blocks = MLXArray.arange(numBlocks, dtype: .int32)
+        let blocks = MLXArray(Int32(0) ..< Int32(numBlocks))
         let blockKeep = (blockIndices[.ellipsis, .newAxis] .== blocks).any(axis: -2)
 
-        let kPositions = MLXArray.arange(keyLength, dtype: .int32)
+        let kPositions = MLXArray(Int32(0) ..< Int32(keyLength))
         let keyBlocks = broadcast(
             kPositions.floorDivide(blockSize).reshaped(1, 1, keyLength), to: [B, L, keyLength])
         let keyKeep = takeAlong(blockKeep, keyBlocks, axis: -1)
 
-        let qPositions = MLXArray.arange(qStart, qStart + L, dtype: .int32)
+        let qPositions = MLXArray(Int32(qStart) ..< Int32(qStart + L))
         let causal = kPositions.reshaped(1, keyLength) .<= qPositions.reshaped(L, 1)
 
         return (keyKeep & causal).reshaped(B, 1, L, keyLength)

@@ -893,8 +893,7 @@ final class Gemma4AudioAttention: Module {
         let blocks = (length + chunk - 1) / chunk
         let row = MLXArray(0 ..< chunk).reshaped(1, chunk, 1)
         let column = MLXArray(0 ..< chunk + past + future).reshaped(1, 1, -1)
-        let key =
-            MLXArray.arange(blocks, dtype: .int32).reshaped(blocks, 1, 1) * chunk - past + column
+        let key = MLXArray(0 ..< blocks).reshaped(blocks, 1, 1) * chunk - past + column
         let distance = row + past - column
         let window =
             ((distance .>= 0) .&& (distance .< past))
