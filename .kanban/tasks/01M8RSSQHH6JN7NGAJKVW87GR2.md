@@ -1,8 +1,8 @@
 ---
 assignees:
 - claude-code
-position_column: todo
-position_ordinal: '8480'
+position_column: done
+position_ordinal: ffffffa780
 title: 'Bump the mlx-swift pin to the #4746 cherry-pick (C++ ops missing stream arg)'
 ---
 When mlx-db's cherry-pick of mlx 303763f1a "Fix C++ op implementations missing stream arg (#4746)" lands in swissarmyhammer/mlx-swift, move stable's Package.resolved to that mlx-swift sha. Run the five test bundles and scripts/shard-check.sh --tiny qwen4_exp with MLX_METAL_FAST_SYNCH=1, push, and tell foundationmodelscluster-a7 and foundationmodelsacpagent-a1 the sha.

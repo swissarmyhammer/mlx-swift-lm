@@ -1,0 +1,1 @@
+{"id":"01M8SBNABKGRS7Z9FSMV4A1S60","timestamp":"2026-12-01T17:50:23.603131Z","op":"create","item_id":"01M8SBNABJJ54NRKKX0PFG066B","forward_patch":"--- original\n+++ modified\n@@ -0,0 +1,2 @@\n+color: bfd4f2\n+tag_name: wont-do\n","reverse_patch":"--- original\n+++ modified\n@@ -1,2 +0,0 @@\n-color: bfd4f2\n-tag_name: wont-do\n","transaction_id":null}

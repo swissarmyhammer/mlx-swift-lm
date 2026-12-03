@@ -1,0 +1,1 @@
+{"id":"01M8S0DJ013MVWGQJC3CDXQ8XY","timestamp":"2026-12-01T14:33:54.945949Z","op":"create","item_id":"01M8S0DJ013V259E8M3C7VHHWM","forward_patch":"--- original\n+++ modified\n@@ -0,0 +1,2 @@\n+color: 0e8a16\n+tag_name: '4802'\n","reverse_patch":"--- original\n+++ modified\n@@ -1,2 +0,0 @@\n-color: 0e8a16\n-tag_name: '4802'\n","transaction_id":null}

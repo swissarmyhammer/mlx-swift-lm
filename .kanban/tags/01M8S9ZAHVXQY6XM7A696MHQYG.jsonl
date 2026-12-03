@@ -1,0 +1,1 @@
+{"id":"01M8S9ZAHVMDB1TM4EYJ1Z12PJ","timestamp":"2026-12-01T17:20:54.331551Z","op":"create","item_id":"01M8S9ZAHVXQY6XM7A696MHQYG","forward_patch":"--- original\n+++ modified\n@@ -0,0 +1,2 @@\n+color: f9c513\n+tag_name: '4711'\n","reverse_patch":"--- original\n+++ modified\n@@ -1,2 +0,0 @@\n-color: f9c513\n-tag_name: '4711'\n","transaction_id":null}

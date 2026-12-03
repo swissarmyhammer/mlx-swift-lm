@@ -19,8 +19,68 @@ comments:
     - evidence: commit 11aac5ae on worktree-agent-aa5cc3070138a977a (based on qwen4-exp 4a627e5f); 3 files — Libraries/MLXLLM/Models/Qwen4ExpAttention.swift, Tests/MLXLMTests/Qwen4ExpAttentionTests.swift, Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift. Qwen4ExpAttentionTests 16/16 pass; full run: MLXLMTests 1288 XCTest + 2874 Swift Testing pass (3 pre-existing known issues), MLXGuidedGenerationTests 96, MLXFoundationModelsTests 776, CXGrammarTests 7, MLXHuggingFaceMacrosTests 11 — all pass.
     - next: review. Open items for later cards: MTP staged rounds refuse CacheList entries (fallback to unstaged); fused q/k/v(+index_qk) projection not added; TurboQuant handling of the indexer child unverified.
   timestamp: 2026-11-30T17:34:20.709268+00:00
-position_column: review
-position_ordinal: '80'
+- actor: claude-code
+  id: 01m8w2yq1grjhgjfdrqf44c6ew
+  text: |-
+    ### review — findings
+    - evidence: review file on stable efdeb61c (2 passes). Libraries/MLXLLM/Models/Qwen4ExpAttention.swift: 5 findings — :51 code-hygiene/magic-numbers-swift, :89 code-hygiene/disallowed-constructs-swift, :224 swift/error-handling, :409 swift/naming-clarity, :746 swift/naming-clarity. Tests/MLXLMTests/Qwen4ExpAttention*.swift: 820 findings — 819 code-hygiene/magic-numbers-swift in Qwen4ExpAttentionReferenceValues.swift (lines 34 onward), 1 swift/immutability at Qwen4ExpAttentionTests.swift:62. Total 825 open.
+    - next: implement — resolve every item in the two dated `## Review Findings (2026-12-02 ...)` sections, then re-review.
+  timestamp: 2026-12-02T19:15:57.616714+00:00
+- actor: claude-code
+  id: 01m8w8hmtna2xsng64wp9gbakc
+  text: |-
+    ### review — stuck
+    - evidence: `review sha efdeb61c..426c1647` (branch `qwen4-exp-qsa-findings`) returned 810 findings (2036 confirmed, 2 refuted). 808 of them cite the main checkout's working tree, not the commit. The main checkout at /Users/wballard/github/swissarmyhammer/mlx-swift-lm is on `qwen4-exp-perf3`, where `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift` still has the old 1014 lines and `Qwen4ExpAttention.swift:51` is still `private let swappedTokensAndHeads = [0, 2, 1, 3]`. In 426c1647, `Qwen4ExpAttentionReferenceValues.swift` is a 125-line typed loader with no numeric literal (the findings cite lines 34..1011), and line 51 of `Qwen4ExpAttention.swift` is a doc comment inside the named `ProjectedAxis` constants. Passing `cwd` to the review tool is ignored, and the isolation rules of this agent forbid touching the main checkout. So no review run from this worktree can see the commit, and the stale items come back on every run.
+    - The other 2 findings apply to the commit, and I fixed both: `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:35` `reuse/reuse` (Qwen4ExpAttentionConfiguration is now Decodable and the mirror struct is gone) and `Tests/MLXLMTests/Qwen4ExpAttentionTests.swift:369` `completeness/inverse-operation-coverage` (wrong-mode meta states for the restore and setter paths of both modes).
+    - next: a person must rerun `/review ^h31nqgp efdeb61c..<head>` from a checkout of `qwen4-exp-qsa-findings` (or with the main checkout on that branch) so that the engine reads the committed files.
+  timestamp: 2026-12-02T20:53:40.821708+00:00
+- actor: claude-code
+  id: 01m8wcfb0v2r1x1b4t4wpswrm7
+  text: |-
+    ### review — stuck
+    - evidence: `review sha efdeb61c..7c78e8af` (explicit range; branch `qwen4-exp-qsa-findings` pushed to origin) returned 817 findings: 816 `code-hygiene/magic-numbers-swift` on `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift` and 1 on `Libraries/MLXLLM/Models/Qwen4ExpAttention.swift:51`. No other rule fired. As before, the engine read the main checkout's working tree (branch `qwen4-exp-perf3`). There, line 51 is still `private let swappedTokensAndHeads = [0, 2, 1, 3]` and the reference values file still has 1014 lines. In 7c78e8af the reference values file has no numeric literal, the goldens are in `Tests/MLXLMTests/Resources/Qwen4ExpAttentionReference.json`, and line 51 is a doc comment inside the named `ProjectedAxis` constants. The two semantic findings of the first pass (`reuse/reuse` at ReferenceValues:35, `completeness/inverse-operation-coverage` at Tests:369) are fixed in 7c78e8af and did not come back.
+    - tests: all five bundles green on 7c78e8af — MLXLMTests 1311 XCTest + 3198 Swift Testing (3 known issues, which existed before this change), MLXGuidedGenerationTests 96, MLXFoundationModelsTests 779, CXGrammarTests 7, MLXHuggingFaceMacrosTests 11.
+    - next: a person must run `/review ^h31nqgp efdeb61c..7c78e8af` with the main checkout (the tree the review engine reads) on `qwen4-exp-qsa-findings`. That gives a valid verdict. From an isolated worktree the engine cannot read the committed files.
+  timestamp: 2026-12-02T22:02:19.547828+00:00
+- actor: claude-code
+  id: 01m8wckw00w43w8wn50behx5be
+  text: |-
+    ### review — findings
+    - evidence: review sha efdeb61c..7c78e8af — 1 finding (1 confirmed, 0 refuted): Libraries/MLXLLM/Models/Qwen4ExpAttention.swift:250 `completeness/public-output-contract`
+    - next: implement the 2026-12-02 16:03 Review Findings item; card stays in review
+  timestamp: 2026-12-02T22:04:48.000215+00:00
+- actor: claude-code
+  id: 01m8wg74kvsdeenxapk50610d9
+  text: |-
+    ### implement — changed
+    - evidence: 92ffc558 on `qwen4-exp-qsa-findings` (pushed) fixes `Libraries/MLXLLM/Models/Qwen4ExpAttention.swift:250` `completeness/public-output-contract`. The `metaState` setter no longer uses `try?`: it catches the `KVCacheError` of `validatedOffset(_:)`, logs `logger.warning` with the rejected meta state and the error, and keeps the cache. The logger is made at each use, so it writes through the `MLXLogger.factory` installed at that time. A stored logger would bind its handler at first use, and the test would then depend on the order the tests run in. Test first: `testSettingAMalformedMetaStateLogsAWarning` installs a recording factory, which passes every message on to the previous handler. It was RED (`[]` vs five warnings) before the fix.
+    - tests: all five bundles green on 92ffc558 — MLXLMTests 1312 XCTest + 3198 Swift Testing (3 known issues, which existed before this change), MLXGuidedGenerationTests 96, MLXFoundationModelsTests 779, CXGrammarTests 7, MLXHuggingFaceMacrosTests 11. swift-format clean.
+    - next: the coordinator reviews `efdeb61c..92ffc558` in the main checkout.
+  timestamp: 2026-12-02T23:07:45.147026+00:00
+- actor: claude-code
+  id: 01m8wgc9vsk9ehqc270nbyhz9w
+  text: |-
+    ### review — findings
+    - evidence: review sha 7c78e8af..92ffc558 — 1 finding (1 confirmed, 0 refuted): Tests/MLXLMTests/Qwen4ExpAttentionTests.swift:444 (code-hygiene/disallowed-constructs-swift, no_unchecked_sendable)
+    - next: implement the unchecked item in `## Review Findings (2026-12-02 17:08)`; task stays in review
+  timestamp: 2026-12-02T23:10:34.361369+00:00
+- actor: claude-code
+  id: 01m8wksm1ncf9mg4kdgwbb0tyz
+  text: |-
+    ### implement — changed
+    - evidence: a95cd3b8 on `qwen4-exp-qsa-findings` (pushed) fixes `Tests/MLXLMTests/Qwen4ExpAttentionTests.swift:444` `code-hygiene/disallowed-constructs-swift` no_unchecked_sendable. `Qwen4ExpLogRecorder` keeps its levels in an `OSAllocatedUnfairLock` (the pattern of SampleTests and GenerationBufferPoolClearingTests), so it is a plain `Sendable` final class. No `@unchecked` is left in the file.
+    - tests: all five bundles green on a95cd3b8 — MLXLMTests 1312 XCTest + 3198 Swift Testing (3 known issues, which existed before this change), MLXGuidedGenerationTests 96, MLXFoundationModelsTests 779, CXGrammarTests 7, MLXHuggingFaceMacrosTests 11. swift-format clean.
+    - next: the coordinator reviews `92ffc558..a95cd3b8` in the main checkout.
+  timestamp: 2026-12-03T00:10:16.501640+00:00
+- actor: claude-code
+  id: 01m8wkv1r3d5e5kqeykrbsvzjk
+  text: |-
+    ### review — clean
+    - evidence: review sha 92ffc558..a95cd3b8 — 0 findings (0 confirmed, 0 refuted, 7 attempted, 0 failed); 827/827 prior items checked
+    - next: card moved to done
+  timestamp: 2026-12-03T00:11:03.299031+00:00
+position_column: done
+position_ordinal: ffffffb380
 title: 'qwen4_exp: QSA sparse attention (indexer + gated attention) and its cache'
 ---
 Part of ^bwxh369 (umbrella). Branch: qwen4-exp.
@@ -36,3 +96,853 @@ Scope: new Swift file(s) in Libraries/MLXLLM/Models/ (e.g. Qwen4ExpAttention.swi
 TDD: goldens from the Python reference on a tiny config with a small budget (e.g. budget 8, ratio 2) so the sparse path is hit, over a multi-step prefill plus decode with a cache. Run the reference with `uv run --with mlx --with numpy` and PYTHONPATH set to the clone; keep scripts in the scratchpad. Required tests: the indexer mask equals the reference (exact booleans); attention output matches the reference to tolerance, sparse and dense; chunked prefill plus decode equals a one-shot run; trimming both caches by n and re-decoding gives the same output as never having decoded those tokens.
 
 Build and test per CLAUDE.md. swift-format before committing. Commit on qwen4-exp. #qwen4-exp
+
+## Review Findings (2026-12-02 12:59)
+
+> Scope: `review file Libraries/MLXLLM/Models/Qwen4ExpAttention.swift` — reviewed the whole of each named file. 1 file(s) reviewed, 0 not reviewed.
+
+- [x] `Libraries/MLXLLM/Models/Qwen4ExpAttention.swift:51` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Libraries/MLXLLM/Models/Qwen4ExpAttention.swift:89` `code-hygiene/disallowed-constructs-swift` — force_try: Force tries should be avoided.
+- [x] `Libraries/MLXLLM/Models/Qwen4ExpAttention.swift:224` `swift/error-handling` — The `metaState` setter calls `preconditionFailure` on a malformed meta state. The meta state comes from a prompt cache file, which is bad input, and a bad file should yield a typed error, not a process crash. The `restore` path validates first, so this is reachable only by a direct set, but the failure mode is still a crash. Keep the setter non-throwing as the base class requires, but have it ignore a malformed value only after the throwing `validatePromptCacheRestore` has rejected it; or move this check into a `throws` restore path so bad file contents surface as a `KVCacheError` instead of a `preconditionFailure`.
+- [x] `Libraries/MLXLLM/Models/Qwen4ExpAttention.swift:409` `swift/naming-clarity` — The single-letter local `c` abbreviates `configuration`. Clarity over brevity: a reader must learn what `c` stands for before reading the initializer's assignments. Use the full name: `let configuration = configuration` is not allowed, so drop the alias and read `configuration.indexerHeads`, `configuration.indexerHeadDim`, etc., or name the parameter `config` and alias it as `config`.
+- [x] `Libraries/MLXLLM/Models/Qwen4ExpAttention.swift:746` `swift/naming-clarity` — The single-letter local `c` abbreviates `configuration` in `Qwen4ExpAttention.init`. The same abbreviation repeats here, so the initializer reads as a cryptic alias. Read the fields from the parameter directly, or bind a descriptive name such as `config`, instead of the one-letter `c`.
+
+## Review Findings (2026-12-02 13:06)
+
+> Scope: `review file Tests/MLXLMTests/Qwen4ExpAttention*.swift` — reviewed the whole of each named file. 2 file(s) reviewed, 0 not reviewed.
+
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:34` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:35` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:36` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:37` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:38` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:39` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:40` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:55` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:60` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:63` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:64` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:65` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:66` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:67` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:68` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:69` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:70` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:71` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:72` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:73` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:74` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:75` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:76` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:77` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:78` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:79` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:80` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:81` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:82` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:83` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:84` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:85` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:86` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:87` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:88` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:89` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:90` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:91` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:92` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:93` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:94` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:95` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:96` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:97` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:98` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:99` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:105` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:106` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:107` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:108` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:109` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:110` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:111` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:112` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:113` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:114` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:115` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:116` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:117` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:123` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:124` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:125` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:126` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:127` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:128` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:129` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:130` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:131` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:132` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:133` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:134` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:135` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:138` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:148` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:149` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:150` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:151` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:152` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:153` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:154` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:155` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:156` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:157` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:158` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:159` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:160` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:161` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:162` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:163` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:164` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:165` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:166` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:167` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:168` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:169` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:170` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:171` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:172` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:173` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:174` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:175` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:176` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:177` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:178` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:179` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:180` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:181` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:182` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:183` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:184` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:185` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:186` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:187` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:188` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:189` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:190` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:191` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:192` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:193` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:194` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:195` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:196` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:197` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:198` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:199` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:200` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:201` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:202` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:203` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:204` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:205` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:206` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:207` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:208` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:209` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:210` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:211` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:212` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:213` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:214` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:215` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:216` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:217` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:218` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:219` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:220` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:221` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:222` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:223` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:224` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:227` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:236` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:237` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:238` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:239` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:240` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:241` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:242` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:243` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:244` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:245` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:246` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:247` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:248` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:249` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:250` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:251` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:252` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:253` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:254` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:255` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:256` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:257` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:258` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:259` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:260` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:261` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:262` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:263` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:264` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:265` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:266` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:267` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:268` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:269` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:270` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:271` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:272` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:273` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:274` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:275` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:276` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:277` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:278` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:279` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:280` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:281` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:282` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:283` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:284` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:285` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:286` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:287` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:288` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:289` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:290` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:291` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:292` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:293` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:294` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:295` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:296` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:297` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:298` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:299` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:307` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:308` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:309` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:310` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:311` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:312` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:313` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:314` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:315` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:316` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:317` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:318` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:319` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:327` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:328` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:329` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:330` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:331` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:332` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:333` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:334` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:335` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:336` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:337` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:338` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:339` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:347` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:348` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:349` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:350` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:351` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:352` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:353` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:354` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:355` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:356` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:357` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:358` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:359` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:367` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:368` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:369` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:370` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:371` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:372` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:373` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:374` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:375` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:376` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:377` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:378` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:379` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:386` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:410` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:411` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:412` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:413` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:414` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:415` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:416` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:417` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:418` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:419` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:420` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:421` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:422` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:423` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:424` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:425` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:426` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:427` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:428` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:429` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:430` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:431` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:432` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:433` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:434` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:435` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:436` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:437` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:438` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:439` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:440` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:441` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:442` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:443` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:444` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:445` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:446` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:447` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:448` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:449` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:450` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:451` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:452` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:453` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:454` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:455` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:456` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:457` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:458` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:459` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:460` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:461` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:462` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:463` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:464` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:465` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:466` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:467` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:468` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:469` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:470` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:471` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:472` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:473` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:474` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:475` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:476` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:477` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:478` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:479` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:480` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:481` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:482` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:483` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:484` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:485` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:486` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:487` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:488` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:489` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:490` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:491` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:492` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:493` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:494` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:495` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:496` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:497` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:498` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:499` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:500` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:501` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:502` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:503` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:504` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:505` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:506` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:507` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:508` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:509` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:510` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:511` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:512` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:513` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:514` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:515` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:516` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:517` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:518` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:519` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:520` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:521` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:522` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:523` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:524` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:525` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:526` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:527` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:528` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:529` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:530` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:531` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:532` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:533` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:534` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:535` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:536` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:537` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:538` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:539` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:540` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:541` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:542` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:543` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:544` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:545` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:546` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:547` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:548` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:549` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:550` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:551` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:552` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:553` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:554` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:555` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:556` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:557` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:558` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:559` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:560` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:561` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:562` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:563` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:564` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:565` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:566` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:567` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:568` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:569` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:570` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:571` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:572` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:573` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:574` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:575` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:576` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:577` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:578` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:579` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:580` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:581` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:582` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:583` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:584` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:585` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:586` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:587` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:588` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:589` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:590` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:591` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:592` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:593` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:594` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:595` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:596` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:597` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:598` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:599` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:600` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:601` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:602` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:603` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:604` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:605` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:606` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:607` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:608` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:609` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:610` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:611` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:612` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:613` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:614` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:615` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:616` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:617` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:618` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:619` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:620` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:621` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:622` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:623` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:624` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:625` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:626` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:627` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:628` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:629` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:630` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:631` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:632` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:633` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:634` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:635` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:636` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:637` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:638` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:639` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:640` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:641` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:642` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:643` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:644` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:645` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:646` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:647` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:648` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:649` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:650` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:651` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:652` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:653` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:654` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:655` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:656` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:657` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:658` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:659` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:660` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:661` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:668` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:690` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:691` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:692` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:693` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:694` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:695` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:696` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:697` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:698` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:699` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:700` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:701` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:702` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:703` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:704` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:705` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:706` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:707` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:708` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:709` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:710` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:711` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:712` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:713` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:714` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:715` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:716` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:717` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:718` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:719` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:720` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:721` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:722` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:723` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:724` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:725` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:726` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:727` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:728` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:729` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:730` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:731` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:732` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:733` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:734` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:735` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:736` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:737` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:738` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:739` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:740` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:741` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:742` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:743` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:744` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:745` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:746` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:747` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:748` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:749` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:750` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:751` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:752` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:753` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:754` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:755` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:756` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:757` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:758` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:759` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:760` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:761` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:762` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:763` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:764` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:765` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:766` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:767` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:768` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:769` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:770` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:771` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:772` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:773` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:774` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:775` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:776` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:777` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:778` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:779` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:780` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:781` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:782` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:783` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:784` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:785` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:786` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:787` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:788` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:789` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:790` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:791` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:792` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:793` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:794` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:795` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:796` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:797` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:798` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:799` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:800` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:801` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:802` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:803` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:804` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:805` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:806` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:807` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:808` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:809` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:810` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:811` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:812` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:813` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:814` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:815` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:816` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:817` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:818` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:819` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:820` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:821` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:822` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:823` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:824` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:825` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:826` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:827` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:828` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:829` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:830` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:831` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:832` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:833` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:834` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:835` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:836` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:837` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:838` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:839` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:840` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:841` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:842` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:843` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:844` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:845` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:846` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:847` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:848` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:849` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:850` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:851` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:852` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:853` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:854` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:855` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:856` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:857` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:858` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:859` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:860` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:861` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:862` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:863` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:864` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:865` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:866` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:867` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:868` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:869` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:870` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:871` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:872` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:873` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:874` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:875` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:876` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:877` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:878` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:879` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:880` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:881` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:882` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:883` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:884` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:885` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:886` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:887` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:888` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:889` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:890` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:891` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:892` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:893` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:894` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:895` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:896` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:897` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:898` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:899` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:900` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:901` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:902` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:903` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:904` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:905` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:906` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:907` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:908` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:909` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:910` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:911` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:912` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:921` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:922` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:923` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:924` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:925` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:926` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:927` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:928` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:929` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:930` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:931` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:932` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:933` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:934` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:935` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:936` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:937` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:938` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:939` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:940` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:941` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:942` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:943` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:944` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:945` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:954` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:955` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:956` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:957` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:958` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:959` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:960` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:961` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:962` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:963` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:964` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:965` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:966` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:967` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:968` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:969` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:970` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:971` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:972` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:973` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:974` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:975` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:976` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:977` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:978` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:987` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:988` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:989` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:990` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:991` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:992` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:993` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:994` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:995` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:996` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:997` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:998` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:999` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:1000` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:1001` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:1002` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:1003` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:1004` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:1005` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:1006` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:1007` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:1008` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:1009` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:1010` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionReferenceValues.swift:1011` `code-hygiene/magic-numbers-swift` — Magic numbers should be replaced by named constants.
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionTests.swift:62` `swift/immutability` — `weights` is built with a `var` dictionary filled by a `for` loop (`weights[name] = ...`, lines 63-70). The accumulator stays mutable for the whole loop, so a reader must read every line of the body to learn the final value. The rule asks for a `map` build instead. Build the dictionary from a `map` over `Reference.parameterNames.enumerated()`, e.g. `let weights = Dictionary(uniqueKeysWithValues: try Reference.parameterNames.enumerated().map { index, name in let shape = try XCTUnwrap(shapes[name], name); let array = MLXArray(Self.hashed(seed: UInt64(index + 1), count: shape.reduce(1, *)), shape); return (name, name.hasSuffix("norm.weight") ? array * Reference.normScale + 1 : array * Reference.weightScale) })`, then pass `ModuleParameters.unflattened(weights)` as before.
+
+## Review Findings (2026-12-02 16:03)
+
+> Scope: `review sha efdeb61c..7c78e8af` — reviewed the diffs only — lines this change added or modified. 5 file(s) reviewed, 1 not reviewed.
+
+> 1 file(s) not reviewed — no validator matched:
+> - `Tests/MLXLMTests/Resources/Qwen4ExpAttentionReference.json` — no validator matches this file
+
+- [x] `Libraries/MLXLLM/Models/Qwen4ExpAttention.swift:250` `completeness/public-output-contract` — The `metaState` setter swallows the `KVCacheError` from `validatedOffset` with `try?` and returns silently. A malformed or other-mode meta state now leaves the cache unchanged with no warning, log line, or other signal. The setter is a public `KVCache` property, so a caller that passes a bad meta state gets no sign that it was dropped. The doc comment justifies this by pointing to `validatePromptCacheRestore`, which runs first on the file-restore path. That does not cover direct setter callers, and no test checks that a rejected set is reported anywhere. Keep the non-throwing setter for protocol compatibility, but log the rejected meta state through the existing `logger` (for example `logger.warning(...)` with the error) before returning. Add an assertion that the rejection is logged, or document that a silent drop is the intended contract for setters.
+
+## Review Findings (2026-12-02 17:08)
+
+> Scope: `review sha 7c78e8af..92ffc558` — reviewed the diffs only — lines this change added or modified. 2 file(s) reviewed, 0 not reviewed.
+
+- [x] `Tests/MLXLMTests/Qwen4ExpAttentionTests.swift:444` `code-hygiene/disallowed-constructs-swift` — no_unchecked_sendable: Instead of @unchecked Sendable, write a plain Sendable conformance or a @preconcurrency import. If the type really must be @unchecked Sendable, write // swiftlint:disable:next no_unchecked_sendable above it with the synchronization invariant that makes the type thread-safe.
