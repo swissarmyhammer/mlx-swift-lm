@@ -71,6 +71,23 @@ public protocol ExclusiveWeightFilesProviding {
     var exclusiveWeightFiles: [String] { get }
 }
 
+/// The only checkpoint keys a model reads, named by prefix, so that a load opens only the
+/// weight files that `model.safetensors.index.json` maps those keys to.
+///
+/// An MTP head can ship in the target's own shards instead of a file of its own:
+/// `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` maps its 76 `mtp.*` tensors into 3 of its 7 target
+/// shards, and `mlx-community/Qwen3.8-Flash-Next-4bit-mtp` maps its 54 into
+/// `model-mtp-00001-of-00001.safetensors` alone. A drafter that conforms opens the files that
+/// hold its keys in either layout, never every shard of the target.
+///
+/// A model that conforms loads with ``WeightFileSelection/indexedKeyPrefixes(_:)`` of these
+/// prefixes, for every caller selection but ``WeightFileSelection/skipped``. It takes precedence
+/// over ``ExclusiveWeightFilesProviding``.
+public protocol IndexedWeightKeyPrefixesProviding {
+    /// The prefixes of the checkpoint keys the model reads, such as `mtp.`.
+    var indexedWeightKeyPrefixes: [String] { get }
+}
+
 /// Optional metadata a model wants written into converted safetensors.
 ///
 /// Model-specific metadata lets future loaders distinguish transformed MLX-native

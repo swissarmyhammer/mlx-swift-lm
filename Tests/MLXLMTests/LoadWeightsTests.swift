@@ -582,6 +582,76 @@ final class LoadWeightsTests: XCTestCase {
         }
     }
 
+    // MARK: - Indexed key prefixes
+
+    func testIndexedKeyPrefixesSelectTheFilesThatHoldThoseKeys() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        for file in [
+            "model-00001-of-00003.safetensors", "model-00002-of-00003.safetensors",
+            "model-00003-of-00003.safetensors",
+        ] {
+            try writeEmptyFile(file, in: directory)
+        }
+        try writeIndex(
+            [
+                "language_model.model.norm.weight": "model-00001-of-00003.safetensors",
+                "mtp.fc.weight": "model-00002-of-00003.safetensors",
+                "mtp.norm.weight": "model-00003-of-00003.safetensors",
+                "language_model.lm_head.weight": "model-00003-of-00003.safetensors",
+            ],
+            in: directory)
+
+        XCTAssertEqual(
+            try safetensorWeightURLs(in: directory, selection: .indexedKeyPrefixes(["mtp."]))
+                .map(\.lastPathComponent),
+            ["model-00002-of-00003.safetensors", "model-00003-of-00003.safetensors"])
+    }
+
+    func testIndexedKeyPrefixesWithoutAnIndexUseTheConventionalNames() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        try writeEmptyFile(Self.headFile, in: directory)
+
+        XCTAssertEqual(
+            try safetensorWeightURLs(in: directory, selection: .indexedKeyPrefixes(["mtp."]))
+                .map(\.lastPathComponent),
+            [Self.headFile])
+    }
+
+    func testIndexedKeyPrefixesThrowWhenTheIndexMapsNoSuchKey() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        try writeEmptyFile("model.safetensors", in: directory)
+        try writeIndex(["model.norm.weight": "model.safetensors"], in: directory)
+
+        XCTAssertThrowsError(
+            try safetensorWeightURLs(in: directory, selection: .indexedKeyPrefixes(["mtp."]))
+        ) { error in
+            XCTAssertEqual(
+                error as? WeightLoadingError,
+                .indexedKeyPrefixesUnmapped(prefixes: ["mtp."], modelDirectory: directory))
+        }
+    }
+
+    func testIndexedKeyPrefixesThrowWhenAMappedFileIsMissing() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        try writeIndex(["mtp.fc.weight": Self.headFile], in: directory)
+
+        XCTAssertThrowsError(
+            try safetensorWeightURLs(in: directory, selection: .indexedKeyPrefixes(["mtp."]))
+        ) { error in
+            XCTAssertEqual(
+                error as? WeightLoadingError,
+                .namedWeightFileMissing(name: Self.headFile, modelDirectory: directory))
+        }
+    }
+
     func testLoadWeightsReadsOnlyTheFilesAnExclusiveModelNames() async throws {
         for selection in [WeightFileSelection.automatic, .allFilesPresent] {
             let directory = try makeTemporaryDirectory()

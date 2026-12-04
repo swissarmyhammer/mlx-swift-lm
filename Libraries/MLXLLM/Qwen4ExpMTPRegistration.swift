@@ -14,7 +14,7 @@ public enum Qwen4ExpMTPRegistration {
     public static let weightFile = "model-mtp-00001-of-00001.safetensors"
 
     /// The model types of the checkpoints that ship the head.
-    static let modelTypes = ["qwen4_exp"]
+    static let modelTypes = ["qwen4_exp", "qwen4_moe"]
 
     /// Registers the drafter for the `qwen4_exp` model type with the shared drafter registry.
     public static func register() async {

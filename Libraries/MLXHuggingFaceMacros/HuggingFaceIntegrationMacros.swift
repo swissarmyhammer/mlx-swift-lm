@@ -81,7 +81,7 @@ public struct TokenizerAdaptorMacro: ExpressionMacro {
             // import Tokenizers
             //
             { (huggingFaceTokenizer: Tokenizers.Tokenizer) -> MLXLMCommon.Tokenizer in
-                struct TokenizerBridge: MLXLMCommon.Tokenizer {
+                struct TokenizerBridge: MLXLMCommon.Tokenizer, MLXLMCommon.LiteralChatTemplateRendering {
                     private let upstream: any Tokenizers.Tokenizer
 
                     init(_ upstream: any Tokenizers.Tokenizer) {
@@ -120,6 +120,19 @@ public struct TokenizerAdaptorMacro: ExpressionMacro {
                         } catch Tokenizers.TokenizerError.missingChatTemplate {
                             throw MLXLMCommon.TokenizerError.missingChatTemplate
                         }
+                    }
+
+                    func applyChatTemplate(
+                        messages: [[String: any Sendable]],
+                        tools: [[String: any Sendable]]?,
+                        additionalContext: [String: any Sendable]?,
+                        chatTemplate: String,
+                        addGenerationPrompt: Bool
+                    ) throws -> [Int] {
+                        try upstream.applyChatTemplate(
+                            messages: messages, chatTemplate: .literal(chatTemplate),
+                            addGenerationPrompt: addGenerationPrompt, truncation: false,
+                            maxLength: nil, tools: tools, additionalContext: additionalContext)
                     }
                 }
 

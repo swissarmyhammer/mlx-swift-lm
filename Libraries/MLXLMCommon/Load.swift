@@ -260,6 +260,10 @@ package enum WeightLoadingError: LocalizedError, Equatable {
     /// A file that ``WeightFileSelection/named(_:)`` names is not in the model directory.
     case namedWeightFileMissing(name: String, modelDirectory: URL)
 
+    /// The safetensors index maps no key with any of the prefixes that
+    /// ``WeightFileSelection/indexedKeyPrefixes(_:)`` gives.
+    case indexedKeyPrefixesUnmapped(prefixes: [String], modelDirectory: URL)
+
     /// The localized description of the error, which this type gives through
     /// its `LocalizedError` conformance.
     ///
@@ -278,6 +282,11 @@ package enum WeightLoadingError: LocalizedError, Equatable {
             return """
                 The weight file '\(name)' that the model names is not in the model directory \
                 '\(modelDirectory.path)'.
+                """
+        case .indexedKeyPrefixesUnmapped(let prefixes, let modelDirectory):
+            return """
+                The safetensors index in '\(modelDirectory.path)' maps no key that starts with \
+                \(prefixes.map { "'\($0)'" }.joined(separator: ", ")).
                 """
         }
     }
@@ -340,6 +349,13 @@ public enum WeightFileSelection: Sendable, Equatable {
     ///
     /// A model that conforms to ``ExclusiveWeightFilesProviding`` loads this way.
     case named([String])
+
+    /// Load the files that `model.safetensors.index.json` maps a key with one of these prefixes
+    /// to. Without an index, load the conventional files, as ``automatic`` does. An index that
+    /// maps no such key, or that maps one to a missing file, is an error.
+    ///
+    /// A model that conforms to ``IndexedWeightKeyPrefixesProviding`` loads this way.
+    case indexedKeyPrefixes([String])
 }
 
 /// When the weights of a load evaluate.
@@ -414,6 +430,10 @@ package func safetensorWeightURLs(
         selected = try indexedWeightURLs(in: modelDirectory) ?? conventionalWeightURLs(in: present)
     case .named(let names):
         selected = try namedWeightURLs(names, in: modelDirectory)
+    case .indexedKeyPrefixes(let prefixes):
+        selected =
+            try indexedWeightURLs(forKeyPrefixes: prefixes, in: modelDirectory)
+            ?? conventionalWeightURLs(in: present)
     }
 
     var seen = Set(selected.map(\.standardizedFileURL.path))
@@ -459,6 +479,35 @@ private func indexedWeightURLs(in modelDirectory: URL) throws -> [URL]? {
     return urls
 }
 
+/// The files that `model.safetensors.index.json` maps a key with one of `prefixes` to, for
+/// ``WeightFileSelection/indexedKeyPrefixes(_:)``, or `nil` when there is no index.
+///
+/// - Throws: ``WeightLoadingError/indexedKeyPrefixesUnmapped(prefixes:modelDirectory:)`` when
+///   the index maps no such key,
+///   ``WeightLoadingError/weightFileOutsideModelDirectory(entry:modelDirectory:)`` for an entry
+///   that can leave the directory,
+///   ``WeightLoadingError/namedWeightFileMissing(name:modelDirectory:)`` for a mapped file that
+///   is not there, or an error when the index cannot be read or decoded.
+private func indexedWeightURLs(forKeyPrefixes prefixes: [String], in modelDirectory: URL) throws
+    -> [URL]?
+{
+    let indexURL = modelDirectory.appendingPathComponent("model.safetensors.index.json")
+    guard FileManager.default.fileExists(atPath: indexURL.path) else {
+        return nil
+    }
+    let index = try JSONDecoder().decode(
+        SafetensorsIndex.self, from: Data(contentsOf: indexURL))
+    let names = Set(
+        index.weightMap.compactMap { key, file in
+            prefixes.contains(where: key.hasPrefix) ? file : nil
+        })
+    guard !names.isEmpty else {
+        throw WeightLoadingError.indexedKeyPrefixesUnmapped(
+            prefixes: prefixes, modelDirectory: modelDirectory)
+    }
+    return try namedWeightURLs(names.sorted(), in: modelDirectory)
+}
+
 /// The files `names` names in `modelDirectory`, for ``WeightFileSelection/named(_:)``.
 ///
 /// - Throws: ``WeightLoadingError/weightFileOutsideModelDirectory(entry:modelDirectory:)`` for a
@@ -476,12 +525,18 @@ private func namedWeightURLs(_ names: [String], in modelDirectory: URL) throws -
     }
 }
 
-/// The selection `loadWeights` applies for `model`: ``WeightFileSelection/named(_:)`` of the
-/// files an ``ExclusiveWeightFilesProviding`` model names, unless the caller skips the weights;
-/// else the caller's selection.
+/// The selection `loadWeights` applies for `model`, unless the caller skips the weights:
+/// ``WeightFileSelection/indexedKeyPrefixes(_:)`` of the prefixes an
+/// ``IndexedWeightKeyPrefixesProviding`` model names, or ``WeightFileSelection/named(_:)`` of
+/// the files an ``ExclusiveWeightFilesProviding`` model names; else the caller's selection.
 private func effectiveWeightFileSelection(
     _ selection: WeightFileSelection, for model: BaseLanguageModel
 ) -> WeightFileSelection {
+    if selection != .skipped,
+        let prefixes = (model as? any IndexedWeightKeyPrefixesProviding)?.indexedWeightKeyPrefixes
+    {
+        return .indexedKeyPrefixes(prefixes)
+    }
     guard selection != .skipped,
         let exclusive = (model as? any ExclusiveWeightFilesProviding)?.exclusiveWeightFiles
     else { return selection }

@@ -349,6 +349,37 @@ struct Qwen4ExpSanitizeTests {
         #expect(Self.settings(of: expert) == Self.defaultSettings)
     }
 
+    @Test("loadModelContainer resolves qwen4_moe (Qwen4-35B-A3B) to the text model")
+    func loadModelContainerResolvesQwen4MoE() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(component: "qwen4-moe-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.copyItem(at: Qwen4ExpTinyFixture.directory(), to: directory)
+        let configURL = directory.appending(component: "config.json")
+        var config = try #require(
+            try JSONSerialization.jsonObject(with: Data(contentsOf: configURL))
+                as? [String: Any])
+        config["model_type"] = "qwen4_moe"
+        try JSONSerialization.data(withJSONObject: config).write(to: configURL)
+
+        let container = try await loadModelContainer(
+            from: directory, using: PseudoWordTokenizerLoader())
+
+        let isTextModel = await container.perform { context in
+            context.model is Qwen4ExpModel
+        }
+        #expect(isTextModel)
+    }
+
+    @Test("The text model drops the vision tower that mlx-lm saves under model.")
+    func dropsTheMLXLMVisionTower() {
+        #expect(
+            Qwen4ExpCheckpoint.textModelName("model.vision_tower.blocks.0.attn.qkv.weight") == nil)
+        #expect(
+            Qwen4ExpCheckpoint.textModelName("model.layers.0.linear_attn.norm.weight")
+                == "model.layers.0.linear_attn.norm.weight")
+    }
+
     @Test("loadModelContainer resolves qwen4_exp to the text model")
     func loadModelContainerResolvesTheTextModel() async throws {
         let container = try await loadModelContainer(

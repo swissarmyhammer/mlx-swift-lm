@@ -1,0 +1,239 @@
+// Copyright © 2026 Apple Inc.
+
+// Qwen4-35B-A3B (`model_type` `qwen4_moe`), the `qwen4_exp` architecture of Qwen3.8-Flash-Next
+// at 35B with 3B active, through the `qwen4_exp` text model on one Mac.
+//
+// `mlx-community/Qwen4-35B-A3B-4bit` is an mlx-lm checkpoint: keys under `model.`, the n-gram
+// tables already per head, the vision tower under `model.vision_tower`, and no MTP head.
+// `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` is an mlx-vlm checkpoint with the MTP head in 3 of its
+// 7 target shards, and ships no `tokenizer.json` and no Jinja template: it takes the tokenizer
+// of the 4-bit checkpoint, and both render with `Qwen4ChatTemplate`.
+
+import Foundation
+import HuggingFace
+import IntegrationTestHelpers
+import MLX
+import MLXHuggingFace
+import MLXLMCommon
+import Testing
+import Tokenizers
+
+@testable import MLXLLM
+
+/// The revision of `mlx-community/Qwen4-35B-A3B-4bit` the tests pin.
+private let qwen4MoEFourBitRevision = "8f55c0174eea7d6ee46ccaefdc1b59b219800209"
+
+/// `mlx-community/Qwen4-35B-A3B-4bit`, pinned.
+private let qwen4MoEFourBit = ModelConfiguration(
+    id: "mlx-community/Qwen4-35B-A3B-4bit", revision: qwen4MoEFourBitRevision)
+
+/// `mlx-community/Qwen4-35B-A3B-oQ4e-mtp`, pinned, with the tokenizer of the 4-bit checkpoint.
+private let qwen4MoEOQ4eMTP = ModelConfiguration(
+    id: "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+    revision: "1818a053e7a73515b84be7661dd628c4db7e375f",
+    tokenizerSource: .id("mlx-community/Qwen4-35B-A3B-4bit", revision: qwen4MoEFourBitRevision))
+
+/// The tokens a greedy answer may take.
+private let qwen4MoEMaxTokens = 48
+
+/// The tokens an MTP run and its plain baseline generate.
+private let qwen4MoEMTPMaxTokens = 96
+
+/// The draft block of the MTP run.
+private let qwen4MoEMTPBlockSize = 3
+
+/// A conversation and the text the Python reference (jinja2, as `transformers` renders the
+/// original `chat_template.jinja` of the 4-bit checkpoint) writes for it.
+struct Qwen4TemplateCase: Sendable {
+    let messages: [[String: any Sendable]]
+    let additionalContext: [String: any Sendable]
+    let addGenerationPrompt: Bool
+    let expected: String
+}
+
+/// The reference renders. Tool specifications are left out: the Swift renderer writes the keys
+/// of a `tojson` dictionary sorted, the reference in insertion order, for every model alike.
+private let qwen4TemplateCases = [
+    Qwen4TemplateCase(
+        messages: [["role": "user", "content": "What is the capital of France?"]],
+        additionalContext: [:],
+        addGenerationPrompt: true,
+        expected:
+            "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n<think>"
+    ),
+    Qwen4TemplateCase(
+        messages: [["role": "user", "content": "Hi"]],
+        additionalContext: ["enable_thinking": false],
+        addGenerationPrompt: true,
+        expected:
+            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>"
+    ),
+    Qwen4TemplateCase(
+        messages: [["role": "user", "content": "Hi"]],
+        additionalContext: ["enable_thinking": true],
+        addGenerationPrompt: true,
+        expected:
+            "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>"
+    ),
+    Qwen4TemplateCase(
+        messages: [
+            ["role": "system", "content": "You are terse."], ["role": "user", "content": "Hi"],
+            ["role": "assistant", "content": "Hello.", "reasoning_content": "Greet back."],
+            ["role": "user", "content": "Bye"],
+        ],
+        additionalContext: [:],
+        addGenerationPrompt: true,
+        expected:
+            "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nYou are terse.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>Greet back.</think>Hello.<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n<think>"
+    ),
+    Qwen4TemplateCase(
+        messages: [
+            ["role": "user", "content": "Two lookups"],
+            [
+                "role": "assistant", "content": "",
+                "tool_calls": [
+                    [
+                        "id": "a", "type": "function",
+                        "function": ["name": "f", "arguments": ["x": 1]],
+                    ],
+                    [
+                        "id": "b", "type": "function",
+                        "function": ["name": "f", "arguments": ["x": 2]],
+                    ],
+                ],
+            ], ["role": "tool", "tool_call_id": "b", "content": "two"],
+            ["role": "tool", "tool_call_id": "a", "content": "one"],
+        ],
+        additionalContext: [:],
+        addGenerationPrompt: true,
+        expected:
+            "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nTwo lookups<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=f>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=f>\n<parameter=x>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\none\n<|im_end|>\n<|im_start|>tool\ntwo\n<|im_end|>\n<|im_start|>assistant\n<think>"
+    ),
+    Qwen4TemplateCase(
+        messages: [
+            ["role": "user", "content": "Hi"], ["role": "assistant", "content": "Hello there."],
+        ],
+        additionalContext: [:],
+        addGenerationPrompt: false,
+        expected:
+            "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>Hello there.<|im_end|>\n"
+    ),
+]
+
+extension ModelLoadingSuite {
+    @Suite(.serialized) struct Qwen4MoECheckpointIntegrationTests {
+        private let downloader = #hubDownloader()
+        private let tokenizerLoader = #huggingFaceTokenizerLoader()
+    }
+}
+
+extension ModelLoadingSuite.Qwen4MoECheckpointIntegrationTests {
+    /// Renders each reference conversation through the prompt path of a `qwen4_moe` model and
+    /// the tokenizer of the 4-bit checkpoint. It reads no weights and runs nothing on the GPU.
+    @Test("The Qwen4 template renders as the Python reference")
+    func templateRendersAsTheReference() async throws {
+        let directory = try await downloader.download(
+            id: qwen4MoEFourBit.name, revision: qwen4MoEFourBitRevision,
+            matching: ["*.json", "*.jinja", "*.txt"], useLatest: false, progressHandler: { _ in })
+        let tokenizer = ChatTemplateOverrideTokenizer(
+            wrapping: try await tokenizerLoader.load(from: directory),
+            chatTemplate: Qwen4ChatTemplate.source)
+
+        for (index, reference) in qwen4TemplateCases.enumerated() {
+            let rendered = try #require(
+                try tokenizer.applyChatTemplate(
+                    messages: reference.messages, tools: nil,
+                    additionalContext: reference.additionalContext,
+                    addGenerationPrompt: reference.addGenerationPrompt))
+            #expect(
+                rendered == tokenizer.encode(text: reference.expected, addSpecialTokens: false),
+                "case \(index): \(tokenizer.decode(tokenIds: rendered, skipSpecialTokens: false))")
+        }
+    }
+
+    @Test("The 4-bit checkpoint loads as the qwen4_exp text model and answers greedily")
+    func fourBitAnswersGreedily() async throws {
+        let context = try await TestModelManager.shared.load(
+            TestModelManager.key("llm-context", qwen4MoEFourBit)
+        ) {
+            try await LLMModelFactory.shared.load(
+                from: downloader, using: tokenizerLoader, configuration: qwen4MoEFourBit)
+        }
+        #expect(context.model is Qwen4ExpModel)
+
+        let input = try await context.processor.prepare(input: Self.capitalQuestion)
+        let result = await Self.collect(
+            try generateTokens(
+                input: input,
+                parameters: GenerateParameters(maxTokens: qwen4MoEMaxTokens, temperature: 0),
+                context: context))
+        let text = context.tokenizer.decode(tokenIds: result.tokens)
+        let completion = try #require(result.info)
+        print(
+            "Qwen4-35B-A3B-4bit: prompt \(completion.promptTokensPerSecond) tok/s, "
+                + "decode \(completion.tokensPerSecond) tok/s: \(text.debugDescription)")
+        #expect(text.contains("Paris"))
+    }
+
+    @Test("The oQ4e MTP head drafts tokens the greedy target accepts")
+    func oQ4eMTPMatchesTheGreedyTarget() async throws {
+        let (target, drafter) = try await TestModelManager.shared.load(
+            TestModelManager.key("llm-context", qwen4MoEOQ4eMTP) + "+mtp"
+        ) {
+            await Qwen4ExpMTPRegistration.register()
+            let target = try await LLMModelFactory.shared.load(
+                from: downloader, using: tokenizerLoader, configuration: qwen4MoEOQ4eMTP)
+            let drafter = try await MTPDrafterModelFactory.shared.load(
+                from: downloader, using: tokenizerLoader,
+                configuration: ModelConfiguration(
+                    id: qwen4MoEOQ4eMTP.name, revision: "1818a053e7a73515b84be7661dd628c4db7e375f"))
+            return (target, drafter)
+        }
+        #expect(target.model is Qwen4ExpModel)
+        #expect(drafter.model is Qwen4ExpMTPDraftModel)
+
+        let input = try await target.processor.prepare(
+            input: UserInput(
+                chat: [.user("Write a Swift function that returns the n-th Fibonacci number.")],
+                additionalContext: ["enable_thinking": false]))
+        let parameters = GenerateParameters(maxTokens: qwen4MoEMTPMaxTokens, temperature: 0)
+        let plain = await Self.collect(
+            try generateTokens(input: input, parameters: parameters, context: target))
+        let speculative = await Self.collect(
+            try generateTokens(
+                input: input, parameters: parameters, context: target,
+                mtpDrafter: drafter.model, blockSize: qwen4MoEMTPBlockSize))
+
+        let plainInfo = try #require(plain.info)
+        let info = try #require(speculative.info)
+        print(
+            "Qwen4-35B-A3B-oQ4e: plain \(plainInfo.tokensPerSecond) tok/s, "
+                + "MTP \(info.tokensPerSecond) tok/s, accepted \(info.acceptedDraftTokens ?? 0) "
+                + "of \(info.proposedDraftTokens ?? 0): "
+                + target.tokenizer.decode(tokenIds: plain.tokens).debugDescription)
+        #expect(!plain.tokens.isEmpty)
+        #expect(speculative.tokens == plain.tokens)
+        #expect((info.acceptedDraftTokens ?? 0) > 0)
+        #expect(info.passthroughReason == nil)
+    }
+
+    /// A one-word question with thinking off.
+    private static let capitalQuestion = UserInput(
+        chat: [.user("What is the capital of France? Answer in one word.")],
+        additionalContext: ["enable_thinking": false])
+
+    /// The tokens and the completion of a generation stream.
+    private static func collect(_ stream: AsyncStream<TokenGeneration>) async -> (
+        tokens: [Int], info: GenerateCompletionInfo?
+    ) {
+        var tokens = [Int]()
+        var info: GenerateCompletionInfo?
+        for await event in stream {
+            switch event {
+            case .token(let token): tokens.append(token)
+            case .info(let completion): info = completion
+            }
+        }
+        return (tokens, info)
+    }
+}

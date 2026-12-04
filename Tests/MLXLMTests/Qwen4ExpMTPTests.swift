@@ -166,10 +166,11 @@ struct Qwen4ExpMTPRealLayoutTests {
         try applyCheckpoint(checkpoint, to: drafter)
     }
 
-    @Test("The drafter names the MTP file of the checkpoint as the only file it reads")
-    func namesTheMTPFile() throws {
+    @Test("The drafter reads the files that the index maps the MTP tensors to")
+    func namesTheMTPKeyPrefixes() throws {
         let drafter = Qwen4ExpMTPDraftModel(try Fixtures.configuration())
-        #expect(drafter.exclusiveWeightFiles == [Qwen4ExpMTPCheckpointLayout.fileName])
+        #expect(
+            drafter.indexedWeightKeyPrefixes == ["language_model.mtp.", "model.mtp.", "mtp."])
     }
 }
 
@@ -203,6 +204,63 @@ struct Qwen4ExpMTPLoadingTests {
                 + targetKeys.enumerated().map { ($1, shards[$0 % shards.count]) })
         let index = try JSONSerialization.data(withJSONObject: ["weight_map": weightMap])
         try index.write(to: directory.appending(component: "model.safetensors.index.json"))
+    }
+
+    /// Writes the layout of `mlx-community/Qwen4-35B-A3B-oQ4e-mtp`: the MTP tensors split
+    /// between two target shards that hold target tensors too, and a third target shard that is
+    /// not a safetensors file at all, so that reading it fails the load.
+    private static func writeSharedShardCheckpoint(in directory: URL) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try Data(Reference.configJSON.utf8).write(to: directory.appending(component: "config.json"))
+        let shards = [
+            "model-00001-of-00003.safetensors", "model-00002-of-00003.safetensors",
+            "model-00003-of-00003.safetensors",
+        ]
+        let mtpKeys = Fixtures.checkpointWeights().keys.sorted()
+        let mtpWeights = Fixtures.checkpointWeights()
+        var weightMap: [String: String] = [:]
+        var shardArrays: [[String: MLXArray]] = [[:], [:]]
+        for (position, key) in mtpKeys.enumerated() {
+            shardArrays[position % 2][key] = mtpWeights[key]
+            weightMap[key] = shards[position % 2]
+        }
+        for (position, key) in targetKeys.enumerated() {
+            let shard = position % shards.count
+            weightMap[key] = shards[shard]
+            if shard < shardArrays.count {
+                shardArrays[shard][key] = MLXArray.ones([2, 2])
+            }
+        }
+        for (shard, arrays) in shardArrays.enumerated() {
+            try save(arrays: arrays, url: directory.appending(component: shards[shard]))
+        }
+        try Data("not a safetensors file".utf8).write(
+            to: directory.appending(component: shards[2]))
+        let index = try JSONSerialization.data(withJSONObject: ["weight_map": weightMap])
+        try index.write(to: directory.appending(component: "model.safetensors.index.json"))
+    }
+
+    @Test("MTP tensors that share target shards load from those shards alone")
+    func loadsMTPTensorsFromSharedShards() async throws {
+        await Qwen4ExpMTPRegistration.register()
+        let directory = FileManager.default.temporaryDirectory
+            .appending(component: "qwen4-moe-mtp-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try Self.writeSharedShardCheckpoint(in: directory)
+
+        let context = try await MTPDrafterModelFactory.shared.load(
+            from: directory, using: UnusedTokenizerLoader())
+
+        let loaded = try #require(context.model as? Qwen4ExpMTPDraftModel)
+        let expected = try Fixtures.drafter()
+        let loadedParameters = Dictionary(uniqueKeysWithValues: loaded.parameters().flattened())
+        let expectedParameters = Dictionary(
+            uniqueKeysWithValues: expected.parameters().flattened())
+        #expect(Set(loadedParameters.keys) == Set(expectedParameters.keys))
+        for (key, value) in expectedParameters {
+            let actual = try #require(loadedParameters[key])
+            #expect(qwen4ExpMaxDifference(actual, value) == 0, "\(key)")
+        }
     }
 
     @Test("A directory with the full index and the MTP file loads exactly the MTP tensors")
@@ -249,6 +307,14 @@ struct Qwen4ExpMTPRegistrationTests {
         await Qwen4ExpMTPRegistration.register()
         let model = try await MTPDrafterTypeRegistry.shared.createModel(
             configuration: Data(Reference.configJSON.utf8), modelType: "qwen4_exp")
+        #expect(model is Qwen4ExpMTPDraftModel)
+    }
+
+    @Test("The registered qwen4_moe type builds the drafter from the target's config.json")
+    func registeredQwen4MoETypeBuildsTheDrafter() async throws {
+        await Qwen4ExpMTPRegistration.register()
+        let model = try await MTPDrafterTypeRegistry.shared.createModel(
+            configuration: Data(Reference.configJSON.utf8), modelType: "qwen4_moe")
         #expect(model is Qwen4ExpMTPDraftModel)
     }
 

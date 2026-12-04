@@ -73,9 +73,11 @@ public enum LLMTypeRegistry {
         "qwen3_8": create(Qwen35Configuration.self, Qwen35Model.init),
         "qwen3_8_moe": create(Qwen35Configuration.self, Qwen35MoEModel.init),
         "qwen3_8_text": create(Qwen35TextConfiguration.self, Qwen35TextModel.init),
-        // Qwen3.8-Flash-Next. The checkpoint is a vision-language one; the VLM factory has
-        // no `qwen4_exp`, so `loadModelContainer` resolves it here, to the text model.
+        // Qwen3.8-Flash-Next, and Qwen4-35B-A3B (`qwen4_moe`), the same architecture at a
+        // smaller size. The checkpoints are vision-language ones; the VLM factory has neither
+        // type, so `loadModelContainer` resolves them here, to the text model.
         "qwen4_exp": create(Qwen4ExpConfiguration.self, Qwen4ExpModel.init),
+        "qwen4_moe": create(Qwen4ExpConfiguration.self, Qwen4ExpModel.init),
         "prism_hadamard_qwen35": createPrismHadamardQwen35Model,
         "nanbeige": create(NanbeigeConfiguration.self, NanbeigeModel.init),
         "minicpm": create(MiniCPMConfiguration.self, MiniCPMModel.init),

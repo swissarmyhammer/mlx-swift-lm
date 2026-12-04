@@ -11,7 +11,7 @@ extension Qwen4ExpCheckpoint {
     /// The serialized namespaces a text model never reads: the MTP head and the vision tower.
     static let excludedNamespaces = [
         "mtp", "model.mtp", "language_model.mtp",
-        "vision_tower", "model.visual", "visual",
+        "vision_tower", "model.vision_tower", "model.visual", "visual",
     ]
 
     /// The namespace of the text model in an HF checkpoint.

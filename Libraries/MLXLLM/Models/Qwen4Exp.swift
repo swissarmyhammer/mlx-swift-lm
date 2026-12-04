@@ -1152,6 +1152,21 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
         }
     }
 
+    /// The `model_type` of Qwen4-35B-A3B, which renders with ``Qwen4ChatTemplate``.
+    static let qwen4MoEModelType = "qwen4_moe"
+
+    /// The prompt path of a `qwen4_moe` checkpoint: the loaded tokenizer, rendering with
+    /// ``Qwen4ChatTemplate``, because the template of the checkpoint does not parse in
+    /// swift-jinja or is missing. Every other checkpoint keeps its own template.
+    ///
+    /// - Parameter tokenizer: the tokenizer loaded from the checkpoint.
+    /// - Returns: the tokenizer for the prompt path.
+    public func promptTokenizer(wrapping tokenizer: any Tokenizer) -> any Tokenizer {
+        guard configuration.modelType == Self.qwen4MoEModelType else { return tokenizer }
+        return ChatTemplateOverrideTokenizer(
+            wrapping: tokenizer, chatTemplate: Qwen4ChatTemplate.source)
+    }
+
     /// The MTP head and the vision tower, which this text model never reads.
     public var excludedCheckpointNamespaces: [String] {
         Qwen4ExpCheckpoint.excludedNamespaces

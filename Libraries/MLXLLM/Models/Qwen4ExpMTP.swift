@@ -106,18 +106,20 @@ final class Qwen4ExpMTPPredictor: Module {
 
 // MARK: - Drafter
 
-/// The MTP drafter of a `qwen4_exp` checkpoint, from the checkpoint's own MTP file.
+/// The MTP drafter of a `qwen4_exp` or `qwen4_moe` checkpoint, from the checkpoint's MTP tensors.
 ///
 /// It drafts as a shifted MTP drafter (Qwen NextN): each predictor input pairs a token with the
 /// target's hyper-connection streams of the position before (see ``Qwen4ExpMTPTarget``), and a
 /// chained draft pairs it with the predictor's own streams. The logits of a row are the target's
 /// LM head over the predictor's ``Qwen4ExpMTPPredictor/hyperConnectionMixer``.
 ///
-/// The drafter reads `model-mtp-00001-of-00001.safetensors` alone
-/// (``ExclusiveWeightFilesProviding``): the checkpoint's `model.safetensors.index.json` maps the
-/// MTP tensors and the 105 GiB of target shards together.
+/// The drafter reads only the files that the checkpoint's `model.safetensors.index.json` maps
+/// its MTP tensors to (``IndexedWeightKeyPrefixesProviding``): `model-mtp-00001-of-00001.safetensors`
+/// alone in Qwen3.8-Flash-Next, beside 105 GiB of target shards, and the 3 target shards that
+/// hold them in Qwen4-35B-A3B-oQ4e-mtp. Without an index it reads the conventional files, such
+/// as the MTP file of a head-only download.
 public final class Qwen4ExpMTPDraftModel: Module, ResumableMTPDrafterModel,
-    StatefulMTPDistributionDrafterModel, ExclusiveWeightFilesProviding
+    StatefulMTPDistributionDrafterModel, IndexedWeightKeyPrefixesProviding
 {
     /// The configuration the drafter was built from.
     public let configuration: Qwen4ExpConfiguration
@@ -187,8 +189,8 @@ public final class Qwen4ExpMTPDraftModel: Module, ResumableMTPDrafterModel,
             vocabularySize: text.vocabularySize)
     }
 
-    /// The MTP file of the checkpoint, the only file the drafter reads.
-    public var exclusiveWeightFiles: [String] { [Qwen4ExpMTPRegistration.weightFile] }
+    /// The checkpoint names of the MTP tensors: the drafter reads the files that hold them.
+    public var indexedWeightKeyPrefixes: [String] { Self.checkpointPrefixes }
 
     /// Throws unless `target` is a ``Qwen4ExpMTPTarget`` whose streams and vocabulary match the
     /// drafter's configuration.
