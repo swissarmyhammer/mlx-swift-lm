@@ -605,6 +605,27 @@ public class LLMRegistry: AbstractModelRegistry, @unchecked Sendable {
         defaultPrompt: "Write a Python function that merges overlapping intervals."
     )
 
+    /// The revision of `mlx-community/Qwen4-35B-A3B-4bit` whose tokenizer the Qwen4-35B-A3B
+    /// checkpoints without a `tokenizer.json` borrow.
+    static let qwen4_35B_A3B_tokenizerRevision = "8f55c0174eea7d6ee46ccaefdc1b59b219800209"
+
+    /// Qwen4-35B-A3B (`qwen4_moe`), 4-bit, without an MTP head.
+    static public let qwen4_35B_A3B_4bit = ModelConfiguration(
+        id: "mlx-community/Qwen4-35B-A3B-4bit",
+        defaultPrompt: "Why is the sky blue?"
+    )
+
+    /// Qwen4-35B-A3B (`qwen4_moe`), oQ4e, with its MTP head. The checkpoint ships no
+    /// `tokenizer.json` (only `tiktoken.model` and Python), so it takes the tokenizer of
+    /// ``qwen4_35B_A3B_4bit``, whose vocabulary is the same; both render with the Qwen4 chat
+    /// template of the model.
+    static public let qwen4_35B_A3B_oQ4e_mtp = ModelConfiguration(
+        id: "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+        tokenizerSource: .id(
+            "mlx-community/Qwen4-35B-A3B-4bit", revision: qwen4_35B_A3B_tokenizerRevision),
+        defaultPrompt: "Why is the sky blue?"
+    )
+
     private static func all() -> [ModelConfiguration] {
         [
             bonsai2_27B_ternary_2bit,
@@ -684,6 +705,8 @@ public class LLMRegistry: AbstractModelRegistry, @unchecked Sendable {
             jamba_3b_4bit,
             nemotron_labs_diffusion_3b_4bit,
             flint_oQ8e,
+            qwen4_35B_A3B_4bit,
+            qwen4_35B_A3B_oQ4e_mtp,
         ]
     }
 

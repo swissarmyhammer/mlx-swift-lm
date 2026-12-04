@@ -143,3 +143,29 @@ struct Qwen4MoEPromptTokenizerTests {
         #expect(Qwen4ChatTemplate.source.contains("for tool_call_entry in"))
     }
 }
+
+@Suite("Qwen4-35B-A3B registry")
+struct Qwen4MoERegistryTests {
+    @Test("The oQ4e-mtp id resolves to a configuration that borrows the 4-bit tokenizer")
+    func oQ4eBorrowsTheFourBitTokenizer() {
+        let id = "mlx-community/Qwen4-35B-A3B-oQ4e-mtp"
+        #expect(LLMRegistry.shared.contains(id: id))
+
+        let configuration = LLMModelFactory.shared.configuration(id: id)
+
+        #expect(configuration.name == id)
+        guard case .id(let tokenizerID, let revision) = configuration.tokenizerSource else {
+            Issue.record("tokenizerSource is \(String(describing: configuration.tokenizerSource))")
+            return
+        }
+        #expect(tokenizerID == "mlx-community/Qwen4-35B-A3B-4bit")
+        #expect(revision == "8f55c0174eea7d6ee46ccaefdc1b59b219800209")
+    }
+
+    @Test("The 4-bit id resolves to a configuration with its own tokenizer")
+    func fourBitKeepsItsTokenizer() {
+        let id = "mlx-community/Qwen4-35B-A3B-4bit"
+        #expect(LLMRegistry.shared.contains(id: id))
+        #expect(LLMModelFactory.shared.configuration(id: id).tokenizerSource == nil)
+    }
+}
