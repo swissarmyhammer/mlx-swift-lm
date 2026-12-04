@@ -908,6 +908,20 @@ public struct SpeculativeTokenIterator: TokenIteratorProcessing {
 
         try kvCachePlan.applyAndValidate(to: mainCacheStorage)
         try kvCachePlan.applyAndValidate(to: draftCacheStorage)
+        evaluateCacheState()
+    }
+
+    /// Schedules the ``KVCache/evaluationState`` of the main and the draft cache.
+    ///
+    /// A cache can keep lazy state that no token reads (the DeepSeek-V4 compressor rows, for
+    /// example). Left lazy, its graph grows with each forward pass until MLX runs out of Metal
+    /// buffers, so the prefill, each round, and the end of the stream evaluate it, as
+    /// ``TokenIterator`` does each step.
+    fileprivate func evaluateCacheState() {
+        let state = mainCache.flatMap(\.evaluationState) + draftCache.flatMap(\.evaluationState)
+        if !state.isEmpty {
+            asyncEval(state)
+        }
     }
 
     /// Runs the `prepare` of `model` on the prompt, and records in `storage`
@@ -1174,7 +1188,10 @@ public struct SpeculativeTokenIterator: TokenIteratorProcessing {
         pendingIndex = 0
         mainCommittedPendingTokenCount = 0
         draftCommittedPendingTokenCount = 0
-        autoreleasepool { speculateRound() }
+        autoreleasepool {
+            speculateRound()
+            evaluateCacheState()
+        }
 
         if pendingTokens.isEmpty {
             return nil
@@ -1216,6 +1233,9 @@ extension SpeculativeTokenIterator: GenerationFinalizingTokenIterator {
             of: draftCacheStorage, beyond: draftKeptTokenCount,
             committed: draftCommittedPendingTokenCount)
         feedDraft(pendingTokens[draftKeptTokenCount ..< mainKeptTokenCount])
+        // The rewinds leave the caches lazy again, and the next call that extends them would
+        // chain onto that.
+        evaluateCacheState()
     }
 
     /// Feeds the draft model the returned tokens that the main cache holds and
