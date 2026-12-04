@@ -830,6 +830,22 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProcessing {
         }
 
         try kvCachePlan.applyAndValidate(to: mainCacheStorage)
+        evaluateCacheState()
+    }
+
+    /// Schedules the ``KVCache/evaluationState`` of the main cache and of the drafter's own cache.
+    ///
+    /// A cache can keep lazy state that no token reads (the block storage of the qwen4_exp
+    /// indexer, for example). Left lazy, its graph grows with each forward pass until MLX runs out
+    /// of Metal buffers, so the prefill, each round, and each plain step evaluate it, as
+    /// ``TokenIterator`` does each step.
+    fileprivate func evaluateCacheState() {
+        let state =
+            mainCache.flatMap(\.evaluationState)
+            + (drafterState?.cache.flatMap(\.evaluationState) ?? [])
+        if !state.isEmpty {
+            asyncEval(state)
+        }
     }
 
     /// Places the snapshot of the prompt's last forward against the entries it describes, and
@@ -1626,7 +1642,10 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProcessing {
 
         // Run a new speculation round (may transition to passthrough).
         resetPendingBuffer()
-        autoreleasepool { speculateRound() }
+        autoreleasepool {
+            speculateRound()
+            evaluateCacheState()
+        }
 
         if pendingTokens.isEmpty {
             // speculateRound chose passthrough -- fall through.
@@ -1654,6 +1673,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProcessing {
     /// pass has fed it yet.
     private mutating func nextPlainToken() -> Int? {
         guard let token = passthroughStep() else { return nil }
+        evaluateCacheState()
         return emit(token, isCached: false)
     }
 
@@ -1687,6 +1707,9 @@ extension MTPSpeculativeTokenIterator: GenerationFinalizingTokenIterator {
         defer {
             discardSpeculativePromptCacheCheckpoints(mainCache)
             finalizeDrafterContinuation(discardedTargetTokens: discardedTargetTokens)
+            // The rewind of the lookahead leaves the caches lazy again, and the next call that
+            // extends them would chain onto that.
+            evaluateCacheState()
         }
         let consumed = Swift.min(pendingIndex, committedPendingTokenCount)
         let lookahead = committedPendingTokenCount - consumed

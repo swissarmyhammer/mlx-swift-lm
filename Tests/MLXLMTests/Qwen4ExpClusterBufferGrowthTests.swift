@@ -47,6 +47,9 @@ final class Qwen4ExpClusterBufferGrowthTests: XCTestCase {
     /// hidden row before the round, the hidden rows of the round, and its drafts.
     private static let pendingVerifyArrays = 3
 
+    /// The buffers by which the live count of a case moves when the whole bundle runs.
+    private static let bundleCountNoise = 1
+
     /// The bits of the KV cache of each case.
     private static let kvBits = 8
 
@@ -128,6 +131,30 @@ final class Qwen4ExpClusterBufferGrowthTests: XCTestCase {
         // The drafter state of rank 0 may end a call with the verify of its last round pending,
         // or not, whatever the length of the session.
         XCTAssertLessThanOrEqual(abs(held.long - held.short), Self.pendingVerifyArrays)
+    }
+
+    /// MTP in the process, as one Mac runs it: the iterator verifies drafts, rewinds them, and
+    /// steps the drafter's own cache, and each round must evaluate the state both caches keep.
+    func testInProcessMTPWithAnEightBitKVCacheHoldsAsManyBuffersAfterManyCalls() async throws {
+        MetalBufferCensus.start()
+        let fixture = try await Qwen4ExpClusterFixture.make()
+        let context = fixture.makeModelContext()
+
+        // A floor of 0 drafts in every round, so the iterator verifies drafts and rewinds them.
+        let held = try await Self.buffersHeldByShortAndLongSessions(
+            makeCache: { try context.model.newCache(parameters: Self.parameters) },
+            generate: { tokens, cache in
+                _ = try await Qwen35MTPFixture.collect(
+                    try generateTokens(
+                        input: Qwen4ExpClusterFixture.input(tokens), cache: cache,
+                        parameters: Self.parameters, context: context,
+                        mtpDrafter: fixture.drafter, minimumDraftProbability: 0))
+            })
+
+        // Exact when the case runs alone; within the whole bundle the count moves by a buffer
+        // either way. A leak adds hundreds: 382 against 95 before the iterator evaluated the
+        // caches' state.
+        XCTAssertLessThanOrEqual(abs(held.long - held.short), Self.bundleCountNoise)
     }
 
     func testClusterPlainDecodingWithAnEightBitKVCacheHoldsAsManyBuffersAfterManyCalls()
