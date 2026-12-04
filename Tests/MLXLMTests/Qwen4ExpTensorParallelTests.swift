@@ -225,6 +225,55 @@ struct Qwen4ExpRealNGramShardTests {
     }
 }
 
+/// The shard rows of Qwen4-35B-A3B, whose config pads the rows of the head tables of a PLE layer
+/// to `make_ngram_vocab_size_divisible_by` 512 before `split_ngram_parts` 128 split them.
+struct Qwen4MoENGramShardRowsTests {
+
+    /// The `split_ngram_parts` of the Qwen4-35B-A3B config.
+    private static let shardCount = 128
+
+    /// The `make_ngram_vocab_size_divisible_by` of the Qwen4-35B-A3B config.
+    private static let paddingMultiple = 512
+
+    /// The hash of the first PLE layer of Qwen4-35B-A3B (`ngram_vocab_size_base` 10,000,000):
+    /// 16 head tables of 160,003,086 rows in all.
+    private static let hasher: Qwen4ExpNGramHasher = {
+        var configuration = realNGramConfiguration
+        configuration.vocabularySizeBase = 10_000_000
+        return Qwen4ExpNGramHasher(configuration: configuration, pleLayerIndex: 0)
+    }()
+
+    @Test("the head tables of the first PLE layer hold 160,003,086 rows")
+    func headRows() {
+        #expect(Self.hasher.headVocabularySizes.reduce(0, +) == 160_003_086)
+    }
+
+    @Test("each shard of mlx-community/Qwen4-35B-A3B-oQ4e-mtp holds 1,250,028 rows")
+    func paddedShardRows() throws {
+        let plan = try Qwen4ExpNGramShardPlan(
+            hasher: Self.hasher, shardCount: Self.shardCount,
+            paddingMultiple: Self.paddingMultiple, groupSize: groupSize)
+
+        #expect(plan.shardRows == 1_250_028)
+    }
+
+    @Test("without the padding the shards would hold 1,250,025 rows")
+    func unpaddedShardRows() {
+        #expect(
+            Qwen4ExpNGramShardPlan.shardRows(of: Self.hasher, shardCount: Self.shardCount)
+                == 1_250_025)
+    }
+
+    @Test("the 128-row padding of Qwen3.8-Flash-Next keeps its 2,500,012-row shards")
+    func flashNextPaddingKeepsItsShards() {
+        let hasher = Qwen4ExpNGramHasher(configuration: realNGramConfiguration, pleLayerIndex: 0)
+
+        #expect(
+            Qwen4ExpNGramShardPlan.shardRows(
+                of: hasher, shardCount: Self.shardCount, paddingMultiple: 128) == 2_500_012)
+    }
+}
+
 /// The n-gram embedding of a tiny config, split as the real one: four head tables of 11, 13,
 /// 17 and 19 rows in 8 shards of 8 rows, the last 4 of them padding. Process 1 starts at row 32,
 /// inside head 2 (rows 24 to 40).

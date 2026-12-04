@@ -172,6 +172,71 @@ struct Qwen4ExpSanitizeTests {
         #expect(prepared.weights["\(Self.ngramTables).0.weight"] != nil)
     }
 
+    /// A model of the tiny checkpoint whose config states `split_ngram_parts` as the shards of
+    /// the checkpoint and `make_ngram_vocab_size_divisible_by` as `multiple`.
+    private static func model(ngramPaddingMultiple multiple: Int) throws -> Qwen4ExpModel {
+        var configuration = try model(ngramShardCount: tinyShardCount).configuration
+        configuration.textConfiguration.ngramVocabularyPaddingMultiple = multiple
+        return Qwen4ExpModel(configuration)
+    }
+
+    /// A `make_ngram_vocab_size_divisible_by` larger than the rows of every PLE layer of the
+    /// tiny checkpoint, which no layer's shards hold.
+    private static let paddingPastTheShards = 4096
+
+    @Test("n-gram shards that already meet make_ngram_vocab_size_divisible_by load")
+    func acceptsTheStatedPadding() throws {
+        let model = try Self.model(ngramPaddingMultiple: Self.tinyShardCount)
+
+        let prepared = try Self.prepared(model: model).checkpoint
+
+        #expect(prepared.weights["\(Self.ngramTables).0.weight"] != nil)
+    }
+
+    @Test("n-gram shards short of the stated padding throw")
+    func rejectsShardsShortOfThePadding() throws {
+        try Self.expectPrepareThrows(
+            model: try Self.model(ngramPaddingMultiple: Self.paddingPastTheShards)
+        ) {
+            guard case .ngramShardLayoutMismatch = $0 else { return false }
+            return true
+        }
+    }
+
+    /// The tiny checkpoint with a shared n-gram weight scale of `value` beside the shards of a
+    /// PLE layer, and its name.
+    private static func checkpointWithNGramWeightScale(_ value: Float) throws -> (
+        checkpoint: ModelCheckpoint, key: String
+    ) {
+        var raw = try Qwen4ExpTinyFixture.rawCheckpoint()
+        let shard = try #require(raw.weights.keys.first { $0.hasSuffix(".shards.0.weight") })
+        let key =
+            String(shard.prefix(upTo: try #require(shard.range(of: ".shards.")).lowerBound))
+            + ".weight_scale"
+        raw.weights[key] = MLXArray([value]).asType(.bfloat16)
+        return (raw, key)
+    }
+
+    @Test("a shared n-gram weight scale of 1 is dropped")
+    func dropsAUnitNGramWeightScale() throws {
+        let (raw, _) = try Self.checkpointWithNGramWeightScale(1)
+
+        let prepared = try Self.tinyModel().prepareCheckpoint(raw)
+
+        #expect(!prepared.weights.keys.contains { $0.hasSuffix(".weight_scale") })
+        #expect(prepared.weights["\(Self.ngramTables).0.weight"] != nil)
+    }
+
+    @Test("a shared n-gram weight scale other than 1 throws")
+    func rejectsANonUnitNGramWeightScale() throws {
+        let (raw, _) = try Self.checkpointWithNGramWeightScale(2)
+
+        try Self.expectPrepareThrows(raw) {
+            guard case .ngramWeightScaleNotOne(let key, let value) = $0 else { return false }
+            return key.hasSuffix(".ngram_embedding.weight_scale") && value == 2
+        }
+    }
+
     @Test("a gap in the n-gram shard numbers throws instead of building short tables")
     func rejectsAGapInTheShardNumbers() throws {
         var raw = try Qwen4ExpTinyFixture.rawCheckpoint()

@@ -61,13 +61,13 @@ struct Qwen4ExpNGramRowWindow: Equatable, Sendable {
 
 /// The rows of the n-gram tables of a `qwen4_exp` PLE layer that each process of a group keeps.
 ///
-/// The checkpoint stores the concatenation of the head tables as `split_ngram_parts` equal row
-/// shards, the last padded. Process `r` of `W` keeps shards `[r·n/W, (r+1)·n/W)`, so a head
+/// The checkpoint stores the concatenation of the head tables, padded to a multiple of
+/// `make_ngram_vocab_size_divisible_by` rows, as `split_ngram_parts` equal row shards. Process `r` of `W` keeps shards `[r·n/W, (r+1)·n/W)`, so a head
 /// table can straddle the edge of two processes; each process keeps the rows of each head that
 /// its shards hold.
 struct Qwen4ExpNGramShardPlan {
 
-    /// The rows of each shard: the rows of every head over the shards, rounded up.
+    /// The rows of each shard: the padded rows of every head over the shards, rounded up.
     let shardRows: Int
 
     /// The rows of the shards of one process.
@@ -82,27 +82,37 @@ struct Qwen4ExpNGramShardPlan {
     /// - Parameters:
     ///   - hasher: The hash of the PLE layer, whose head tables the shards hold.
     ///   - shardCount: `split_ngram_parts`: the shards of the checkpoint.
+    ///   - paddingMultiple: `make_ngram_vocab_size_divisible_by`.
     ///   - groupSize: The number of processes.
     /// - Throws: ``TensorParallelShardingError/indivisible(quantity:count:groupSize:)`` when
     ///   the shards do not split.
-    init(hasher: Qwen4ExpNGramHasher, shardCount: Int, groupSize: Int) throws {
+    init(
+        hasher: Qwen4ExpNGramHasher, shardCount: Int, paddingMultiple: Int = 1, groupSize: Int
+    ) throws {
         let shardsPerProcess = try TensorParallel.share(
             of: shardCount, named: "split_ngram_parts", across: groupSize)
-        shardRows = Self.shardRows(of: hasher, shardCount: shardCount)
+        shardRows = Self.shardRows(
+            of: hasher, shardCount: shardCount, paddingMultiple: paddingMultiple)
         rowsPerProcess = shardsPerProcess * shardRows
         headOffsets = hasher.headOffsets
         headSizes = hasher.headVocabularySizes
     }
 
     /// The rows of each of `shardCount` equal shards of the head tables of `hasher`: the rows
-    /// of every head over the shards, rounded up, the last shard padded.
+    /// of every head, rounded up to `paddingMultiple`, over the shards, rounded up, the last
+    /// shard padded.
     ///
     /// - Parameters:
     ///   - hasher: The hash of the PLE layer.
     ///   - shardCount: `split_ngram_parts`.
-    static func shardRows(of hasher: Qwen4ExpNGramHasher, shardCount: Int) -> Int {
+    ///   - paddingMultiple: `make_ngram_vocab_size_divisible_by`.
+    static func shardRows(
+        of hasher: Qwen4ExpNGramHasher, shardCount: Int, paddingMultiple: Int = 1
+    ) -> Int {
+        let multiple = max(paddingMultiple, 1)
         let rows = hasher.headVocabularySizes.reduce(0, +)
-        return (rows + shardCount - 1) / shardCount
+        let padded = (rows + multiple - 1) / multiple * multiple
+        return (padded + shardCount - 1) / shardCount
     }
 
     /// The rows of each head table that process `rank` keeps.
@@ -158,6 +168,9 @@ struct Qwen4ExpTensorParallelPlan {
     /// `split_ngram_parts`, or `nil` for a model without a PLE layer.
     private let ngramShardCount: Int?
 
+    /// `make_ngram_vocab_size_divisible_by`.
+    private let ngramPaddingMultiple: Int
+
     /// The tables of a PLE layer that split by shard, relative to the decoder layer.
     static let ngramTablesPath = "ple.ple_embedding.ngram_embedding"
 
@@ -188,6 +201,7 @@ struct Qwen4ExpTensorParallelPlan {
         let keyDim = configuration.linearKeyHeads * configuration.linearKeyHeadDim
         gatedDeltaInputSegments = .indices([keyDim, Qwen4ExpGatedDeltaNet.queryKeyParts * keyDim])
         ngramShardCount = try Self.ngramShardCount(of: configuration, groupSize: groupSize)
+        ngramPaddingMultiple = configuration.ngramVocabularyPaddingMultiple
     }
 
     /// `split_ngram_parts` of `configuration` after a check that it splits, or `nil` without a
@@ -212,7 +226,8 @@ struct Qwen4ExpTensorParallelPlan {
             throw TensorParallelShardingError.unsupported(feature: Self.missingShardCount)
         }
         return try Qwen4ExpNGramShardPlan(
-            hasher: hasher, shardCount: ngramShardCount, groupSize: groupSize)
+            hasher: hasher, shardCount: ngramShardCount, paddingMultiple: ngramPaddingMultiple,
+            groupSize: groupSize)
     }
 
     /// The splits of the parameters of a gated delta net that split in place, by key: the rows

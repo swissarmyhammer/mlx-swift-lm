@@ -76,6 +76,10 @@ public struct Qwen4ExpTextConfiguration: Codable, Sendable {
     /// table in the checkpoint, or `nil` when the config does not state them. The reference
     /// does not read it; a tensor-parallel split keeps the rows of whole shards on each process.
     public var ngramShardCount: Int?
+    /// `make_ngram_vocab_size_divisible_by`: the multiple the rows of all head tables of a PLE
+    /// layer round up to before they split into ``ngramShardCount`` shards (1 when the config
+    /// has none). Qwen3.8-Flash-Next states 128, Qwen4-35B-A3B 512.
+    public var ngramVocabularyPaddingMultiple: Int
     /// `seed`: the seed of the n-gram hash (1234 when the config has none).
     public var seed: Int
     /// The attention kind of each layer, `"linear_attention"` or `"full_attention"`, from
@@ -120,6 +124,7 @@ public struct Qwen4ExpTextConfiguration: Codable, Sendable {
         case pleLayerIds = "ple_layer_ids"
         case pleConvKernelSize = "ple_conv_kernel_size"
         case ngramShardCount = "split_ngram_parts"
+        case ngramVocabularyPaddingMultiple = "make_ngram_vocab_size_divisible_by"
         case seed
         case layerTypes = "layer_types"
         case outputGateType = "output_gate_type"
@@ -185,6 +190,9 @@ public struct Qwen4ExpTextConfiguration: Codable, Sendable {
             try container.decodeIfPresent(Int.self, forKey: .pleConvKernelSize)
             ?? Defaults.pleConvKernelSize
         ngramShardCount = try container.decodeIfPresent(Int.self, forKey: .ngramShardCount)
+        ngramVocabularyPaddingMultiple = max(
+            try container.decodeIfPresent(Int.self, forKey: .ngramVocabularyPaddingMultiple) ?? 1,
+            1)
         seed = try container.decodeIfPresent(Int.self, forKey: .seed) ?? Defaults.seed
         layerTypes = try HybridAttentionSchedule(
             hiddenLayerCount: hiddenLayers,

@@ -68,13 +68,19 @@ public enum Qwen4ExpCheckpointError: Error, Equatable, LocalizedError {
     /// the other layers of the merge have, so the merge would leave tensors unmerged.
     case linearPartMissing(key: String)
 
+    /// The FP8 dequantization scale that the n-gram shards of a layer share
+    /// (`ngram_embedding.weight_scale`) is not 1. An MLX checkpoint stores the shards already
+    /// dequantized and requantized; a scale other than 1 leaves open whether they hold it.
+    case ngramWeightScaleNotOne(key: String, value: Float)
+
     /// A description that names the constant and both values, or the tensor.
     public var errorDescription: String? {
         switch self {
         case .ngramShardLayoutMismatch(let key, let stated, let checkpoint):
             "\(key): the checkpoint stores \(checkpoint.shards) n-gram shards of "
-                + "\(checkpoint.rows) rows, but split_ngram_parts states \(stated.shards) "
-                + "shards of \(stated.rows) rows"
+                + "\(checkpoint.rows) rows, but split_ngram_parts and "
+                + "make_ngram_vocab_size_divisible_by state \(stated.shards) shards of "
+                + "\(stated.rows) rows"
         case .ngramConstantMismatch(let constant, let rebuilt, let checkpoint):
             "\(constant.rawValue): the n-gram hash constants rebuilt from the config do not "
                 + "match the checkpoint (\(rebuilt) vs \(checkpoint)); check `seed` and the "
@@ -83,6 +89,9 @@ public enum Qwen4ExpCheckpointError: Error, Equatable, LocalizedError {
             "\(key): an n-gram shard is missing, so the shard numbers have a gap"
         case .linearPartMissing(let key):
             "\(key): missing, but the other layers of its merge have this part"
+        case .ngramWeightScaleNotOne(let key, let value):
+            "\(key): the n-gram shards share a weight scale of \(value), not 1; the loader "
+                + "cannot tell whether the stored shards already apply it"
         case .noPLELayer(let key):
             "\(key): an n-gram tensor of a layer that `ple_layer_ids` does not name"
         }

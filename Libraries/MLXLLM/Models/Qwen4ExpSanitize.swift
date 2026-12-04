@@ -115,6 +115,8 @@ extension Qwen4ExpCheckpoint {
         prepared.weights = try sanitizeTextWeights(
             prepared.weights, foldsNorms: folds, hashers: hashers,
             ngramShardCount: model.configuration.textConfiguration.ngramShardCount,
+            ngramPaddingMultiple:
+                model.configuration.textConfiguration.ngramVocabularyPaddingMultiple,
             tiedWordEmbeddings: model.configuration.textConfiguration.tieWordEmbeddings)
         prepared.perLayerQuantization = try prepared.perLayerQuantization.map {
             try perHeadQuantization($0, hashers: hashers)
@@ -143,7 +145,7 @@ extension Qwen4ExpCheckpoint {
     /// and rows against `ngramShardCount` (`split_ngram_parts`) when the config states it.
     private static func sanitizeTextWeights(
         _ weights: [String: MLXArray], foldsNorms: Bool, hashers: [Int: Qwen4ExpNGramHasher],
-        ngramShardCount: Int?, tiedWordEmbeddings: Bool
+        ngramShardCount: Int?, ngramPaddingMultiple: Int, tiedWordEmbeddings: Bool
     ) throws -> [String: MLXArray] {
         var out: [String: MLXArray] = [:]
         for (key, value) in weights {
@@ -152,11 +154,17 @@ extension Qwen4ExpCheckpoint {
                     constant, value: value, hasher: try hasher(of: key, in: hashers))
                 continue
             }
+            if key.hasSuffix(ngramWeightScaleSuffix) {
+                try checkNGramWeightScale(key: key, value: value)
+                continue
+            }
             if splitExperts(key: key, value: value, into: &out) { continue }
             out[key] = modelLayout(key: key, value: value, foldsNorms: foldsNorms)
         }
         try mergeBlockInject(&out)
-        try splitNGramShards(&out, hashers: hashers, shardCount: ngramShardCount)
+        try splitNGramShards(
+            &out, hashers: hashers, shardCount: ngramShardCount,
+            paddingMultiple: ngramPaddingMultiple)
         return filterLMHeadWeights(from: out, tiedWordEmbeddings: tiedWordEmbeddings)
     }
 
@@ -199,14 +207,14 @@ extension Qwen4ExpCheckpoint {
     ///
     /// A tensor-parallel split keeps the rows of whole shards on each process, as
     /// ``Qwen4ExpNGramShardPlan`` computes them from `shardCount`, so the shards must be those
-    /// the config states: `shardCount` of them, of ``Qwen4ExpNGramShardPlan/shardRows(of:shardCount:)``
-    /// rows each.
+    /// the config states: `shardCount` of them, of
+    /// ``Qwen4ExpNGramShardPlan/shardRows(of:shardCount:paddingMultiple:)`` rows each.
     ///
     /// - Throws: ``Qwen4ExpCheckpointError/ngramShardLayoutMismatch(key:stated:checkpoint:)``
     ///   when the shards differ from the stated layout.
     private static func splitNGramShards(
         _ weights: inout [String: MLXArray], hashers: [Int: Qwen4ExpNGramHasher],
-        shardCount: Int?
+        shardCount: Int?, paddingMultiple: Int
     ) throws {
         let firstShard = "\(shardSeparator)0.weight"
         for key in Array(weights.keys) where key.hasSuffix(firstShard) {
@@ -218,7 +226,7 @@ extension Qwen4ExpCheckpoint {
             let hasher = try hasher(of: key, in: hashers)
             try checkShardLayout(
                 key: key, shards: count, rows: weights[key]?.dim(0) ?? 0, hasher: hasher,
-                statedCount: shardCount)
+                statedCount: shardCount, paddingMultiple: paddingMultiple)
             let sizes = hasher.headVocabularySizes
             for part in tableParts where weights["\(shardPrefix)0.\(part)"] != nil {
                 let shards = try (0 ..< count).map { shard in
@@ -235,15 +243,35 @@ extension Qwen4ExpCheckpoint {
         }
     }
 
-    /// Throws unless `shards` shards of `rows` rows are the layout `statedCount` states for the
-    /// tables of `hasher`; a config that states no count accepts any layout.
+    /// The FP8 dequantization scale that the n-gram shards of a layer share, which an oQ
+    /// checkpoint (`mlx-community/Qwen4-35B-A3B-oQ4e-mtp`) keeps beside the shards.
+    static let ngramWeightScaleSuffix = ".ngram_embedding.weight_scale"
+
+    /// Drops a shared n-gram weight scale of 1, which the requantized shards need not apply.
+    ///
+    /// - Throws: ``Qwen4ExpCheckpointError/ngramWeightScaleNotOne(key:value:)`` for any other
+    ///   value.
+    private static func checkNGramWeightScale(key: String, value: MLXArray) throws {
+        let scale = value.asType(.float32).reshaped(-1)
+        let values = scale.asArray(Float.self)
+        guard values.allSatisfy({ $0 == 1 }) else {
+            throw Qwen4ExpCheckpointError.ngramWeightScaleNotOne(
+                key: key, value: values.first { $0 != 1 } ?? .nan)
+        }
+    }
+
+    /// Throws unless `shards` shards of `rows` rows are the layout `statedCount` and
+    /// `paddingMultiple` state for the tables of `hasher`; a config that states no count accepts
+    /// any layout.
     private static func checkShardLayout(
-        key: String, shards: Int, rows: Int, hasher: Qwen4ExpNGramHasher, statedCount: Int?
+        key: String, shards: Int, rows: Int, hasher: Qwen4ExpNGramHasher, statedCount: Int?,
+        paddingMultiple: Int
     ) throws {
         guard let statedCount else { return }
         let stated = Qwen4ExpNGramShardLayout(
             shards: statedCount,
-            rows: Qwen4ExpNGramShardPlan.shardRows(of: hasher, shardCount: statedCount))
+            rows: Qwen4ExpNGramShardPlan.shardRows(
+                of: hasher, shardCount: statedCount, paddingMultiple: paddingMultiple))
         let checkpoint = Qwen4ExpNGramShardLayout(shards: shards, rows: rows)
         guard checkpoint == stated else {
             throw Qwen4ExpCheckpointError.ngramShardLayoutMismatch(
