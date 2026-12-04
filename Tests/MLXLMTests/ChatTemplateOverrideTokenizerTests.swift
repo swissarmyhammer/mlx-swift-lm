@@ -146,9 +146,12 @@ struct Qwen4MoEPromptTokenizerTests {
 
 @Suite("Qwen4-35B-A3B registry")
 struct Qwen4MoERegistryTests {
-    @Test("The oQ4e-mtp id resolves to a configuration that borrows the 4-bit tokenizer")
-    func oQ4eBorrowsTheFourBitTokenizer() {
-        let id = "mlx-community/Qwen4-35B-A3B-oQ4e-mtp"
+    @Test(
+        "An MTP checkpoint id resolves to a configuration that borrows the 4-bit tokenizer",
+        arguments: [
+            "mlx-community/Qwen4-35B-A3B-oQ4e-mtp", "mlx-community/Qwen4-35B-A3B-oQ8e-mtp",
+        ])
+    func mtpCheckpointBorrowsTheFourBitTokenizer(id: String) {
         #expect(LLMRegistry.shared.contains(id: id))
 
         let configuration = LLMModelFactory.shared.configuration(id: id)

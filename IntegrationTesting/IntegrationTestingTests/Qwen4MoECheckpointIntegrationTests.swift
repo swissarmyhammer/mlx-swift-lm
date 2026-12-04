@@ -36,6 +36,37 @@ private let qwen4MoEOQ4eMTP = ModelConfiguration(
     revision: qwen4MoEOQ4eMTPRevision,
     tokenizerSource: .id("mlx-community/Qwen4-35B-A3B-4bit", revision: qwen4MoEFourBitRevision))
 
+/// The revision of `mlx-community/Qwen4-35B-A3B-oQ8e-mtp` the tests pin.
+private let qwen4MoEOQ8eMTPRevision = "29cb24835d3c523ee1a1ebc70e29a33d450f61c0"
+
+/// `mlx-community/Qwen4-35B-A3B-oQ8e-mtp`, pinned, with the tokenizer of the 4-bit checkpoint.
+private let qwen4MoEOQ8eMTP = ModelConfiguration(
+    id: "mlx-community/Qwen4-35B-A3B-oQ8e-mtp",
+    revision: qwen4MoEOQ8eMTPRevision,
+    tokenizerSource: .id("mlx-community/Qwen4-35B-A3B-4bit", revision: qwen4MoEFourBitRevision))
+
+/// A pinned Qwen4-35B-A3B checkpoint that carries its MTP head.
+struct Qwen4MoEMTPCheckpoint: Sendable, CustomTestStringConvertible {
+    /// The configuration of the target, with the tokenizer of the 4-bit checkpoint.
+    let configuration: ModelConfiguration
+
+    /// The pinned revision.
+    let revision: String
+
+    /// The quantization, as the output names it.
+    let label: String
+
+    var testDescription: String { label }
+}
+
+/// The MTP checkpoints the tests load, one at a time.
+private let qwen4MoEMTPCheckpoints = [
+    Qwen4MoEMTPCheckpoint(
+        configuration: qwen4MoEOQ4eMTP, revision: qwen4MoEOQ4eMTPRevision, label: "oQ4e"),
+    Qwen4MoEMTPCheckpoint(
+        configuration: qwen4MoEOQ8eMTP, revision: qwen4MoEOQ8eMTPRevision, label: "oQ8e"),
+]
+
 /// The tokens a greedy answer may take.
 private let qwen4MoEMaxTokens = 48
 
@@ -185,20 +216,22 @@ extension ModelLoadingSuite.Qwen4MoECheckpointIntegrationTests {
 
     /// MTP decodes the tokens of plain greedy decoding, or parts from them only at a bfloat16
     /// near tie (see ``qwen4MoENearTieLogitGap``).
-    @Test("The oQ4e MTP head drafts tokens the greedy target accepts")
-    func oQ4eMTPMatchesTheGreedyTarget() async throws {
+    @Test(
+        "The MTP head drafts tokens the greedy target accepts",
+        arguments: qwen4MoEMTPCheckpoints)
+    func mtpMatchesTheGreedyTarget(checkpoint: Qwen4MoEMTPCheckpoint) async throws {
+        let name = checkpoint.configuration.name
         // `TestModelManager.key` refuses the tokenizer override, so the key names it.
         let (target, drafter) = try await TestModelManager.shared.load(
-            "llm-context:\(qwen4MoEOQ4eMTP.name)@\(qwen4MoEOQ4eMTPRevision)"
+            "llm-context:\(name)@\(checkpoint.revision)"
                 + "+tokenizer@\(qwen4MoEFourBitRevision)+mtp"
         ) {
             await Qwen4ExpMTPRegistration.register()
             let target = try await LLMModelFactory.shared.load(
-                from: downloader, using: tokenizerLoader, configuration: qwen4MoEOQ4eMTP)
+                from: downloader, using: tokenizerLoader, configuration: checkpoint.configuration)
             let drafter = try await MTPDrafterModelFactory.shared.load(
                 from: downloader, using: tokenizerLoader,
-                configuration: ModelConfiguration(
-                    id: qwen4MoEOQ4eMTP.name, revision: qwen4MoEOQ4eMTPRevision))
+                configuration: ModelConfiguration(id: name, revision: checkpoint.revision))
             return (target, drafter)
         }
         #expect(target.model is Qwen4ExpModel)
@@ -219,7 +252,7 @@ extension ModelLoadingSuite.Qwen4MoECheckpointIntegrationTests {
         let plainInfo = try #require(plain.info)
         let info = try #require(speculative.info)
         print(
-            "Qwen4-35B-A3B-oQ4e: plain \(plainInfo.tokensPerSecond) tok/s, "
+            "Qwen4-35B-A3B-\(checkpoint.label): plain \(plainInfo.tokensPerSecond) tok/s, "
                 + "MTP \(info.tokensPerSecond) tok/s, accepted \(info.acceptedDraftTokens ?? 0) "
                 + "of \(info.proposedDraftTokens ?? 0): "
                 + target.tokenizer.decode(tokenIds: plain.tokens).debugDescription)
@@ -231,7 +264,9 @@ extension ModelLoadingSuite.Qwen4MoECheckpointIntegrationTests {
                 of: target.model(MLXArray(tokens.map(Int32.init))[.newAxis, 0...], cache: nil)[
                     0, -1])
         }
-        print("Qwen4-35B-A3B-oQ4e MTP vs plain: \(divergence.map(String.init) ?? "equal")")
+        print(
+            "Qwen4-35B-A3B-\(checkpoint.label) MTP vs plain: \(divergence.map(String.init) ?? "equal")"
+        )
         #expect(!plain.tokens.isEmpty)
         #expect(
             divergence.map { $0.isNearTie(within: qwen4MoENearTieLogitGap) } ?? true,

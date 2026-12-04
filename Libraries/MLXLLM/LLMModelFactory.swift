@@ -626,6 +626,15 @@ public class LLMRegistry: AbstractModelRegistry, @unchecked Sendable {
         defaultPrompt: "Why is the sky blue?"
     )
 
+    /// Qwen4-35B-A3B (`qwen4_moe`), oQ8e, with its MTP head. Like ``qwen4_35B_A3B_oQ4e_mtp``, it
+    /// ships no `tokenizer.json` and takes the tokenizer of ``qwen4_35B_A3B_4bit``.
+    static public let qwen4_35B_A3B_oQ8e_mtp = ModelConfiguration(
+        id: "mlx-community/Qwen4-35B-A3B-oQ8e-mtp",
+        tokenizerSource: .id(
+            "mlx-community/Qwen4-35B-A3B-4bit", revision: qwen4_35B_A3B_tokenizerRevision),
+        defaultPrompt: "Why is the sky blue?"
+    )
+
     private static func all() -> [ModelConfiguration] {
         [
             bonsai2_27B_ternary_2bit,
@@ -707,6 +716,7 @@ public class LLMRegistry: AbstractModelRegistry, @unchecked Sendable {
             flint_oQ8e,
             qwen4_35B_A3B_4bit,
             qwen4_35B_A3B_oQ4e_mtp,
+            qwen4_35B_A3B_oQ8e_mtp,
         ]
     }
 
