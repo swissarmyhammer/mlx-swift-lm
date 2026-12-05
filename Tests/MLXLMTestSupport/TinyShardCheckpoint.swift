@@ -110,6 +110,10 @@ private enum Recipe {
     /// A `qwen4_exp` configuration with two PLE layers whose n-gram tables straddle the shard
     /// boundary of two processes, 4-bit with 8-bit routers.
     case qwen4Exp
+    /// The `qwen4_exp` configuration in the shape of Qwen4-35B-A3B (`qwen4_moe`): one PLE layer,
+    /// whose n-gram rows the checkpoint pads to `make_ngram_vocab_size_divisible_by` before
+    /// `split_ngram_parts` splits them.
+    case qwen4MoE
 
     /// The recipe of each family of ``RemoteModelExecutor/shardableModelFamilies``.
     static let byFamily: [String: Recipe] = [
@@ -123,6 +127,7 @@ private enum Recipe {
         "inkling2": .inkling2(loop: false),
         "inkling2_loop": .inkling2(loop: true),
         "qwen4_exp": .qwen4Exp,
+        "qwen4_moe": .qwen4MoE,
     ]
 
     /// The seed of the random weights of a Qwen 3.5 model.
@@ -160,6 +165,9 @@ private enum Recipe {
             return configuration
         case .qwen4Exp:
             return try TinyQwen4Exp.configuration(modelType: modelType)
+        case .qwen4MoE:
+            return try TinyQwen4Exp.configuration(
+                modelType: modelType, textOverrides: TinyQwen4Exp.moeTextOverrides)
         }
     }
 
@@ -170,7 +178,7 @@ private enum Recipe {
             let model = try await Self.createModel(json: json, seed: Self.qwen35Seed)
             try Self.quantize(model, json: json)
             return model
-        case .qwen4Exp:
+        case .qwen4Exp, .qwen4MoE:
             let model = try await Self.createModel(json: json, seed: Self.qwen4ExpSeed)
             try Self.quantize(model, json: json)
             return model
@@ -282,9 +290,23 @@ private enum TinyQwen4Exp {
     /// The layers whose quantization is ``routerQuantizationJSON``, relative to a decoder layer.
     static let routerLayers = ["mlp.gate", "mlp.shared_expert_gate"]
 
-    /// The `config.json`, naming `modelType`.
-    static func configuration(modelType: String) throws -> [String: Any] {
-        let text = try JSONObject.parse(textJSON)
+    /// The fields of the text configuration of the `qwen4_moe` shape that differ: the text
+    /// model type, one PLE layer, and n-gram rows padded to a multiple that moves the shard
+    /// boundaries.
+    static var moeTextOverrides: [String: Any] {
+        [
+            "model_type": "qwen4_moe_text", "ple_layer_ids": [1],
+            "make_ngram_vocab_size_divisible_by": 64,
+        ]
+    }
+
+    /// The `config.json`, naming `modelType`, with `textOverrides` over the fields of
+    /// ``textJSON``.
+    static func configuration(
+        modelType: String, textOverrides: [String: Any] = [:]
+    ) throws -> [String: Any] {
+        var text = try JSONObject.parse(textJSON)
+        text.merge(textOverrides) { $1 }
         let layers = try JSONDecoder().decode(
             Qwen4ExpTextConfiguration.self, from: Data(textJSON.utf8)
         ).hiddenLayers

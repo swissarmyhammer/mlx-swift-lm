@@ -21,37 +21,68 @@ enum Qwen4ExpShardFixture {
     /// The model type of the tiny checkpoint.
     static let family = "qwen4_exp"
 
+    /// The model type of the tiny checkpoint in the shape of Qwen4-35B-A3B.
+    static let moeFamily = "qwen4_moe"
+
+    /// The families whose tiny checkpoints load as a qwen4_exp model.
+    static let families = [family, moeFamily]
+
     /// The processes of the plans.
     static let groupSize = 2
 
-    /// The configuration of the tiny shard checkpoint.
-    static func configuration() throws -> Qwen4ExpConfiguration {
+    /// The configuration of the tiny shard checkpoint of `family`.
+    static func configuration(of family: String = family) throws -> Qwen4ExpConfiguration {
         try JSONDecoder().decode(
             Qwen4ExpConfiguration.self,
             from: Data(TinyShardCheckpoint.configurationJSON(of: family).utf8))
     }
 
-    /// The text configuration of the tiny shard checkpoint.
-    static func textConfiguration() throws -> Qwen4ExpTextConfiguration {
-        try configuration().textConfiguration
+    /// The text configuration of the tiny shard checkpoint of `family`.
+    static func textConfiguration(of family: String = family) throws
+        -> Qwen4ExpTextConfiguration
+    {
+        try configuration(of: family).textConfiguration
     }
 
-    /// The plan of the tiny shard checkpoint across ``groupSize`` processes.
-    static func plan() throws -> Qwen4ExpTensorParallelPlan {
-        try Qwen4ExpTensorParallelPlan(configuration: textConfiguration(), groupSize: groupSize)
+    /// The plan of the tiny shard checkpoint of `family` across ``groupSize`` processes.
+    static func plan(of family: String = family) throws -> Qwen4ExpTensorParallelPlan {
+        try Qwen4ExpTensorParallelPlan(
+            configuration: textConfiguration(of: family), groupSize: groupSize)
     }
 
-    /// The model of the tiny shard checkpoint.
-    static func model() async throws -> Qwen4ExpModel {
+    /// The model of the tiny shard checkpoint of `family`.
+    static func model(of family: String = family) async throws -> Qwen4ExpModel {
         try #require(try await TinyShardCheckpoint.makeModel(of: family) as? Qwen4ExpModel)
     }
 }
 
 struct Qwen4ExpTensorParallelPlanTests {
 
-    @Test("a cluster worker lists qwen4_exp among the families it shards")
-    func workerShardsQwen4Exp() {
-        #expect(RemoteModelExecutor.shardableModelFamilies.contains(Qwen4ExpShardFixture.family))
+    @Test(
+        "a cluster worker lists each qwen4_exp family among the families it shards",
+        arguments: Qwen4ExpShardFixture.families)
+    func workerShardsTheFamily(family: String) {
+        #expect(RemoteModelExecutor.shardableModelFamilies.contains(family))
+    }
+
+    @Test("the qwen4_moe checkpoint pads its n-gram rows to a multiple that moves the shards")
+    func qwen4MoEPadsTheNGramRows() throws {
+        let configuration = try Qwen4ExpShardFixture.textConfiguration(
+            of: Qwen4ExpShardFixture.moeFamily)
+        let hasher = Qwen4ExpNGramHasher(
+            configuration: configuration.pleConfiguration.ngram, pleLayerIndex: 0)
+        let shardCount = try #require(configuration.ngramShardCount)
+
+        #expect(
+            try Qwen4ExpShardFixture.configuration(of: Qwen4ExpShardFixture.moeFamily).modelType
+                == "qwen4_moe")
+        #expect(configuration.pleLayerIds.count == 1)
+        #expect(configuration.ngramVocabularyPaddingMultiple > 1)
+        #expect(
+            Qwen4ExpNGramShardPlan.shardRows(
+                of: hasher, shardCount: shardCount,
+                paddingMultiple: configuration.ngramVocabularyPaddingMultiple)
+                != Qwen4ExpNGramShardPlan.shardRows(of: hasher, shardCount: shardCount))
     }
 
     @Test("the text configuration reads split_ngram_parts")
@@ -106,10 +137,12 @@ struct Qwen4ExpTensorParallelPlanTests {
         }
     }
 
-    @Test("each PLE layer of the tiny checkpoint has a head that straddles the two processes")
-    func everyPLELayerHasAStraddlingHead() throws {
-        let configuration = try Qwen4ExpShardFixture.textConfiguration()
-        let plan = try Qwen4ExpShardFixture.plan()
+    @Test(
+        "each PLE layer of the tiny checkpoint has a head that straddles the two processes",
+        arguments: Qwen4ExpShardFixture.families)
+    func everyPLELayerHasAStraddlingHead(family: String) throws {
+        let configuration = try Qwen4ExpShardFixture.textConfiguration(of: family)
+        let plan = try Qwen4ExpShardFixture.plan(of: family)
 
         let straddles = try configuration.pleLayerIds.indices.map { pleLayerIndex in
             let ngram = try plan.ngramPlan(
@@ -121,7 +154,7 @@ struct Qwen4ExpTensorParallelPlanTests {
             }
         }
 
-        #expect(straddles == [true, true])
+        #expect(straddles == configuration.pleLayerIds.map { _ in true })
     }
 }
 
@@ -301,10 +334,12 @@ struct Qwen4ExpPlacementTests {
         return (try #require(Int(rest[..<index])), String(rest[rest.index(after: index)...]))
     }
 
-    @Test("the plan places every tensor of each decoder layer as agreed")
-    func layerTensorsArePlacedAsAgreed() async throws {
-        let model = try await Qwen4ExpShardFixture.model()
-        let plan = try Qwen4ExpShardFixture.plan()
+    @Test(
+        "the plan places every tensor of each decoder layer as agreed",
+        arguments: Qwen4ExpShardFixture.families)
+    func layerTensorsArePlacedAsAgreed(family: String) async throws {
+        let model = try await Qwen4ExpShardFixture.model(of: family)
+        let plan = try Qwen4ExpShardFixture.plan(of: family)
 
         let layerTensors = try model.parameters().flattened().compactMap { path, _ in
             try Self.layerTensor(path).map { (path: path, layer: $0.layer, relative: $0.path) }
@@ -323,9 +358,11 @@ struct Qwen4ExpPlacementTests {
         #expect(mismatches == [])
     }
 
-    @Test("every tensor outside the decoder layers is one the agreement keeps whole")
-    func modelTensorsAreWhole() async throws {
-        let model = try await Qwen4ExpShardFixture.model()
+    @Test(
+        "every tensor outside the decoder layers is one the agreement keeps whole",
+        arguments: Qwen4ExpShardFixture.families)
+    func modelTensorsAreWhole(family: String) async throws {
+        let model = try await Qwen4ExpShardFixture.model(of: family)
 
         let unnamed = model.parameters().flattened().map(\.0).filter { path in
             !path.hasPrefix(Self.layersPrefix)
