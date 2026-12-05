@@ -400,6 +400,43 @@ struct Qwen4ExpSanitizeTests {
             ).item(Bool.self))
     }
 
+    /// `mlx-community/Qwen4-35B-A3B-affine8-mtp` quantizes the HF experts in place: the bare
+    /// `experts.gate_up_proj` and `experts.down_proj` hold the packed weight, beside their
+    /// `scales` and `biases`.
+    @Test(
+        "a quantized HF expert splits its weight, scales and biases into the switch MLP",
+        arguments: ["", ".scales", ".biases"])
+    func splitsTheQuantizedExperts(part: String) throws {
+        let model = try Self.tinyModel()
+        let gateUp = MLXArray(0 ..< 24, [2, 4, 3]).asType(.float32)
+        let down = MLXArray(0 ..< 12, [2, 3, 2]).asType(.float32)
+        let prefix = "model.language_model.layers.0.mlp"
+        let target = "model.layers.0.mlp.switch_mlp"
+        let name = part.isEmpty ? ".weight" : part
+
+        let sanitized = try model.sanitize(weights: [
+            "\(prefix).experts.gate_up_proj\(part)": gateUp,
+            "\(prefix).experts.down_proj\(part)": down,
+        ])
+
+        #expect(
+            Set(sanitized.keys) == [
+                "\(target).gate_proj\(name)", "\(target).up_proj\(name)",
+                "\(target).down_proj\(name)",
+            ])
+        #expect(
+            arrayEqual(
+                try #require(sanitized["\(target).gate_proj\(name)"]), gateUp[0..., ..<2, 0...]
+            ).item(Bool.self))
+        #expect(
+            arrayEqual(
+                try #require(sanitized["\(target).up_proj\(name)"]), gateUp[0..., 2..., 0...]
+            ).item(Bool.self))
+        #expect(
+            arrayEqual(try #require(sanitized["\(target).down_proj\(name)"]), down)
+                .item(Bool.self))
+    }
+
     @Test("the router and the shared expert gate load at 8 bits, group size 64")
     func loadsTheMixedQuantization() async throws {
         let model = try await Qwen4ExpTinyFixture.loadModel()

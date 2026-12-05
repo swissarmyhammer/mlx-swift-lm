@@ -45,6 +45,16 @@ private let qwen4MoEOQ8eMTP = ModelConfiguration(
     revision: qwen4MoEOQ8eMTPRevision,
     tokenizerSource: .id("mlx-community/Qwen4-35B-A3B-4bit", revision: qwen4MoEFourBitRevision))
 
+/// The revision of `mlx-community/Qwen4-35B-A3B-affine8-mtp` the tests pin.
+private let qwen4MoEAffine8MTPRevision = "493eceb3fa7b3dad47dc80194b398c686a01d876"
+
+/// `mlx-community/Qwen4-35B-A3B-affine8-mtp`, pinned, with the tokenizer of the 4-bit
+/// checkpoint. It keeps the HF layout, with its stacked experts quantized in place.
+private let qwen4MoEAffine8MTP = ModelConfiguration(
+    id: "mlx-community/Qwen4-35B-A3B-affine8-mtp",
+    revision: qwen4MoEAffine8MTPRevision,
+    tokenizerSource: .id("mlx-community/Qwen4-35B-A3B-4bit", revision: qwen4MoEFourBitRevision))
+
 /// A pinned Qwen4-35B-A3B checkpoint that carries its MTP head.
 struct Qwen4MoEMTPCheckpoint: Sendable, CustomTestStringConvertible {
     /// The configuration of the target, with the tokenizer of the 4-bit checkpoint.
@@ -65,6 +75,9 @@ private let qwen4MoEMTPCheckpoints = [
         configuration: qwen4MoEOQ4eMTP, revision: qwen4MoEOQ4eMTPRevision, label: "oQ4e"),
     Qwen4MoEMTPCheckpoint(
         configuration: qwen4MoEOQ8eMTP, revision: qwen4MoEOQ8eMTPRevision, label: "oQ8e"),
+    Qwen4MoEMTPCheckpoint(
+        configuration: qwen4MoEAffine8MTP, revision: qwen4MoEAffine8MTPRevision,
+        label: "affine8"),
 ]
 
 /// The tokens a greedy answer may take.

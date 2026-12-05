@@ -214,3 +214,74 @@ extension Qwen4ExpNGramHasher {
         }
     }
 }
+
+extension Qwen4ExpCheckpoint {
+    /// The fused gate and up projections of the experts hold the gate, then the up rows.
+    private static let gateUpParts = 2
+
+    /// Splits each stacked `experts.gate_up_proj` into the gate and up projections of the switch
+    /// MLP, and moves each stacked `experts.down_proj` beside them, with their scales and biases.
+    ///
+    /// A bare stacked tensor (`experts.gate_up_proj`, the HF layout) becomes the `weight` of the
+    /// switch MLP projection. A quantized one (`mlx-community/Qwen4-35B-A3B-affine8-mtp`)
+    /// keeps its packed weight under the bare name, beside its `scales` and `biases`, whose rows
+    /// split the same way.
+    static func splitStackedExperts(_ weights: inout [String: MLXArray]) {
+        for key in Array(weights.keys) {
+            guard let tensor = StackedExpertTensor(key: key),
+                let value = weights.removeValue(forKey: key)
+            else { continue }
+            switch tensor.projection {
+            case .gateUp:
+                let halves = value.split(parts: gateUpParts, axis: outputRowAxis)
+                for (name, half) in zip(["gate_proj", "up_proj"], halves) {
+                    weights[tensor.switchName(name)] = half
+                }
+            case .down:
+                weights[tensor.switchName("down_proj")] = value
+            }
+        }
+    }
+
+    /// A stacked expert tensor of a checkpoint: `<layer>.mlp.experts.<projection>[.<part>]`.
+    private struct StackedExpertTensor {
+        /// The stacked projections of the experts.
+        enum Projection: String {
+            /// The gate rows, then the up rows.
+            case gateUp = "gate_up_proj"
+            /// The down projection.
+            case down = "down_proj"
+        }
+
+        /// The key up to the experts, `<layer>.mlp.`.
+        let mlpPrefix: Substring
+        /// The stacked projection.
+        let projection: Projection
+        /// The part of a linear layer, `weight` for a bare tensor.
+        let part: Substring
+
+        /// The infix of a stacked expert tensor.
+        private static let infix = ".mlp.experts."
+
+        /// The default part of a bare stacked tensor.
+        private static let bareTensorPart: Substring = "weight"
+
+        /// Parses `key`, or `nil` when it is no stacked expert tensor.
+        init?(key: String) {
+            guard let range = key.range(of: Self.infix) else { return nil }
+            let tail = key[range.upperBound...].split(separator: ".", maxSplits: 1)
+            guard let first = tail.first, let projection = Projection(rawValue: String(first))
+            else { return nil }
+            let part = tail.count > 1 ? tail[1] : Self.bareTensorPart
+            guard Qwen4ExpCheckpoint.linearParts.contains(String(part)) else { return nil }
+            mlpPrefix = key[..<range.lowerBound] + ".mlp."
+            self.projection = projection
+            self.part = part
+        }
+
+        /// The name of this part of the switch MLP projection `projection`.
+        func switchName(_ projection: String) -> String {
+            "\(mlpPrefix)switch_mlp.\(projection).\(part)"
+        }
+    }
+}

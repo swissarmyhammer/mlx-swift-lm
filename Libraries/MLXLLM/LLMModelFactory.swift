@@ -635,6 +635,16 @@ public class LLMRegistry: AbstractModelRegistry, @unchecked Sendable {
         defaultPrompt: "Why is the sky blue?"
     )
 
+    /// Qwen4-35B-A3B (`qwen4_moe`), MLX affine 8-bit (group size 64), with its MTP head. It
+    /// keeps the HF layout, its stacked experts quantized in place, and ships no root
+    /// `tokenizer.json`, so it takes the tokenizer of ``qwen4_35B_A3B_4bit``.
+    static public let qwen4_35B_A3B_affine8_mtp = ModelConfiguration(
+        id: "mlx-community/Qwen4-35B-A3B-affine8-mtp",
+        tokenizerSource: .id(
+            "mlx-community/Qwen4-35B-A3B-4bit", revision: qwen4_35B_A3B_tokenizerRevision),
+        defaultPrompt: "Why is the sky blue?"
+    )
+
     private static func all() -> [ModelConfiguration] {
         [
             bonsai2_27B_ternary_2bit,
@@ -717,6 +727,7 @@ public class LLMRegistry: AbstractModelRegistry, @unchecked Sendable {
             qwen4_35B_A3B_4bit,
             qwen4_35B_A3B_oQ4e_mtp,
             qwen4_35B_A3B_oQ8e_mtp,
+            qwen4_35B_A3B_affine8_mtp,
         ]
     }
 

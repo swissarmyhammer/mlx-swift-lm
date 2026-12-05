@@ -47,8 +47,9 @@ final class Qwen4ExpClusterBufferGrowthTests: XCTestCase {
     /// hidden row before the round, the hidden rows of the round, and its drafts.
     private static let pendingVerifyArrays = 3
 
-    /// The buffers by which the live count of a case moves when the whole bundle runs.
-    private static let bundleCountNoise = 1
+    /// The buffers by which the live count of a case moves from run to run: up to 2 seen, alone
+    /// and in the whole bundle. A leak adds hundreds (382 against 95), far past this margin.
+    private static let bundleCountNoise = 4
 
     /// The bits of the KV cache of each case.
     private static let kvBits = 8
@@ -151,9 +152,8 @@ final class Qwen4ExpClusterBufferGrowthTests: XCTestCase {
                         mtpDrafter: fixture.drafter, minimumDraftProbability: 0))
             })
 
-        // Exact when the case runs alone; within the whole bundle the count moves by a buffer
-        // either way. A leak adds hundreds: 382 against 95 before the iterator evaluated the
-        // caches' state.
+        // The count moves by a few buffers either way from run to run. A leak adds hundreds:
+        // 382 against 95 before the iterator evaluated the caches' state.
         XCTAssertLessThanOrEqual(abs(held.long - held.short), Self.bundleCountNoise)
     }
 

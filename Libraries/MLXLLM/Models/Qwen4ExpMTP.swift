@@ -156,16 +156,6 @@ public final class Qwen4ExpMTPDraftModel: Module, ResumableMTPDrafterModel,
         "q_norm.weight", "k_norm.weight", "q_layernorm.weight", "k_layernorm.weight",
     ]
 
-    /// The parts of a linear layer, quantized or not.
-    private static let linearParts = ["weight", "scales", "biases"]
-
-    /// The fused gate and up projections of the experts hold the gate, then the up rows.
-    private static let gateUpParts = 2
-
-    /// The output-row axis of a stacked expert tensor `(E, out, in)` and of its scales and
-    /// biases.
-    private static let expertOutputAxis = -2
-
     /// Creates the drafter of a checkpoint's configuration, with random weights.
     ///
     /// - Parameter configuration: The checkpoint's `config.json`.
@@ -305,7 +295,7 @@ public final class Qwen4ExpMTPDraftModel: Module, ResumableMTPDrafterModel,
             guard let name = Self.drafterName(of: key) else { continue }
             sanitized[name] = Self.foldsNorm(name) ? 1 + value : value
         }
-        Self.splitExperts(&sanitized)
+        Qwen4ExpCheckpoint.splitStackedExperts(&sanitized)
         try Qwen4ExpCheckpoint.mergeBlockInject(&sanitized)
         return sanitized
     }
@@ -320,70 +310,6 @@ public final class Qwen4ExpMTPDraftModel: Module, ResumableMTPDrafterModel,
     /// Whether `name` is a norm the checkpoint stores centered.
     private static func foldsNorm(_ name: String) -> Bool {
         centeredNormSuffixes.contains { name.hasSuffix($0) }
-    }
-
-    /// Splits each stacked `experts.gate_up_proj` into the gate and up projections of the switch
-    /// MLP, and moves each stacked `experts.down_proj` beside them, with their scales and biases.
-    ///
-    /// A bare stacked tensor (`experts.gate_up_proj`, the HF layout) becomes the `weight` of the
-    /// switch MLP projection; a quantized one keeps its `weight`, `scales` and `biases` parts.
-    private static func splitExperts(_ weights: inout [String: MLXArray]) {
-        for key in Array(weights.keys) {
-            guard let tensor = StackedExpertTensor(key: key),
-                let value = weights.removeValue(forKey: key)
-            else { continue }
-            switch tensor.projection {
-            case .gateUp:
-                let halves = value.split(parts: gateUpParts, axis: expertOutputAxis)
-                for (name, half) in zip(["gate_proj", "up_proj"], halves) {
-                    weights[tensor.switchName(name)] = half
-                }
-            case .down:
-                weights[tensor.switchName("down_proj")] = value
-            }
-        }
-    }
-
-    /// A stacked expert tensor of a checkpoint: `<layer>.mlp.experts.<projection>[.<part>]`.
-    private struct StackedExpertTensor {
-        /// The stacked projections of the experts.
-        enum Projection: String {
-            /// The gate rows, then the up rows.
-            case gateUp = "gate_up_proj"
-            /// The down projection.
-            case down = "down_proj"
-        }
-
-        /// The key up to the experts, `<layer>.mlp.`.
-        let mlpPrefix: Substring
-        /// The stacked projection.
-        let projection: Projection
-        /// The part of a linear layer, `weight` for a bare tensor.
-        let part: Substring
-
-        /// The infix of a stacked expert tensor.
-        private static let infix = ".mlp.experts."
-
-        /// The default part of a bare stacked tensor.
-        private static let bareTensorPart: Substring = "weight"
-
-        /// Parses `key`, or `nil` when it is no stacked expert tensor.
-        init?(key: String) {
-            guard let range = key.range(of: Self.infix) else { return nil }
-            let tail = key[range.upperBound...].split(separator: ".", maxSplits: 1)
-            guard let first = tail.first, let projection = Projection(rawValue: String(first))
-            else { return nil }
-            let part = tail.count > 1 ? tail[1] : Self.bareTensorPart
-            guard Qwen4ExpMTPDraftModel.linearParts.contains(String(part)) else { return nil }
-            mlpPrefix = key[..<range.lowerBound] + ".mlp."
-            self.projection = projection
-            self.part = part
-        }
-
-        /// The name of this part of the switch MLP projection `projection`.
-        func switchName(_ projection: String) -> String {
-            "\(mlpPrefix)switch_mlp.\(projection).\(part)"
-        }
     }
 
     /// The projection of the predictor's streams to logits: the target's LM head, or its tied

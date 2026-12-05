@@ -44,18 +44,6 @@ extension Qwen4ExpCheckpoint {
     /// The other spelling of ``shardSeparator``, `shard_K`.
     private static let underscoreShardSeparator = ".ngram_embedding.shard_"
 
-    /// The HF expert tensor of the gate rows, then the up rows, `(E, 2 * out, in)`.
-    private static let expertGateUp = "experts.gate_up_proj"
-
-    /// The HF expert tensor of the down projections, `(E, out, in)`.
-    private static let expertDown = "experts.down_proj"
-
-    /// The halves of ``expertGateUp``: the gate rows and the up rows.
-    private static let gateUpHalves = 2
-
-    /// The output-row axis of a stacked expert weight `(E, out, in)`.
-    private static let expertOutputAxis = -2
-
     /// The channel axis of a conv1d weight, in the torch layout `(C, 1, K)` and in the mlx
     /// layout `(C, K, 1)`.
     private static let convChannelAxis = 0
@@ -158,9 +146,9 @@ extension Qwen4ExpCheckpoint {
                 try checkNGramWeightScale(key: key, value: value)
                 continue
             }
-            if splitExperts(key: key, value: value, into: &out) { continue }
             out[key] = modelLayout(key: key, value: value, foldsNorms: foldsNorms)
         }
+        splitStackedExperts(&out)
         try mergeBlockInject(&out)
         try splitNGramShards(
             &out, hashers: hashers, shardCount: ngramShardCount,
@@ -180,26 +168,6 @@ extension Qwen4ExpCheckpoint {
             return value + MLXArray.ones([], dtype: value.dtype)
         }
         return value
-    }
-
-    /// Writes the HF experts, stacked as `(E, out, in)`, as `switch_mlp` weights.
-    ///
-    /// - Returns: whether `key` was an expert tensor.
-    private static func splitExperts(
-        key: String, value: MLXArray, into out: inout [String: MLXArray]
-    ) -> Bool {
-        if key.hasSuffix("mlp.\(expertGateUp)") {
-            let base = key.dropLast(expertGateUp.count)
-            let middle = value.dim(expertOutputAxis) / gateUpHalves
-            out["\(base)switch_mlp.gate_proj.weight"] = value[.ellipsis, ..<middle, 0...]
-            out["\(base)switch_mlp.up_proj.weight"] = value[.ellipsis, middle..., 0...]
-            return true
-        }
-        if key.hasSuffix("mlp.\(expertDown)") {
-            out["\(key.dropLast(expertDown.count))switch_mlp.down_proj.weight"] = value
-            return true
-        }
-        return false
     }
 
     /// Splits each n-gram table, stored as equal row shards, into one table per head, with its
