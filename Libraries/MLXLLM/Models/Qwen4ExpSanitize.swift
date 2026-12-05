@@ -101,7 +101,8 @@ extension Qwen4ExpCheckpoint {
         var prepared = try checkpoint.mapNames(textModelName)
         let hashers = model.ngramHashers
         prepared.weights = try sanitizeTextWeights(
-            prepared.weights, foldsNorms: folds, hashers: hashers,
+            prepared.weights, quantization: &prepared.perLayerQuantization, foldsNorms: folds,
+            hashers: hashers,
             ngramShardCount: model.configuration.textConfiguration.ngramShardCount,
             ngramPaddingMultiple:
                 model.configuration.textConfiguration.ngramVocabularyPaddingMultiple,
@@ -132,7 +133,9 @@ extension Qwen4ExpCheckpoint {
     /// block inject merged and the n-gram shards split per head, after a check of their count
     /// and rows against `ngramShardCount` (`split_ngram_parts`) when the config states it.
     private static func sanitizeTextWeights(
-        _ weights: [String: MLXArray], foldsNorms: Bool, hashers: [Int: Qwen4ExpNGramHasher],
+        _ weights: [String: MLXArray],
+        quantization: inout BaseConfiguration.PerLayerQuantization?, foldsNorms: Bool,
+        hashers: [Int: Qwen4ExpNGramHasher],
         ngramShardCount: Int?, ngramPaddingMultiple: Int, tiedWordEmbeddings: Bool
     ) throws -> [String: MLXArray] {
         var out: [String: MLXArray] = [:]
@@ -149,7 +152,7 @@ extension Qwen4ExpCheckpoint {
             out[key] = modelLayout(key: key, value: value, foldsNorms: foldsNorms)
         }
         splitStackedExperts(&out)
-        try mergeBlockInject(&out)
+        try mergeBlockInject(&out, quantization: &quantization)
         try splitNGramShards(
             &out, hashers: hashers, shardCount: ngramShardCount,
             paddingMultiple: ngramPaddingMultiple)

@@ -45,6 +45,15 @@ private let qwen4MoEOQ8eMTP = ModelConfiguration(
     revision: qwen4MoEOQ8eMTPRevision,
     tokenizerSource: .id("mlx-community/Qwen4-35B-A3B-4bit", revision: qwen4MoEFourBitRevision))
 
+/// The revision of `mlx-community/Qwen4-35B-A3B-oQ3e-mtp` the tests pin.
+private let qwen4MoEOQ3eMTPRevision = "ef6dc3d4873ef511aa6303ee7975250b15664bff"
+
+/// `mlx-community/Qwen4-35B-A3B-oQ3e-mtp`, pinned, with the tokenizer of the 4-bit checkpoint.
+private let qwen4MoEOQ3eMTP = ModelConfiguration(
+    id: "mlx-community/Qwen4-35B-A3B-oQ3e-mtp",
+    revision: qwen4MoEOQ3eMTPRevision,
+    tokenizerSource: .id("mlx-community/Qwen4-35B-A3B-4bit", revision: qwen4MoEFourBitRevision))
+
 /// The revision of `mlx-community/Qwen4-35B-A3B-affine8-mtp` the tests pin.
 private let qwen4MoEAffine8MTPRevision = "493eceb3fa7b3dad47dc80194b398c686a01d876"
 
@@ -71,6 +80,8 @@ struct Qwen4MoEMTPCheckpoint: Sendable, CustomTestStringConvertible {
 
 /// The MTP checkpoints the tests load, one at a time.
 private let qwen4MoEMTPCheckpoints = [
+    Qwen4MoEMTPCheckpoint(
+        configuration: qwen4MoEOQ3eMTP, revision: qwen4MoEOQ3eMTPRevision, label: "oQ3e"),
     Qwen4MoEMTPCheckpoint(
         configuration: qwen4MoEOQ4eMTP, revision: qwen4MoEOQ4eMTPRevision, label: "oQ4e"),
     Qwen4MoEMTPCheckpoint(

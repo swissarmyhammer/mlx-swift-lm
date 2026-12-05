@@ -635,6 +635,16 @@ public class LLMRegistry: AbstractModelRegistry, @unchecked Sendable {
         defaultPrompt: "Why is the sky blue?"
     )
 
+    /// Qwen4-35B-A3B (`qwen4_moe`), oQ3e (3-bit, group size 64), with its MTP head. Like
+    /// ``qwen4_35B_A3B_oQ4e_mtp``, it ships no `tokenizer.json` and takes the tokenizer of
+    /// ``qwen4_35B_A3B_4bit``.
+    static public let qwen4_35B_A3B_oQ3e_mtp = ModelConfiguration(
+        id: "mlx-community/Qwen4-35B-A3B-oQ3e-mtp",
+        tokenizerSource: .id(
+            "mlx-community/Qwen4-35B-A3B-4bit", revision: qwen4_35B_A3B_tokenizerRevision),
+        defaultPrompt: "Why is the sky blue?"
+    )
+
     /// Qwen4-35B-A3B (`qwen4_moe`), MLX affine 8-bit (group size 64), with its MTP head. It
     /// keeps the HF layout, its stacked experts quantized in place, and ships no root
     /// `tokenizer.json`, so it takes the tokenizer of ``qwen4_35B_A3B_4bit``.
@@ -725,6 +735,7 @@ public class LLMRegistry: AbstractModelRegistry, @unchecked Sendable {
             nemotron_labs_diffusion_3b_4bit,
             flint_oQ8e,
             qwen4_35B_A3B_4bit,
+            qwen4_35B_A3B_oQ3e_mtp,
             qwen4_35B_A3B_oQ4e_mtp,
             qwen4_35B_A3B_oQ8e_mtp,
             qwen4_35B_A3B_affine8_mtp,

@@ -5,6 +5,7 @@ import MLX
 import Testing
 
 @testable import MLXLLM
+@testable import MLXLMCommon
 
 /// The `qwen4_exp` sanitize helpers: `_split_rows`, the n-gram constant check and the block
 /// inject merge.
@@ -143,6 +144,87 @@ import Testing
         weights.removeValue(forKey: missing)
         #expect(throws: Qwen4ExpCheckpointError.linearPartMissing(key: missing)) {
             try Qwen4ExpCheckpoint.mergeBlockInject(&weights)
+        }
+    }
+
+    /// `mlx-community/Qwen4-35B-A3B-oQ3e-mtp` quantizes the mix down and the block inject of a
+    /// hyper connection at different bits: their packed rows cannot be concatenated.
+    @Suite struct MixedBits {
+        private static let prefix = "model.layers.1.attn_hyper_connection."
+        private static let down = "\(prefix)input_mix_weight_down"
+        private static let inject = "\(prefix)block_inject_weight"
+        private static let inputs = 128
+
+        /// The settings of the checkpoint's `config.json`.
+        private static func plan(down: Int, inject: Int) -> BaseConfiguration.PerLayerQuantization {
+            BaseConfiguration.PerLayerQuantization(
+                quantization: .init(groupSize: 64, bits: 3),
+                perLayerQuantization: [
+                    Self.down: .quantize(.init(groupSize: 64, bits: down)),
+                    Self.inject: .quantize(.init(groupSize: 64, bits: inject)),
+                ])
+        }
+
+        /// A quantized linear layer of `rows` random rows, as stored, and its float rows.
+        private static func layer(_ name: String, rows: Int, bits: Int, seed: UInt64)
+            -> (weights: [String: MLXArray], dequantized: MLXArray)
+        {
+            let w = MLXRandom.uniform(low: -1, high: 1, [rows, inputs], key: MLXRandom.key(seed))
+            let (wq, scales, biases) = quantized(w, groupSize: 64, bits: bits)
+            let dequantized = MLX.dequantized(
+                wq, scales: scales, biases: biases, groupSize: 64, bits: bits)
+            return (
+                ["\(name).weight": wq, "\(name).scales": scales, "\(name).biases": biases!],
+                dequantized
+            )
+        }
+
+        /// Merges a mix down at `downBits` and a block inject at `injectBits`.
+        private static func merge(downBits: Int, injectBits: Int) throws -> (
+            plan: BaseConfiguration.PerLayerQuantization?, merged: MLXArray, down: MLXArray,
+            inject: MLXArray
+        ) {
+            let down = layer(Self.down, rows: 6, bits: downBits, seed: 1)
+            let inject = layer(Self.inject, rows: 2, bits: injectBits, seed: 2)
+            var weights = down.weights.merging(inject.weights) { a, _ in a }
+            var plan: BaseConfiguration.PerLayerQuantization? = Self.plan(
+                down: downBits, inject: injectBits)
+            try Qwen4ExpCheckpoint.mergeBlockInject(&weights, quantization: &plan)
+            let bits = max(downBits, injectBits)
+            let merged = MLX.dequantized(
+                try #require(weights["\(Self.down).weight"]),
+                scales: try #require(weights["\(Self.down).scales"]),
+                biases: weights["\(Self.down).biases"], groupSize: 64, bits: bits)
+            return (plan, merged, down.dequantized, inject.dequantized)
+        }
+
+        @Test(
+            "the merged layer takes the wider bits, and the wider part keeps its rows exactly",
+            arguments: [(6, 4), (4, 6), (5, 6)])
+        func requantizesTheNarrowerPart(downBits: Int, injectBits: Int) throws {
+            let (plan, merged, down, inject) = try Self.merge(
+                downBits: downBits, injectBits: injectBits)
+            let bits = max(downBits, injectBits)
+
+            #expect(plan?.quantization(layer: Self.down)?.bits == bits)
+            #expect(merged.shape == [8, Self.inputs])
+            let (wide, narrow, wideRows, narrowRows) =
+                downBits >= injectBits
+                ? (down, inject, merged[..<6], merged[6...])
+                : (inject, down, merged[6...], merged[..<6])
+            #expect(arrayEqual(wideRows, wide).item(Bool.self))
+            // The narrow rows move to the finer grid. MLX's affine grid keeps zero exact, so
+            // its rounding error reaches a step of the finer grid, not a half step; still far
+            // below the step of the narrower grid the checkpoint stored.
+            let step = 2.0 / Float((1 << bits) - 1)
+            #expect(abs(narrowRows - narrow).max().item(Float.self) <= step)
+        }
+
+        @Test("equal bits merge the packed rows as stored")
+        func keepsEqualBits() throws {
+            let (plan, merged, down, inject) = try Self.merge(downBits: 4, injectBits: 4)
+            #expect(plan?.quantization(layer: Self.down)?.bits == 4)
+            #expect(arrayEqual(merged, concatenated([down, inject])).item(Bool.self))
         }
     }
 }

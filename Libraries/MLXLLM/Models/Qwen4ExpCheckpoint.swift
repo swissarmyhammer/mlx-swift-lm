@@ -6,6 +6,7 @@
 
 import Foundation
 import MLX
+import MLXLMCommon
 
 /// A hash constant that a `qwen4_exp` checkpoint stores beside each n-gram embedding.
 ///
@@ -139,10 +140,23 @@ public enum Qwen4ExpCheckpoint {
     /// Merges each `block_inject_weight` into the `input_mix_weight_down` of its hyper
     /// connection, after the mix rows, with its scales and biases when quantized.
     ///
-    /// - Parameter weights: the checkpoint weights; the block-inject keys are removed.
+    /// A checkpoint can quantize the two at different bits
+    /// (`mlx-community/Qwen4-35B-A3B-oQ3e-mtp`), whose packed rows do not concatenate. With
+    /// `quantization`, the narrower of the two is dequantized and quantized again at the
+    /// settings of the wider one, and the merged mix down takes those settings. The groups run
+    /// along the rows, so the wider part keeps its rows exactly and the narrower moves to a
+    /// finer grid.
+    ///
+    /// - Parameters:
+    ///   - weights: the checkpoint weights; the block-inject keys are removed.
+    ///   - quantization: the per-layer quantization of the checkpoint, named as `weights`; the
+    ///     settings of each merged mix down are updated in place.
     /// - Throws: ``Qwen4ExpCheckpointError/linearPartMissing(key:)`` when a block inject has no
     ///   mix down, or when one of the two has a part (weight, scales or biases) the other lacks.
-    public static func mergeBlockInject(_ weights: inout [String: MLXArray]) throws {
+    public static func mergeBlockInject(
+        _ weights: inout [String: MLXArray],
+        quantization: inout BaseConfiguration.PerLayerQuantization?
+    ) throws {
         let blockInject = "block_inject_weight"
         // Each block inject is found by any of its parts, so one without its weight is still
         // merged or reported.
@@ -155,8 +169,51 @@ public enum Qwen4ExpCheckpoint {
             })
         for prefix in prefixes.sorted() {
             let down = "\(prefix)input_mix_weight_down"
-            try mergeLinears(&weights, parts: [down, "\(prefix)\(blockInject)"], target: down)
+            let inject = "\(prefix)\(blockInject)"
+            if let plan = quantization {
+                quantization = try matchQuantization(
+                    &weights, of: [down, inject], target: down, plan: plan)
+            }
+            try mergeLinears(&weights, parts: [down, inject], target: down)
         }
+    }
+
+    /// ``mergeBlockInject(_:quantization:)`` without per-layer settings, for checkpoints that
+    /// quantize the two parts alike.
+    public static func mergeBlockInject(_ weights: inout [String: MLXArray]) throws {
+        var none: BaseConfiguration.PerLayerQuantization? = nil
+        try mergeBlockInject(&weights, quantization: &none)
+    }
+
+    /// Quantizes each quantized layer of `layers` at the settings of the one with the most bits,
+    /// and gives `target` those settings.
+    ///
+    /// - Returns: `plan`, with the settings of `target` updated when they changed.
+    private static func matchQuantization(
+        _ weights: inout [String: MLXArray], of layers: [String], target: String,
+        plan: BaseConfiguration.PerLayerQuantization
+    ) throws -> BaseConfiguration.PerLayerQuantization {
+        let quantized = layers.filter { weights["\($0).scales"] != nil }
+        let settings = quantized.compactMap { plan.quantization(layer: $0) }
+        guard quantized.count == layers.count, settings.count == layers.count,
+            Set(settings).count > 1,
+            let widest = settings.max(by: { $0.bits < $1.bits })
+        else { return plan }
+        for (layer, setting) in zip(layers, settings) where setting != widest {
+            guard let weight = weights["\(layer).weight"], let scales = weights["\(layer).scales"]
+            else { throw Qwen4ExpCheckpointError.linearPartMissing(key: "\(layer).weight") }
+            let rows = MLX.dequantized(
+                weight, scales: scales, biases: weights["\(layer).biases"],
+                groupSize: setting.groupSize, bits: setting.bits, mode: setting.mode)
+            let (wq, newScales, newBiases) = MLX.quantized(
+                rows, groupSize: widest.groupSize, bits: widest.bits, mode: widest.mode)
+            weights["\(layer).weight"] = wq
+            weights["\(layer).scales"] = newScales
+            weights["\(layer).biases"] = newBiases
+        }
+        var plan = plan
+        plan.perLayerQuantization[target] = .quantize(widest)
+        return plan
     }
 
     /// Concatenates the linear layers `parts` into `target` along the output axis, with their
