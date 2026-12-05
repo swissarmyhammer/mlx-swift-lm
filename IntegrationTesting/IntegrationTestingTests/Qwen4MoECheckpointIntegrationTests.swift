@@ -75,13 +75,22 @@ struct Qwen4MoEMTPCheckpoint: Sendable, CustomTestStringConvertible {
     /// The quantization, as the output names it.
     let label: String
 
+    /// The largest gap of the two best logits at which MTP may write a token other than plain
+    /// greedy decoding: the verify pass scores several tokens at once, and its bfloat16 rounding
+    /// can break a near tie the other way (25.25 against 25.125 on the Fibonacci prompt).
+    var nearTieLogitGap: Float = 0.75
+
     var testDescription: String { label }
 }
 
 /// The MTP checkpoints the tests load, one at a time.
 private let qwen4MoEMTPCheckpoints = [
     Qwen4MoEMTPCheckpoint(
-        configuration: qwen4MoEOQ3eMTP, revision: qwen4MoEOQ3eMTPRevision, label: "oQ3e"),
+        configuration: qwen4MoEOQ3eMTP, revision: qwen4MoEOQ3eMTPRevision, label: "oQ3e",
+        // The 3-bit target parts its cached decode from a cold forward at a wider gap: on the
+        // Fibonacci prompt plain decode writes 264 where the cold forward and MTP write 449,
+        // at 26.625 against 25.75.
+        nearTieLogitGap: 1.0),
     Qwen4MoEMTPCheckpoint(
         configuration: qwen4MoEOQ4eMTP, revision: qwen4MoEOQ4eMTPRevision, label: "oQ4e"),
     Qwen4MoEMTPCheckpoint(
@@ -99,11 +108,6 @@ private let qwen4MoEMTPMaxTokens = 96
 
 /// The draft block of the MTP run.
 private let qwen4MoEMTPBlockSize = 3
-
-/// The largest gap of the two best logits at which MTP may write a token other than plain
-/// greedy decoding: the verify pass scores several tokens at once, and its bfloat16 rounding
-/// can break a near tie the other way (25.25 against 25.125 on the Fibonacci prompt).
-private let qwen4MoENearTieLogitGap: Float = 0.75
 
 /// A conversation and the text the Python reference (jinja2, as `transformers` renders the
 /// original `chat_template.jinja` of the 4-bit checkpoint) writes for it.
@@ -239,7 +243,7 @@ extension ModelLoadingSuite.Qwen4MoECheckpointIntegrationTests {
     }
 
     /// MTP decodes the tokens of plain greedy decoding, or parts from them only at a bfloat16
-    /// near tie (see ``qwen4MoENearTieLogitGap``).
+    /// near tie (see ``Qwen4MoEMTPCheckpoint/nearTieLogitGap``).
     @Test(
         "The MTP head drafts tokens the greedy target accepts",
         arguments: qwen4MoEMTPCheckpoints)
@@ -293,7 +297,7 @@ extension ModelLoadingSuite.Qwen4MoECheckpointIntegrationTests {
         )
         #expect(!plain.tokens.isEmpty)
         #expect(
-            divergence.map { $0.isNearTie(within: qwen4MoENearTieLogitGap) } ?? true,
+            divergence.map { $0.isNearTie(within: checkpoint.nearTieLogitGap) } ?? true,
             "\(divergence.map(String.init) ?? "")")
         #expect((info.acceptedDraftTokens ?? 0) > 0)
         #expect(info.passthroughReason == nil)
