@@ -1,8 +1,8 @@
 ---
 assignees:
 - claude-code
-position_column: todo
-position_ordinal: '80'
+position_column: done
+position_ordinal: ffffffc580
 title: Register Qwen4-35B-A3B-affine8-mtp and -oQ3e-mtp with the 4-bit tokenizer
 ---
 Two checkpoints, both registered with the 4-bit repo's tokenizer, as in 92f89be1.
