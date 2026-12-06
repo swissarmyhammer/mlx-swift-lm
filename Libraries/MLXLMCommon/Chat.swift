@@ -17,7 +17,7 @@ package enum MessageContentLayout: Sendable {
 /// See ``Chat/Message`` for the structured message type and
 /// ``MessageGenerator`` for how these are converted into a model-specific
 /// raw representation.
-public enum Chat {
+public enum Chat: Sendable {
     /// A single structured chat message: a role, text content, optional
     /// media attachments, and optional tool-call metadata.
     ///
@@ -26,7 +26,7 @@ public enum Chat {
     /// ``user(_:images:videos:audios:)``, and ``tool(_:id:name:)`` factory
     /// methods to construct role-specific messages, or the memberwise
     /// ``init(role:content:images:videos:audios:tool:reasoning:)`` directly.
-    public struct Message {
+    public struct Message: Sendable {
         // Records an opening reasoning delimiter supplied by the generation prompt.
         package var prefilledReasoningStartDelimiter: String? = nil
 

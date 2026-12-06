@@ -120,6 +120,7 @@ LLMRegistry.flint_oQ8e  // mlx-community/flint-oQ8e
 | `bailing_moe` | Bailing MoE |
 | `gpt_oss` | GPT OSS |
 | `minicpm` | MiniCPM |
+| `ricursive` | Ricursive (Ripple-65B Preview) |
 
 ### LFM3 tokenizer requirements
 

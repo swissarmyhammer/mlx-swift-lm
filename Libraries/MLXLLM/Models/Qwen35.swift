@@ -1257,6 +1257,11 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
     /// The key and value heads of each layer: after ``shardLayers(group:hooks:)``, the share of
     /// this process.
     public private(set) var kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart {
+        .compressed(
+            headDim: configuration.headDim ?? configuration.hiddenSize
+                / configuration.attentionHeads)
+    }
 
     public let model: Qwen35TextModelInner
     /// The text model's geometry.
@@ -1422,7 +1427,7 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
             }
             // Full-attention layers honor maxKVSize; GDN / linear layers keep
             // a fixed recurrent state that cannot be token-windowed.
-            return try makeAttentionKVCache(parameters: parameters)
+            return try makeAttentionKVCache(parameters: parameters, start: kvCacheStart)
         }
     }
 
@@ -1554,6 +1559,7 @@ public class Qwen35Model: Module, LLMModel, KVCacheDimensionProvider {
     /// The key and value heads of each layer: after ``shardLayers(group:hooks:)``, the share of
     /// this process.
     public private(set) var kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { languageModel.kvCacheStart }
 
     @ModuleInfo(key: "language_model") var languageModel: Qwen35TextModel
 

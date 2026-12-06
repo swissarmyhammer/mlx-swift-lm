@@ -344,7 +344,7 @@ final class ChatSessionSpeculativeDecodingTests: XCTestCase, ChatSessionFixtures
 
         let first = try await collectGeneration(
             session.streamDetails(
-                to: "inspect this", images: [.array(MLXArray([Float(0)]))]))
+                to: "inspect this", images: [.array(MLXArray([Float(0)]).materialized())]))
         let second = try await collectGeneration(session.streamDetails(to: "describe it"))
 
         for info in [first.info, second.info] {

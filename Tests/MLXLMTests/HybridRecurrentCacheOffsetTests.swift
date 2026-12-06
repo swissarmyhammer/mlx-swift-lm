@@ -4,11 +4,11 @@ import Foundation
 import MLX
 import MLXLMTestSupport
 import MLXNN
-import MLXVLM
 import Testing
 
 @testable import MLXLLM
 @testable import MLXLMCommon
+@testable import MLXVLM
 
 /// A tiny model with a `MambaCache` or an `ArraysCache` for each recurrent layer.
 ///
@@ -29,6 +29,7 @@ enum HybridRecurrentModelFixture: String, CaseIterable, Sendable {
     case lfm2MoE
     case lfm2VL
     case lfm3
+    case lfm3VL
     case baichuanM1
     case baichuanM1ShortWindow
     case falconH1
@@ -104,6 +105,8 @@ enum HybridRecurrentModelFixture: String, CaseIterable, Sendable {
             return LFM3Model(try Self.decode(LFM3Configuration.self, Self.lfm3JSON))
         case .lfm2VL:
             return LFM2VL(try Self.decode(LFM2VLConfiguration.self, Self.lfm2VLJSON))
+        case .lfm3VL:
+            return LFM3VL(try Self.decode(LFM3VLConfiguration.self, Self.lfm3VLJSON))
         case .baichuanM1:
             return Self.makeBaichuanM1Model(
                 try Self.decode(BaichuanM1Configuration.self, Self.baichuanM1JSON))
@@ -315,6 +318,35 @@ enum HybridRecurrentModelFixture: String, CaseIterable, Sendable {
                 "full_attention": {"rope_type": "default", "rope_theta": 10000.0},
                 "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0}
             }
+        }
+        """
+
+    /// The LFM3 text layout of `lfm3JSON` with a tiny vision tower. Only the text runs.
+    private static let lfm3VLJSON = """
+        {
+            "text_config": {
+                "model_type": "lfm3", "vocab_size": 32, "hidden_size": 16,
+                "intermediate_size": 32, "num_hidden_layers": 4,
+                "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 8,
+                "norm_eps": 1e-5, "conv_L_cache": 3, "conv_bias": false,
+                "sliding_window": 4, "use_sandwich_norm": true, "tie_word_embeddings": true,
+                "layer_types": ["conv", "full_attention", "conv", "sliding_attention"],
+                "rope_parameters": {
+                    "full_attention": {"rope_type": "default", "rope_theta": 10000.0},
+                    "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0}
+                }
+            },
+            "vision_config": {
+                "hidden_size": 16, "intermediate_size": 24,
+                "num_attention_heads": 2, "num_key_value_heads": 1, "patch_size": 2,
+                "temporal_patch_size": 2, "spatial_merge_size": 2, "in_channels": 3,
+                "conv_kernel_size": 3, "norm_eps": 0.00001, "num_hidden_layers": 2,
+                "layer_types": ["conv", "full_attention"],
+                "rope_parameters": {"rope_type": "axial", "rope_theta": 1000000}
+            },
+            "image_token_id": 10, "video_token_id": 11, "downsample_factor": 2,
+            "projector_hidden_size": 64, "projector_bias": true,
+            "projector_layer_norm_eps": 0.00001, "projector_hidden_act": "gelu"
         }
         """
 

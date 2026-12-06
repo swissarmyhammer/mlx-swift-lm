@@ -760,6 +760,7 @@ private enum TwoTurnSession: PromptCacheSpoolFixtures {
 private final class CacheEchoLanguageModel: Module, MLXLMCommon.LanguageModel,
     KVCacheDimensionProvider
 {
+    var kvCacheStart: KVCacheStart { .deferred }
 
     /// The number of tokens that each round emits before it stops.
     static let responseTokenCount = 4

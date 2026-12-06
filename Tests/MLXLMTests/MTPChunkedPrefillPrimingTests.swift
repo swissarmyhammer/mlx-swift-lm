@@ -25,6 +25,7 @@ private let generatedTokenCount = 4
 /// hands their hidden rows to the drafter's chunk handler, as a chunked prefill does, leaving the
 /// rest of the prompt to the iterator's final forward.
 private final class ChunkFeedingTarget: Module, LanguageModel, KVCacheDimensionProvider {
+    var kvCacheStart: KVCacheStart { .deferred }
     private let inner: MTPStateEmittingTarget
 
     var kvHeads: [Int] { inner.kvHeads }

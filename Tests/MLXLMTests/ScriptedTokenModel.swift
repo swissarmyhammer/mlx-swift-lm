@@ -25,6 +25,7 @@ import MLXNN
 /// ``callAsFunction(_:cache:)`` and no two calls overlap. A test reads
 /// ``passes`` only after its `respond(to:)` calls return.
 final class ScriptedTokenModel: Module, LLMModel, KVCacheDimensionProvider {
+    var kvCacheStart: KVCacheStart { .deferred }
     /// What one forward pass received.
     struct Pass {
         /// The position the attention cache held when the pass began.
@@ -93,7 +94,7 @@ final class ScriptedTokenModel: Module, LLMModel, KVCacheDimensionProvider {
     /// One cache for the attention layer, and one recurrent cache when the
     /// model has a recurrent layer.
     func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
-        let attention = try makeAttentionKVCache(parameters: parameters)
+        let attention = try makeAttentionKVCache(parameters: parameters, start: .deferred)
         return hasRecurrentLayer ? [attention, MambaCache()] : [attention]
     }
 

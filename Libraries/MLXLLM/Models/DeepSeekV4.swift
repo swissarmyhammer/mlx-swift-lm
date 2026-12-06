@@ -491,6 +491,7 @@ public final class DeepSeekV4ModelInner: Module {
 
 /// A DeepSeek-V4 language model.
 public final class DeepSeekV4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAModel {
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     /// The number of latent key/value heads of each layer.
     ///

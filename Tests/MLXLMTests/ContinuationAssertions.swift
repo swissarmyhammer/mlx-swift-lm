@@ -54,6 +54,10 @@ struct ContinuationAssertions {
         return MLXArray(ids).expandedDimensions(axis: 0)
     }
 
+    func maxAbsDiff(_ a: MLXArray, _ b: MLXArray) -> Float {
+        abs(a - b).max().item(Float.self)
+    }
+
     func lastLogits(_ result: PrepareResult) throws -> (MLXArray, LMOutput.State?) {
         guard case .logits(let out) = result else {
             throw XCTSkip("expected .logits from prepare")

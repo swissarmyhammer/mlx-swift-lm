@@ -27,7 +27,7 @@ struct UserInputVideoTests {
             Issue.record("expected an avAsset source")
             return
         }
-        #expect((sourceAsset as? AVURLAsset)?.url.path == "/tmp/asset.mov")
+        #expect(sourceAsset.url.path == "/tmp/asset.mov")
     }
 
     @Test("The frames factory makes a frames source")

@@ -262,9 +262,7 @@ private enum Language {
         }
 
         func callAsFunction(_ x: MLXArray) -> MLXArray {
-            let g = gate_proj(x)
-            let r = down_proj(silu(g) * up_proj(x))
-            return r
+            down_proj(swiGLU(gate_proj(x), up_proj(x)))
         }
     }
 
@@ -313,6 +311,7 @@ private enum Language {
         var kvHeads: [Int] {
             (0 ..< config.numHiddenLayers).map { _ in config.numKeyValueHeads }
         }
+        var kvCacheStart: KVCacheStart { .deferred }
         var headDim: MLX.IntOrPair {
             .init(config.hiddenSize / config.numAttentionHeads)
         }
@@ -636,6 +635,7 @@ public class Idefics3: Module, VLMModel, KVCacheDimensionProvider {
 
     public var vocabularySize: Int { config.vocabSize }
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { .deferred }
     public var headDim: MLX.IntOrPair { languageModel.headDim }
 
     public var loraLayers: [Module] {

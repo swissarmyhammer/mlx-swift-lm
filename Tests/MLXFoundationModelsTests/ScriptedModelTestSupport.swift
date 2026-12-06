@@ -209,6 +209,7 @@ func feed(
 final class ScriptedLanguageModel: Module, MLXLMCommon.LanguageModel,
     KVCacheDimensionProvider
 {
+    var kvCacheStart: KVCacheStart { .deferred }
 
     /// One token for each byte value.
     static let vocabularySize = ScriptedByteTokenizer.vocabularySize
@@ -288,7 +289,7 @@ final class ScriptedLanguageModel: Module, MLXLMCommon.LanguageModel,
     /// for each recurrent layer.
     func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
         let attention = try (0 ..< cacheLayerCount).map { _ in
-            try makeAttentionKVCache(parameters: parameters)
+            try makeAttentionKVCache(parameters: parameters, start: .deferred)
         }
         let recurrent: [KVCache] = (0 ..< recurrentLayerCount).map { _ in MambaCache() }
         return attention + recurrent

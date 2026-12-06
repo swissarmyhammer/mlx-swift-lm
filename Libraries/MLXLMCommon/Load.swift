@@ -556,13 +556,20 @@ private func conventionalWeightURLs(in present: [URL]) -> [URL] {
 }
 
 private func topLevelSafetensorURLs(in modelDirectory: URL) -> [URL] {
-    let contents =
-        (try? FileManager.default.contentsOfDirectory(
-            at: modelDirectory, includingPropertiesForKeys: nil)) ?? []
+    let contents = (try? contentsOfModelDirectory(modelDirectory)) ?? []
     return
         contents
         .filter { $0.pathExtension == "safetensors" }
         .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        .map { modelDirectory.appendingPathComponent($0.lastPathComponent) }
+}
+
+func contentsOfModelDirectory(
+    _ directory: URL, includingPropertiesForKeys keys: [URLResourceKey]? = nil,
+    options: FileManager.DirectoryEnumerationOptions = []
+) throws -> [URL] {
+    try FileManager.default.contentsOfDirectory(
+        at: directory.resolvingSymlinksInPath(), includingPropertiesForKeys: keys, options: options)
 }
 
 /// Decides how

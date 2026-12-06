@@ -2206,6 +2206,7 @@ final class MiniMaxM3ModelInner: Module {
 /// `language_model` module key -- see that type's documentation for why the
 /// prefix must be preserved.
 final class MiniMaxM3LanguageModel: Module, KVCacheDimensionProvider {
+    var kvCacheStart: KVCacheStart { .deferred }
     @ModuleInfo(key: "model") var model: MiniMaxM3ModelInner
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
 
@@ -2267,6 +2268,7 @@ final class MiniMaxM3LanguageModel: Module, KVCacheDimensionProvider {
 /// quantization and fail the shape check at load. Follows the `Qwen35.swift`
 /// `@ModuleInfo(key: "language_model")` wrapper precedent.
 public final class MiniMaxM3Model: Module, BaseLanguageModel, KVCacheDimensionProvider {
+    public var kvCacheStart: KVCacheStart { .deferred }
     /// Module-path prefix applied to flat (`minimax_m3`) checkpoint keys and
     /// checked against already-prefixed (`minimax_m3_vl`) ones -- see
     /// `_filterUnusedWeights` and `_remapExpertWeights`.

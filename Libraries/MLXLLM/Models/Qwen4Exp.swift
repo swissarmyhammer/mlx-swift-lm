@@ -986,6 +986,7 @@ public final class Qwen4ExpModelInner: Module {
 /// hyper streams, `[B, T, hc_count * hidden_size]`, to `mtpLastHiddenStatesKey`, the input of
 /// the `qwen4_exp` MTP head.
 public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
+    public var kvCacheStart: KVCacheStart { .deferred }
     /// The configuration of the checkpoint.
     public let configuration: Qwen4ExpConfiguration
 

@@ -1059,6 +1059,7 @@ public class FlintLanguageModel: Module {
 /// quantization overrides name its layers. A checkpoint without that prefix
 /// (the layout of mlx-lm) gets it in ``sanitize(weights:)``.
 public class FlintModel: Module, LLMModel, KVCacheDimensionProvider {
+    public var kvCacheStart: KVCacheStart { .deferred }
     public let vocabularySize: Int
     public let kvHeads: [Int]
     let configuration: FlintConfiguration
@@ -1080,7 +1081,7 @@ public class FlintModel: Module, LLMModel, KVCacheDimensionProvider {
         try languageModel.model.layers.map { layer in
             try makeHybridAttentionKVCache(
                 parameters: parameters, slidingWindow: layer.window,
-                usesSlidingWindow: layer.window != nil)
+                usesSlidingWindow: layer.window != nil, start: .deferred)
         }
     }
 

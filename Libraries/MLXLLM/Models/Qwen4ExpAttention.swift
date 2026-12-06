@@ -951,7 +951,7 @@ final class Qwen4ExpAttention: Module {
     }
 
     /// A new cache for one layer under the parameters of a generation: the attention cache of
-    /// ``makeAttentionKVCache(parameters:)``, a ``RotatingKVCache`` under a window, then the
+    /// ``makeAttentionKVCache(parameters:start:)``, a ``RotatingKVCache`` under a window, then the
     /// indexer cache, which beside a window counts the tokens and keeps no keys (see
     /// ``Qwen4ExpIndexerKeyCache``).
     ///
@@ -966,7 +966,7 @@ final class Qwen4ExpAttention: Module {
     /// - Parameter parameters: The parameters of the generation, or `nil`.
     /// - Throws: ``KVCacheConfigurationError`` when the request is invalid.
     static func makeCache(parameters: GenerateParameters?) throws -> CacheList {
-        let attention = try makeAttentionKVCache(parameters: parameters)
+        let attention = try makeAttentionKVCache(parameters: parameters, start: .deferred)
         return CacheList(
             attention, Qwen4ExpIndexerKeyCache(storesKeys: !(attention is RotatingKVCache)))
     }

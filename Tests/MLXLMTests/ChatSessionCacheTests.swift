@@ -260,11 +260,11 @@ final class ChatSessionCacheTests: XCTestCase, ChatSessionFixtures {
 
         let answer = try await session.respond(
             to: "inspect this",
-            image: .array(MLXArray([Float(0)])))
+            image: .array(MLXArray([Float(0)]).materialized()))
 
         // The source's tokens exactly, over a different image.
         let fork = await session.fork(history: [
-            .user("inspect this", images: [.array(MLXArray([Float(1)]))]),
+            .user("inspect this", images: [.array(MLXArray([Float(1)]).materialized())]),
             .assistant(answer),
         ])
         let reply = try await collectGeneration(fork.streamDetails(to: "describe it"))
@@ -292,7 +292,7 @@ final class ChatSessionCacheTests: XCTestCase, ChatSessionFixtures {
         _ = try await session.respond(to: "first")
 
         _ = await session.fork(history: [
-            .user("inspect this", images: [.array(MLXArray([Float(0)]))])
+            .user("inspect this", images: [.array(MLXArray([Float(0)]).materialized())])
         ])
         XCTAssertEqual(copies.value, 0)
 

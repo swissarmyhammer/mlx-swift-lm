@@ -19,7 +19,7 @@ final class Qwen3VLProcessorTests: XCTestCase {
 
         func encode(text: String, addSpecialTokens: Bool) -> [Int] {
             if text.contains("<|vision_start|>") {
-                return [90, 91, 92]
+                return [90, 91, 92] + (addSpecialTokens ? [99] : [])
             }
             return [1, 2, 3]
         }

@@ -573,6 +573,7 @@ final class FirstTurnImageInputProcessor: UserInputProcessor, @unchecked Sendabl
 /// what a session has to carry across turns and persist with its cache;
 /// this stands in for a VLM without needing image inputs.
 final class StateProducingModel: Module, LanguageModel, KVCacheDimensionProvider {
+    var kvCacheStart: KVCacheStart { .deferred }
     static let anchorKey = LMOutput.Key<MLXArray>("test.ropeDeltas")
 
     @ModuleInfo var inner: Gemma3TextModel

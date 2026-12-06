@@ -275,7 +275,7 @@ final class ChatSessionCacheReuseTests: XCTestCase, ChatSessionFixtures {
 
         _ = try await session.respond(
             to: "inspect this",
-            image: .array(MLXArray([Float(0)])))
+            image: .array(MLXArray([Float(0)]).materialized()))
         let firstRenderedLengthValue = await lengthIterator.next()
         let firstRenderedLength = try XCTUnwrap(firstRenderedLengthValue)
 
@@ -295,7 +295,7 @@ final class ChatSessionCacheReuseTests: XCTestCase, ChatSessionFixtures {
         for try await item in session.streamDetails(
             to: "now inspect this",
             role: .user,
-            images: [.array(MLXArray([Float(1)]))],
+            images: [.array(MLXArray([Float(1)]).materialized())],
             videos: [])
         {
             if let info = item.info {
@@ -329,7 +329,7 @@ final class ChatSessionCacheReuseTests: XCTestCase, ChatSessionFixtures {
 
         _ = try await session.respond(
             to: "inspect this",
-            image: .array(MLXArray([Float(0)])))
+            image: .array(MLXArray([Float(0)]).materialized()))
         _ = await lengthIterator.next()
 
         for try await _ in session.streamDetails(to: "describe it") {}
@@ -339,7 +339,7 @@ final class ChatSessionCacheReuseTests: XCTestCase, ChatSessionFixtures {
         for try await item in session.streamDetails(
             to: "now inspect this",
             role: .user,
-            images: [.array(MLXArray([Float(1)]))],
+            images: [.array(MLXArray([Float(1)]).materialized())],
             videos: [])
         {
             if let info = item.info {
@@ -367,7 +367,7 @@ final class ChatSessionCacheReuseTests: XCTestCase, ChatSessionFixtures {
 
         _ = try await session.respond(
             to: "inspect this",
-            image: .array(MLXArray([Float(0)])))
+            image: .array(MLXArray([Float(0)]).materialized()))
         _ = await lengthIterator.next()
 
         var completionInfo: GenerateCompletionInfo?
@@ -397,7 +397,7 @@ final class ChatSessionCacheReuseTests: XCTestCase, ChatSessionFixtures {
 
         _ = try await session.respond(
             to: "inspect this",
-            image: .array(MLXArray([Float(0)])))
+            image: .array(MLXArray([Float(0)]).materialized()))
         _ = await lengthIterator.next()
 
         for try await _ in session.streamDetails(to: "describe it") {}
@@ -408,7 +408,7 @@ final class ChatSessionCacheReuseTests: XCTestCase, ChatSessionFixtures {
         for try await item in session.streamDetails(
             to: "now inspect this",
             role: .user,
-            images: [.array(MLXArray([Float(1)]))],
+            images: [.array(MLXArray([Float(1)]).materialized())],
             videos: [])
         {
             if let info = item.info {
@@ -445,7 +445,7 @@ final class ChatSessionCacheReuseTests: XCTestCase, ChatSessionFixtures {
 
         _ = try await session.respond(
             to: "inspect this",
-            image: .array(MLXArray([Float(0)])))
+            image: .array(MLXArray([Float(0)]).materialized()))
         _ = await lengthIterator.next()
 
         for try await _ in session.streamDetails(to: "describe it") {}
@@ -455,7 +455,7 @@ final class ChatSessionCacheReuseTests: XCTestCase, ChatSessionFixtures {
         for try await item in session.streamDetails(
             to: "now inspect this",
             role: .user,
-            images: [.array(MLXArray([Float(1)]))],
+            images: [.array(MLXArray([Float(1)]).materialized())],
             videos: [])
         {
             if let info = item.info {
@@ -486,7 +486,7 @@ final class ChatSessionCacheReuseTests: XCTestCase, ChatSessionFixtures {
 
         _ = try await session.respond(
             to: "inspect this",
-            image: .array(MLXArray([Float(0)])))
+            image: .array(MLXArray([Float(0)]).materialized()))
         _ = await lengthIterator.next()
 
         var completionInfo: GenerateCompletionInfo?

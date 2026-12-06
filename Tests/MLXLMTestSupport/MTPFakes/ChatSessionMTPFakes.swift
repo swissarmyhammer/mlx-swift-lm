@@ -8,6 +8,7 @@ import MLXNN
 /// Deterministic attention-only target that publishes the same MTP state shape
 /// used by Qwen text models, while keeping the ChatSession tests lightweight.
 public final class MTPStateEmittingTarget: Module, LanguageModel, KVCacheDimensionProvider {
+    public var kvCacheStart: KVCacheStart { .deferred }
     /// The number of tokens of the fake vocabulary.
     public static let vocabularySize = 16
 
@@ -22,7 +23,9 @@ public final class MTPStateEmittingTarget: Module, LanguageModel, KVCacheDimensi
     }
 
     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
-        guard let probe else { return try [makeAttentionKVCache(parameters: parameters)] }
+        guard let probe else {
+            return try [makeAttentionKVCache(parameters: parameters, start: .deferred)]
+        }
         probe.cacheCreationCount += 1
         return [probe.cache]
     }

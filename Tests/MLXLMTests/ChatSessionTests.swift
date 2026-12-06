@@ -1060,6 +1060,7 @@ public class ChatSessionTests: XCTestCase, ChatSessionFixtures {
         @ModuleInfo var inner: Gemma3TextModel
 
         var kvHeads: [Int] { (inner as? KVCacheDimensionProvider)?.kvHeads ?? [] }
+        var kvCacheStart: KVCacheStart { .deferred }
 
         init(_ inner: Gemma3TextModel) {
             self.inner = inner
@@ -1101,6 +1102,7 @@ public class ChatSessionTests: XCTestCase, ChatSessionFixtures {
         @ModuleInfo var inner: Gemma3TextModel
 
         var kvHeads: [Int] { (inner as? KVCacheDimensionProvider)?.kvHeads ?? [] }
+        var kvCacheStart: KVCacheStart { .deferred }
 
         init(_ inner: Gemma3TextModel) {
             self.inner = inner
@@ -1261,12 +1263,190 @@ public class ChatSessionTests: XCTestCase, ChatSessionFixtures {
 
     private let targetLength = 1
 
+    func testEvictRebuildsFromHistoryWithTheSameCacheConfiguration() async throws {
+        let (_, continuation) = AsyncStream<Int>.makeStream()
+        let tokenizer = PrefixPreservingTokenizer(renderedLengthContinuation: continuation)
+        let processor = TestInputProcessor(
+            tokenizer: tokenizer, configuration: ModelConfiguration(id: "test"),
+            messageGenerator: DefaultMessageGenerator())
+        let container = ModelContainer(context: model(processor: processor))
+
+        for parameters in [
+            GenerateParameters(maxTokens: 3, temperature: 0),
+            GenerateParameters(maxTokens: 3, maxKVSize: 8, temperature: 0),
+            GenerateParameters(maxTokens: 3, kvBits: 4, temperature: 0),
+        ] {
+            let session = ChatSession(
+                container, instructions: "keep the context", generateParameters: parameters)
+            let answer = try await session.respond(to: "first question")
+            try await session.evict()
+            let progress = await session.cacheProgress()
+            XCTAssertNil(progress)
+            XCTAssertEqual(session.instructions, "keep the context")
+
+            let resumed = try await collectGeneration(session.streamDetails(to: "second question"))
+            let cold = ChatSession(
+                container, instructions: "keep the context",
+                history: [.user("first question"), .assistant(answer)],
+                generateParameters: parameters)
+            let rebuilt = try await collectGeneration(cold.streamDetails(to: "second question"))
+            XCTAssertEqual(resumed.text, rebuilt.text)
+            XCTAssertEqual(resumed.info.cachedPromptTokenCount, 0)
+            XCTAssertEqual(resumed.info.promptTokenCount, rebuilt.info.promptTokenCount)
+            let resumedState = await session.withCache(Self.cachedValues)
+            let rebuiltState = await cold.withCache(Self.cachedValues)
+            XCTAssertEqual(resumedState, rebuiltState)
+        }
+    }
+
+    func testEvictBeforeGenerationPreservesHistory() async throws {
+        let container = ModelContainer(context: model())
+        let components = await container.evict([.vision])
+        XCTAssertTrue(components.isEmpty)
+        let parameters = GenerateParameters(maxTokens: 3, temperature: 0)
+        let empty = ChatSession(container, generateParameters: parameters)
+        try await empty.evict()
+        try await empty.evict()
+        let history: [Chat.Message] = [.user("first"), .assistant("answer")]
+        let session = ChatSession(container, history: history, generateParameters: parameters)
+        try await session.evict()
+
+        let reply = try await session.respond(to: "second")
+        let cold = ChatSession(container, history: history, generateParameters: parameters)
+        let expected = try await cold.respond(to: "second")
+        XCTAssertEqual(reply, expected)
+    }
+
+    func testEvictRejectsRawCachesWithoutChangingThem() async throws {
+        let container = ModelContainer(context: model())
+        let parameters = GenerateParameters(maxTokens: 3, temperature: 0)
+        let cache = try await container.perform { context in
+            SendableBox(try context.model.newCache(parameters: parameters))
+        }.consume()
+        let session = ChatSession(container, cache: cache, generateParameters: parameters)
+        _ = try await session.respond(to: "first")
+        let before = await session.withCache(Self.cachedValues)
+        let progress = await session.cacheProgress()
+
+        do {
+            try await session.evict()
+            XCTFail("expected a missing-history error")
+        } catch ChatSessionError.noHistoryAvailable {
+        }
+
+        let after = await session.withCache(Self.cachedValues)
+        let afterProgress = await session.cacheProgress()
+        XCTAssertEqual(before, after)
+        XCTAssertEqual(progress?.main, afterProgress?.main)
+        _ = try await session.respond(to: "second")
+    }
+
+    func testEvictLeavesForksWarm() async throws {
+        let (_, continuation) = AsyncStream<Int>.makeStream()
+        let tokenizer = PrefixPreservingTokenizer(renderedLengthContinuation: continuation)
+        let processor = TestInputProcessor(
+            tokenizer: tokenizer, configuration: ModelConfiguration(id: "test"),
+            messageGenerator: DefaultMessageGenerator())
+        let session = ChatSession(
+            model(processor: processor),
+            generateParameters: GenerateParameters(maxTokens: 3, temperature: 0))
+        _ = try await session.respond(to: "first")
+        let fork = await session.fork()
+        let before = await fork.withCache(Self.cachedValues)
+
+        try await session.evict()
+
+        let after = await fork.withCache(Self.cachedValues)
+        XCTAssertEqual(before, after)
+        let warm = try await collectGeneration(fork.streamDetails(to: "second"))
+        let cold = try await collectGeneration(session.streamDetails(to: "second"))
+        XCTAssertGreaterThan(warm.info.cachedPromptTokenCount, 0)
+        XCTAssertEqual(cold.info.cachedPromptTokenCount, 0)
+    }
+
+    func testEvictRebuildsDraftCachesWithoutReloadingTheDraftModel() async throws {
+        let (_, tokenContinuation) = AsyncStream<Int>.makeStream()
+        let tokenizer = PrefixPreservingTokenizer(renderedLengthContinuation: tokenContinuation)
+        let processor = TestInputProcessor(
+            tokenizer: tokenizer, configuration: ModelConfiguration(id: "test"),
+            messageGenerator: DefaultMessageGenerator())
+        let context = model(processor: processor)
+        let draft = ModelContainer(context: model())
+        let loads = DraftModelLoadCounter()
+        let session = ChatSession(
+            ModelContainer(context: context),
+            speculativeDecoding: SpeculativeDecodingConfig(draftModelBytes: 1) {
+                await loads.increment()
+                return draft
+            },
+            generateParameters: GenerateParameters(maxTokens: 3, temperature: 0))
+        _ = try await session.respond(to: "first")
+        _ = try await session.respond(to: "second")
+        let before = await session.cacheProgress()
+        XCTAssertNotNil(before?.draft)
+        XCTAssertGreaterThan(before?.main ?? 0, 0)
+        XCTAssertGreaterThan(before?.draft ?? 0, 0)
+
+        try await session.evict()
+
+        let evicted = await session.cacheProgress()
+        XCTAssertNil(evicted)
+        let reply = try await collectGeneration(session.streamDetails(to: "third"))
+        XCTAssertNotNil(reply.info.speculativeDecodingTelemetry)
+        XCTAssertEqual(reply.info.cachedPromptTokenCount, 0)
+        let after = await session.cacheProgress()
+        XCTAssertNotNil(after?.draft)
+        XCTAssertGreaterThan(after?.main ?? 0, 0)
+        XCTAssertGreaterThan(after?.draft ?? 0, 0)
+        let loadCount = await loads.value
+        XCTAssertEqual(loadCount, 1)
+    }
+
+    func testEvictWaitsForCancelledGenerationCleanup() async throws {
+        let (messages, continuation) = AsyncStream<[RecordedMessage]>.makeStream()
+        let processor = TestInputProcessor(
+            tokenizer: PseudoWordTokenizer(), configuration: ModelConfiguration(id: "test"),
+            messageGenerator: RecordingMessageGenerator(continuation: continuation))
+        let session = ChatSession(
+            model(processor: processor), generateParameters: GenerateParameters(maxTokens: 50))
+        for try await _ in session.streamResponse(to: "interrupted") { break }
+
+        try await session.evict()
+
+        let progress = await session.cacheProgress()
+        XCTAssertNil(progress)
+        session.generateParameters = GenerateParameters(maxTokens: 1)
+        _ = try await session.respond(to: "next question")
+        continuation.finish()
+        var calls: [[RecordedMessage]] = []
+        for await call in messages { calls.append(call) }
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertEqual(calls[1], [.init(role: .user, content: "next question")])
+    }
+
+    func testCacheStatusPreservesTheRealizedRequestWhenParametersChange() async throws {
+        let initialConfiguration = KVCacheConfiguration(
+            strategy: .turboQuant(.qualityFirst))
+        let session = ChatSession(
+            model(),
+            cache: [KVCacheSimple()],
+            generateParameters: GenerateParameters(kvCache: initialConfiguration))
+
+        session.generateParameters.kvCache = KVCacheConfiguration(strategy: .fullPrecision)
+
+        let status = try await session.cacheStatus()
+        XCTAssertEqual(status.phase, .realized)
+        XCTAssertEqual(status.requestSource, .typed)
+        XCTAssertEqual(status.requestedConfiguration, initialConfiguration)
+    }
+
     func testExistingSessionAPIAndExhaustiveEventSwitchesRemainCompatible() async throws {
         func classify(_ error: ChatSessionError) -> Int {
             switch error {
             case .noCacheAvailable: 0
             case .emptyPreparedInput: 1
             case .kvCacheConfigurationChanged: 2
+            case .noHistoryAvailable: 3
             }
         }
         func classify(_ event: Generation) -> Int {

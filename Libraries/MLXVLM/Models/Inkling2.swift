@@ -217,6 +217,7 @@ private final class Inkling2Vision: Module {
 /// Inkling 2 Mini and Inkling 2 Small: a multimodal mixture-of-experts model whose text stack
 /// can run its middle layers several times per token.
 public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider {
+    public var kvCacheStart: KVCacheStart { .deferred }
     @ModuleInfo(key: "language_model") private var languageModel: Inkling2TextModel
     @ModuleInfo(key: "vision_tower") private var visionTower: Inkling2VisionModel?
     @ModuleInfo(key: "lm_head") private var lmHead: Linear
@@ -280,7 +281,7 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider {
             let attention: KVCache =
                 text.isSliding(layer)
                 ? try makeSlidingWindowKVCache(parameters: parameters, window: text.slidingWindow)
-                : try makeAttentionKVCache(parameters: parameters)
+                : try makeAttentionKVCache(parameters: parameters, start: .deferred)
             return CacheList(
                 attention,
                 SpeculativeConvolutionCache(

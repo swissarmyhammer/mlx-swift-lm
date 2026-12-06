@@ -187,6 +187,7 @@ public final class MockDrafter: Module, MTPDistributionDrafterModel {
 /// Minimal `LanguageModel` mock that emits MTP state on every call when
 /// `mtpEmitFlagKey` is true. Returns shaped logits and a trimmable KV cache.
 public final class MockMainModel: Module, LanguageModel, KVCacheDimensionProvider {
+    public var kvCacheStart: KVCacheStart { .deferred }
     /// The number of tokens of the mock vocabulary.
     public static let vocabularySize = 20
 
@@ -416,6 +417,7 @@ public final class NonTrimmableCountingKVCache: CountingKVCache {
 /// caches returned, clamped per layer type exactly as the Gemma 4 emit hook does. So the cache
 /// machinery under test is exercised rather than simulated.
 public final class PositionScriptedMainModel: Module, LanguageModel, KVCacheDimensionProvider {
+    public var kvCacheStart: KVCacheStart { .deferred }
     public static let vocabularySize = 32
 
     /// Which of `prepare`'s two shapes this model returns, and whether it emits drafter state

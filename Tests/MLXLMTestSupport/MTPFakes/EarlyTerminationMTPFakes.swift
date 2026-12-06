@@ -9,6 +9,7 @@ import MLXNN
 /// in a verification block. The last position always predicts ordinary token
 /// 4, which is the prepare-time and all-accepted bonus.
 public final class EarlyTerminationMTPTarget: Module, LanguageModel, KVCacheDimensionProvider {
+    public var kvCacheStart: KVCacheStart { .deferred }
     /// The number of tokens of the fake vocabulary.
     public static let vocabularySize = 16
 

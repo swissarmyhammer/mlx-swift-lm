@@ -95,6 +95,7 @@ enum Qwen4ExpMTPFixtures {
 /// A `qwen4_exp` target of an embedding and an LM head alone: what the drafter reads from its
 /// target. Its forward is the LM head over the embedding, which no drafter test calls.
 final class Qwen4ExpMTPFixtureTarget: Module, Qwen4ExpMTPTarget, KVCacheDimensionProvider {
+    var kvCacheStart: KVCacheStart { .deferred }
     @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
     @ModuleInfo(key: "lm_head") var lmHead: Linear
 
@@ -123,6 +124,7 @@ final class Qwen4ExpMTPFixtureTarget: Module, Qwen4ExpMTPTarget, KVCacheDimensio
 
 /// A language model that is no `qwen4_exp` target.
 final class Qwen4ExpMTPOtherTarget: Module, LanguageModel, KVCacheDimensionProvider {
+    var kvCacheStart: KVCacheStart { .deferred }
     let kvHeads: [Int] = []
 
     func prepare(

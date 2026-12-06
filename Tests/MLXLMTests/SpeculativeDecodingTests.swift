@@ -409,6 +409,7 @@ final class CacheTrackingTransitionModel: Module, LanguageModel,
 {
     let vocabularySize: Int
     var kvHeads: [Int] { [1] }
+    var kvCacheStart: KVCacheStart { .deferred }
 
     init(vocabularySize: Int) {
         self.vocabularySize = vocabularySize
@@ -451,6 +452,7 @@ enum PrepareMode: CaseIterable, Sendable {
 /// ``CacheTrackingTransitionModel`` variant whose `prepare` gives the result
 /// that `mode` selects, as the vision models give `.logits`.
 private final class PrepareModeTransitionModel: Module, LanguageModel, KVCacheDimensionProvider {
+    var kvCacheStart: KVCacheStart { .deferred }
     let transition: CacheTrackingTransitionModel
     let mode: PrepareMode
     var kvHeads: [Int] { transition.kvHeads }
@@ -486,6 +488,7 @@ private final class PrepareModeTransitionModel: Module, LanguageModel, KVCacheDi
 private final class StableTransitionLanguageModel: Module, LanguageModel, KVCacheDimensionProvider {
     let vocabularySize: Int
     var kvHeads: [Int] { [] }
+    var kvCacheStart: KVCacheStart { .deferred }
 
     init(vocabularySize: Int) {
         self.vocabularySize = vocabularySize
@@ -525,6 +528,7 @@ private final class DivergentTransitionLanguageModel: Module, LanguageModel,
 {
     let vocabularySize: Int
     var kvHeads: [Int] { [] }
+    var kvCacheStart: KVCacheStart { .deferred }
 
     init(vocabularySize: Int) {
         self.vocabularySize = vocabularySize

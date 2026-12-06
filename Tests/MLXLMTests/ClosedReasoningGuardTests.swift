@@ -18,6 +18,7 @@ private enum MockToken {
 /// A model whose logits always peak at the end delimiter, with the
 /// end-of-turn token second: the shape of the Flint fork after a status line.
 private final class EndDelimiterPeakModel: Module, LanguageModel, KVCacheDimensionProvider {
+    var kvCacheStart: KVCacheStart { .deferred }
     var kvHeads: [Int] { [1] }
 
     let vocabularySize = 16
