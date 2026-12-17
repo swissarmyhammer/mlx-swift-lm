@@ -350,23 +350,26 @@ public struct QwenVL {
 
     // MARK: - Prepared input splitting
 
-    /// Split a Qwen VL prepared input at `prefixTokenCount`, keeping only the media
-    /// whose placeholder tokens fall in the suffix.
+    /// Split a prepared input at `prefixTokenCount`, keeping only the media whose
+    /// placeholder tokens fall in the suffix.
     ///
-    /// Shared by ``Qwen25VL`` and ``Qwen2VL``, whose prepared-input layout is the
-    /// same: `pixels` is the images' patch rows concatenated along axis 0 in prompt
-    /// order, and `frames` carries one `THW` per image, so image *i* owns
-    /// `frames[i].product` rows and `frames[i].product / (mergeSize * mergeSize)`
-    /// placeholder tokens (see ``patchify(images:mergeSize:patchSize:temporalPatchSize:)``
-    /// and ``replacePaddingTokens(in:frames:paddingToken:mergeSize:tokenizer:)``).
+    /// Shared by the models whose prepared-input layout is Qwen VL's: `pixels` is the
+    /// images' patch rows concatenated along axis 0 in prompt order, and `frames`
+    /// carries one `THW` per image, so image *i* owns `frames[i].product` rows and
+    /// `frames[i].product / (mergeSize * mergeSize)` placeholder tokens (see
+    /// ``patchify(images:mergeSize:patchSize:temporalPatchSize:)`` and
+    /// ``replacePaddingTokens(in:frames:paddingToken:mergeSize:tokenizer:)``).
     ///
-    /// Returns `nil` -- meaning "fall back to a full prefill" -- unless every
-    /// assumption above is checked against the input actually handed in.
+    /// A suffix past the last image carries no image, as a text turn after an image
+    /// turn does. Returns `nil` -- meaning "fall back to a full prefill" -- unless
+    /// every assumption above is checked against the input actually handed in.
+    ///
+    /// - Parameter videoTokenId: the video placeholder, or `nil` for a model without video
     static func splitPreparedInput(
         _ input: LMInput,
         droppingFirst prefixTokenCount: Int,
         imageTokenId: Int,
-        videoTokenId: Int,
+        videoTokenId: Int?,
         mergeSize: Int
     ) -> LMInput? {
         // Audio is not part of the Qwen VL prepared-input contract.
@@ -385,14 +388,9 @@ public struct QwenVL {
         let ids = tokens.asArray(Int.self)
         guard prefixTokenCount > 0, prefixTokenCount < ids.count else { return nil }
 
-        // The processor pairs media with an all-ones mask. Anything else is a real
-        // padding mask this routine will not reinterpret.
-        if let mask = input.text.mask {
-            guard mask.size == ids.count else { return nil }
-            guard mask.asType(.int32).asArray(Int32.self).allSatisfy({ $0 == 1 }) else {
-                return nil
-            }
-        }
+        // A mask that masks nothing can be sliced with the tokens. Anything else is a
+        // real padding mask this routine will not reinterpret.
+        guard input.text.masksNothing else { return nil }
 
         var splitImage: LMInput.ProcessedImage?
         if let image = input.image {
@@ -402,12 +400,14 @@ public struct QwenVL {
                     ids: ids, prefixTokenCount: prefixTokenCount, padTokenId: imageTokenId,
                     mergeSize: mergeSize)
             else { return nil }
-            splitImage = LMInput.ProcessedImage(pixels: split.pixels, frames: split.frames)
+            splitImage =
+                split.frames.isEmpty
+                ? nil : LMInput.ProcessedImage(pixels: split.pixels, frames: split.frames)
         }
 
         // A video placeholder inside an image-only payload would mean the prompt
         // carries media this routine is not accounting for.
-        guard !ids.contains(videoTokenId) else { return nil }
+        if let videoTokenId, ids.contains(videoTokenId) { return nil }
 
         let suffixIds = Array(ids[prefixTokenCount...])
         let suffixTokens = MLXArray(suffixIds).expandedDimensions(axis: 0)
@@ -425,7 +425,8 @@ public struct QwenVL {
     /// Returns `nil` when the payload cannot be attributed item-by-item, or when the
     /// cut falls *inside* a media block -- in that case the suffix would carry a
     /// partial set of placeholders and neither the feature merge nor the position
-    /// walk would line up.
+    /// walk would line up. A prefix that covers every item leaves no frames: the
+    /// suffix is text.
     private static func splitVisionPayload(
         pixels: MLXArray,
         positionIds: MLXArray?,
@@ -481,8 +482,6 @@ public struct QwenVL {
         guard consumedPads == prefixPadCount else { return nil }
 
         let remainingFrames = Array(frames[droppedItems...])
-        guard !remainingFrames.isEmpty else { return nil }
-
         let remainingPixels = pixels[consumedRows ..< pixels.dim(0), 0...]
         return (remainingPixels, remainingFrames)
     }

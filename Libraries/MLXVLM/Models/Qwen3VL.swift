@@ -286,6 +286,32 @@ public struct Qwen3VLProcessorConfiguration: Codable, Sendable {
         case temporalPatchSize = "temporal_patch_size"
         case imageProcessorType = "image_processor_type"
     }
+
+    // Kept out of `CodingKeys` so the synthesized `Encodable` stays flat.
+    private enum ProcessorCodingKeys: String, CodingKey {
+        case imageProcessor = "image_processor"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let processorContainer = try decoder.container(keyedBy: ProcessorCodingKeys.self)
+        let container =
+            if processorContainer.contains(.imageProcessor) {
+                try processorContainer.nestedContainer(
+                    keyedBy: CodingKeys.self, forKey: .imageProcessor)
+            } else {
+                try decoder.container(keyedBy: CodingKeys.self)
+            }
+
+        imageMean = try container.decode([CGFloat].self, forKey: .imageMean)
+        imageStd = try container.decode([CGFloat].self, forKey: .imageStd)
+        _minPixels = try container.decodeIfPresent(Int.self, forKey: ._minPixels)
+        _maxPixels = try container.decodeIfPresent(Int.self, forKey: ._maxPixels)
+        _size = try container.decodeIfPresent(SizeBudget.self, forKey: ._size)
+        mergeSize = try container.decode(Int.self, forKey: .mergeSize)
+        patchSize = try container.decode(Int.self, forKey: .patchSize)
+        temporalPatchSize = try container.decode(Int.self, forKey: .temporalPatchSize)
+        imageProcessorType = try container.decode(String.self, forKey: .imageProcessorType)
+    }
 }
 
 extension Qwen3VLProcessorConfiguration {
@@ -1775,7 +1801,8 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
             return result
         }
 
-        let inputIds = input.text.tokens
+        let tokens = input.text.tokens
+        let inputIds = tokens.ndim == 1 ? tokens[.newAxis, 0...] : tokens
         let textEmbeds = languageModel.model.embedTokens(inputIds)
         let (visionHidden, deepstackOutputs) = visionModel(pixelValues, gridTHW: framesList)
         let mergeSize = config.visionConfiguration.spatialMergeSize
@@ -1838,7 +1865,7 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
         let inputIds = input.text.tokens
         // Text-only follow-up processors may return rank-1 tokens. The language
         // model and continuation slicers require [batch, sequence], so normalize
-        // before choosing a warm path rather than falling through and trapping.
+        // before either path.
         let inputIds2D = inputIds.ndim == 1 ? inputIds[.newAxis, 0...] : inputIds
         let cacheOffset = cache.first?.offset ?? 0
         // Resolved before the routing decision so a warm cache fails closed on either path.
@@ -1861,7 +1888,7 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
         // `state` is forwarded so a warm text continuation that did not take the
         // windowed path above still anchors at the cache offset rather than zero.
         let languageOutput = languageModel(
-            inputIds,
+            inputIds2D,
             cache: typedCache,
             state: state,
             inputEmbeddings: vision.inputEmbeddings,

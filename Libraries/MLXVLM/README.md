@@ -73,6 +73,8 @@ The following models have been tried:
 - HuggingFaceTB/SmolVLM2-500M-Video-Instruct-mlx
 - mlx-community/Muse-Glimmer-30B-4bit
 - mlx-community/Inkling-2-Mini-4bit
+- ibm-granite/granite-docling-v2-500m-mlx
+- ibm-granite/granite-docling-v2-2b-mlx
 
 Currently supported model types are:
 
@@ -86,6 +88,7 @@ Currently supported model types are:
 - muse_glimmer
 - inkling2, inkling2_loop
 - diffusion_gemma
+- granite_docling
 
 ## DiffusionGemma
 
@@ -161,8 +164,42 @@ tokens of plain greedy decoding. Rejected drafts rewind in place: each convoluti
 keeps the input windows of the verify pass. On an M5, rounds of three tokens decode a
 prose prompt about 1.1 times and a 5k-token code prompt about 1.4 times as fast as plain
 decoding; the shared default of four tokens, 1.0 and 1.4 times.
+## Granite Docling
+
+Granite Docling V2 (`granite_docling`) loads through `VLMModelFactory` and converts page
+images to DocLang. Use the prompt `<doclang>` and keep special tokens when you decode,
+because the tags in the output are tokens. The processor splits each page into
+512-pixel tiles. `ChatSession` resizes images to fit 512 x 512 by default, so pass
+`processing: .init()` to keep the page's resolution.
+
+The 500M checkpoint has a fine connector path with four times as many image tokens for
+each tile, and a density router that predicts which pages need it. The processor writes
+the coarse layout unless `additionalContext` sets `GraniteDoclingProcessor.fineRouteKey`
+to `true`, or to a `[Bool]` with one value for each page. The route changes the prompt
+length, so to follow the router, prepare the input, call
+`GraniteDocling.predictFineRoutes(_:)`, and prepare the input again with the routes that
+it returns. The 2B checkpoint has no fine path. The multi-token prediction drafter of
+the checkpoints is not used.
 
 See [llm-tool](../../Tools/llm-tool)
+
+# LFM2-VL
+
+`LFM2VLProcessor` prepares images as transformers' `Lfm2VlProcessor` does; its documentation
+describes the resize, decoding and errors. Callers who used it before will also notice:
+
+- The processor settings are read as mlx-vlm reads them: `processor_config.json` overrides
+  `preprocessor_config.json`, and a missing `resample` is bicubic. The files' tiling settings
+  (`do_image_splitting`, `min_tiles`, `max_tiles`, `use_thumbnail`) are ignored, as mlx-vlm
+  ignores them, so tiling stays on although LiquidAI's MLX repos turn it off. A value of the
+  wrong type keeps its default. A `resample` other than 2 (bilinear) or 3 (bicubic) fails the
+  load.
+- Extra `<image>` in system, assistant and tool messages and in tool specs are read as text,
+  so a reply that contains `<image>` does not break the next turns. transformers raises on
+  those.
+- A prompt can hold several images of different sizes.
+- A `resize` of 0 × 0, an `image_mean` or `image_std` that is not 1 or 3 values long, and a
+  tokenizer without the image tokens throw `VLMError`.
 
 # Adding a Model
 

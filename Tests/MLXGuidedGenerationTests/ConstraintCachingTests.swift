@@ -5,7 +5,7 @@ import Testing
 
 @testable import MLXGuidedGeneration
 
-/// Tests for grammar compilation caching via constraint cloning.
+/// Tests for `GrammarConstraint.clone()`, a fork of a matcher mid-generation.
 ///
 /// The ModelCache stores compiled "template" constraints and clones them
 /// for each request, avoiding repeated grammar compilation (~5-20ms savings).

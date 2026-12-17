@@ -916,8 +916,7 @@ public struct Idefics3Processor: UserInputProcessor {
             // No image scenario
             let tokens = tokenizer.encode(text: prompt)
             let tokensArray = MLXArray(tokens).expandedDimensions(axis: 0)
-            let mask = ones(like: tokensArray)
-            return LMInput(text: .init(tokens: tokensArray, mask: mask), image: nil)
+            return LMInput(text: .init(tokens: tokensArray), image: nil)
         } else {
             // Single image scenario
             guard input.images.count == 1 else {
@@ -931,7 +930,6 @@ public struct Idefics3Processor: UserInputProcessor {
             promptTokens.insert(imageTokenId, at: imageTokenIndex)
 
             let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
-            let mask = ones(like: promptArray)
 
             var image = try input.images[0].asCIImage()
             image = MediaProcessing.inSRGBToneCurveSpace(image)
@@ -968,9 +966,24 @@ public struct Idefics3Processor: UserInputProcessor {
             }
 
             return LMInput(
-                text: .init(tokens: promptArray, mask: mask),
+                text: .init(tokens: promptArray),
                 image: .init(pixels: pixels)
             )
         }
+    }
+}
+
+extension Idefics3: PreparedInputSplitting {
+
+    /// Keep the crops whose placeholders fall in the suffix. Each crop is one row of the
+    /// vision batch, encoded and pixel-shuffled on its own, and owns one placeholder run
+    /// between its markers, so dropping cached crops leaves the rest unchanged. Positions
+    /// come from the cache offset, so the suffix continues where the cache ends.
+    public func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int)
+        -> LMInput?
+    {
+        guard input.image?.pixels.ndim == 4 else { return nil }
+        return ImagePromptSplit.rows(
+            input, droppingFirst: prefixTokenCount, imageTokenId: config.imageTokenIndex)
     }
 }

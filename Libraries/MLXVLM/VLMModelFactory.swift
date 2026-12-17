@@ -128,6 +128,7 @@ public enum VLMTypeRegistry {
         "minimax_m3": create(MiniMaxM3TextConfiguration.self, MiniMaxM3Model.init),
         "inkling2": create(Inkling2Configuration.self, Inkling2.init),
         "inkling2_loop": create(Inkling2Configuration.self, Inkling2.init),
+        "granite_docling": create(GraniteDoclingConfiguration.self, GraniteDocling.init),
     ])
 }
 
@@ -180,6 +181,8 @@ public enum VLMProcessorTypeRegistry {
             MiniMaxM3ProcessorConfiguration.self, MiniMaxM3Processor.init),
         "Inkling2Processor": create(
             Inkling2ProcessorConfiguration.self, Inkling2Processor.init),
+        "GraniteDoclingProcessor": create(
+            GraniteDoclingProcessorConfiguration.self, GraniteDoclingProcessor.init),
     ])
 }
 
@@ -347,6 +350,16 @@ public class VLMRegistry: AbstractModelRegistry, @unchecked Sendable {
         defaultPrompt: ""
     )
 
+    static public let graniteDoclingV2_500M = ModelConfiguration(
+        id: "ibm-granite/granite-docling-v2-500m-mlx",
+        defaultPrompt: "<doclang>"
+    )
+
+    static public let graniteDoclingV2_2B_8bit = ModelConfiguration(
+        id: "ibm-granite/granite-docling-v2-2b-mlx",
+        defaultPrompt: "<doclang>"
+    )
+
     static public func all() -> [ModelConfiguration] {
         [
             paligemma3bMix448_8bit,
@@ -372,6 +385,8 @@ public class VLMRegistry: AbstractModelRegistry, @unchecked Sendable {
             bonsai2_27B_ternary_2bit,
             museGlimmer30B4bit,
             minimaxM34bit,
+            graniteDoclingV2_500M,
+            graniteDoclingV2_2B_8bit,
         ]
     }
 
@@ -532,7 +547,8 @@ public final class VLMModelFactory: GenericModelFactory {
             perLayerQuantization: baseConfig.perLayerQuantization,
             weightFileSelection: configuration.weightFileSelection,
             weightEvaluation: configuration.weightEvaluation,
-            excludedComponents: configuration.excludedComponents)
+            excludedComponents: configuration.excludedComponents,
+            embeddingStorage: configuration.embeddingStorage)
 
         let tokenizer = try await tokenizerTask
         try model.validate(tokenizer: tokenizer)
@@ -577,7 +593,8 @@ public final class VLMModelFactory: GenericModelFactory {
             toolCallFormat: mutableConfiguration.toolCallFormat,
             reasoningConfig: mutableConfiguration.reasoningConfig,
             messageGenerator: mutableConfiguration.messageGenerator,
-            generationConfig: mutableConfiguration.generationConfig)
+            generationConfig: mutableConfiguration.generationConfig,
+            embeddingStorage: configuration.embeddingStorage)
 
         return .init(
             configuration: modelConfig, model: model, processor: processor,
@@ -607,6 +624,18 @@ func resolveProcessorConfiguration(
         ?? configuration.processorType
     guard let processorType else {
         throw missingProcessorTypeError(filename: configuration.filename)
+    }
+    // LFM2-VL image settings can span both files.
+    if processorType == "Lfm2VlProcessor",
+        let data = try LFM2VLImageSettings.resolvedConfiguration(directory: modelDirectory)
+    {
+        return VLMProcessorConfiguration(data: data, processorType: processorType)
+    }
+    // Granite Docling declares its fine connector path in config.json.
+    if processorType == "GraniteDoclingProcessor" {
+        let data = try GraniteDoclingProcessorConfiguration.resolvedConfiguration(
+            configuration.data, modelConfiguration: context.configurationData)
+        return VLMProcessorConfiguration(data: data, processorType: processorType)
     }
     return VLMProcessorConfiguration(data: configuration.data, processorType: processorType)
 }

@@ -216,8 +216,9 @@ private final class Inkling2Vision: Module {
 
 /// Inkling 2 Mini and Inkling 2 Small: a multimodal mixture-of-experts model whose text stack
 /// can run its middle layers several times per token.
-public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider {
-    public var kvCacheStart: KVCacheStart { .deferred }
+public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider,
+    InputOnlyEmbeddingsProviding
+{
     @ModuleInfo(key: "language_model") private var languageModel: Inkling2TextModel
     @ModuleInfo(key: "vision_tower") private var visionTower: Inkling2VisionModel?
     @ModuleInfo(key: "lm_head") private var lmHead: Linear
@@ -256,6 +257,8 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider {
     public var kvHeads: [Int] {
         config.textConfiguration.layerVisits.map { languageModel.layers[$0].attention.kvHeads }
     }
+    public var kvCacheStart: KVCacheStart { .deferred }
+    public var inputOnlyEmbeddings: [Embedding] { [languageModel.embedTokens] }
 
     public init(_ config: Inkling2Configuration) {
         self.config = config
@@ -347,15 +350,21 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider {
     ) throws -> PrepareResult {
         var tokens = input.text.tokens
         if tokens.ndim == 1 { tokens = tokens.expandedDimensions(axis: 0) }
-        let embeddings = try inputEmbeddings(tokens, image: input.image)
+        // Image features are spliced into the whole prompt's embeddings. Text embeds one
+        // chunk at a time, so a long prompt never holds all of its embeddings.
+        let spliced =
+            input.image?.frames == nil ? nil : try inputEmbeddings(tokens, image: input.image)
+        func embeddings(_ range: Range<Int>) -> MLXArray {
+            spliced?[0..., range, 0...] ?? languageModel.embed(tokens[0..., range])
+        }
         let taps = drafterTaps(state)
         let feed = taps == nil ? nil : state?.mtpPrefillChunkHandler
 
-        let total = embeddings.dim(1)
+        let total = tokens.dim(1)
         let processed = try prefill.forEachChunk(
             total: total, defaultStepSize: Self.prefillStepSize
         ) { range in
-            let chunk = embeddings[0..., range, 0...]
+            let chunk = embeddings(range)
             if let taps, let feed {
                 let rows = languageModel.forward(chunk, cache: cache, outputRows: nil, taps: taps)
                 feed(tokens[0..., range], concatenatedTaps(rows.taps), nil)
@@ -365,7 +374,7 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider {
             asyncEval(cache)
         }
         if processed > 0 { eval(cache) }
-        let remaining = embeddings[0..., processed..., 0...]
+        let remaining = embeddings(processed ..< total)
         let last = remaining.dim(1)
         defer { prefill.progress?(total, total) }
         guard let taps else {
@@ -543,5 +552,23 @@ extension Inkling2: ModelComponentsProviding {
 
     public var onDemandComponents: [AnyOnDemandComponent] {
         onDemandVision.map { [$0] } ?? []
+    }
+}
+
+extension Inkling2: PreparedInputSplitting {
+
+    /// Keep the images whose placeholders fall in the suffix. The vision tower encodes
+    /// each image on its own, so dropping cached images leaves the rest unchanged.
+    /// Positions come from the cache offset, so the suffix continues where the cache ends.
+    public func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int)
+        -> LMInput?
+    {
+        guard let vision = config.visionConfiguration else { return nil }
+        return QwenVL.splitPreparedInput(
+            input,
+            droppingFirst: prefixTokenCount,
+            imageTokenId: config.imageTokenId,
+            videoTokenId: nil,
+            mergeSize: vision.mergeSize)
     }
 }

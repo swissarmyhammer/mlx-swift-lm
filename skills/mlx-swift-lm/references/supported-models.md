@@ -190,6 +190,7 @@ VLMRegistry.paligemma3bMix448_8bit // mlx-community/paligemma-3b-mix-448-8bit
 | `lfm2_vl`, `lfm2-vl` | LFM2 VL |
 | `muse_glimmer` | Meta Muse Glimmer (text, image, reasoning, and ATEM tool calls) |
 | `inkling2`, `inkling2_loop` | Thinking Machines Inkling 2 Small and Inkling 2 Mini (text, image, reasoning, and Inkling tool calls; the vision tower loads on the first image) |
+| `granite_docling` | IBM Granite Docling V2 (page images to DocLang) |
 
 ### Inkling 2 template requirements
 
@@ -202,6 +203,17 @@ swift-transformers 1.4.0 still allows swift-jinja 2.4.2 and later, so add a
 direct `swift-jinja` requirement `from: "3.0.0"` beside `swift-transformers`
 `from: "1.4.0"`. With an older swift-jinja, `Inkling2Processor` throws
 `VLMError.processing` with a message that names swift-jinja 3.0.0.
+
+## Decision Models
+
+Load these with `DecisionModelFactory` from `MLXDecisions`. See [decisions.md](decisions.md).
+
+| model_type | Description |
+|------------|-------------|
+| `lfm2_vl`, `lfm2-vl` with `auto_map.AutoModel` ending in `D1Model` | LiquidAI d1-3B: decisions about text, JSON, and images. `VLMModelFactory` loads it as a plain LFM2-VL chat model. |
+
+LiquidAI's MLX conversions load the same way, for example `LiquidAI/d1-3B-MLX-4bit`, the
+d1-3B to use on an iPhone.
 
 ## Loading Any Model
 

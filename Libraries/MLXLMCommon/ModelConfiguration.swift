@@ -217,6 +217,8 @@ public struct ModelConfiguration: Sendable {
     /// takes the patterns of its registry entry for the same repository and model subdirectory,
     /// so a configuration that pins a revision of a registered checkpoint keeps them.
     public var downloadPatterns: [String]? = nil
+    /// Storage for supported frozen, lookup-only embedding tables.
+    public var embeddingStorage: EmbeddingStoragePolicy = .automatic
 
     /// Overrides the ``MessageGenerator`` the model would otherwise supply.
     ///
@@ -256,7 +258,8 @@ public struct ModelConfiguration: Sendable {
         toolCallFormat: ToolCallFormat? = nil,
         reasoningConfig: ReasoningConfig? = nil,
         messageGenerator: (any MessageGenerator)? = nil,
-        generationConfig: GenerationConfigFile? = nil
+        generationConfig: GenerationConfigFile? = nil,
+        embeddingStorage: EmbeddingStoragePolicy = .automatic
     ) {
         self.id = .id(id, revision: revision)
         self.modelSubdirectory = modelSubdirectory
@@ -269,6 +272,7 @@ public struct ModelConfiguration: Sendable {
         self.reasoningConfig = reasoningConfig
         self.messageGenerator = messageGenerator
         self.generationConfig = generationConfig
+        self.embeddingStorage = embeddingStorage
     }
 
     /// Creates the configuration of a model in a local directory.
@@ -296,7 +300,8 @@ public struct ModelConfiguration: Sendable {
         toolCallFormat: ToolCallFormat? = nil,
         reasoningConfig: ReasoningConfig? = nil,
         messageGenerator: (any MessageGenerator)? = nil,
-        generationConfig: GenerationConfigFile? = nil
+        generationConfig: GenerationConfigFile? = nil,
+        embeddingStorage: EmbeddingStoragePolicy = .automatic
     ) {
         self.id = .directory(directory)
         self.modelSubdirectory = modelSubdirectory
@@ -309,6 +314,7 @@ public struct ModelConfiguration: Sendable {
         self.reasoningConfig = reasoningConfig
         self.messageGenerator = messageGenerator
         self.generationConfig = generationConfig
+        self.embeddingStorage = embeddingStorage
     }
 
     /// Maps this configuration's behavioral properties into a
@@ -333,7 +339,7 @@ public struct ModelConfiguration: Sendable {
             messageGenerator: messageGenerator,
             generationConfig: generationConfig,
             weightFileSelection: weightFileSelection,
-            excludedComponents: excludedComponents)
+            excludedComponents: excludedComponents, embeddingStorage: embeddingStorage)
     }
 
     /// Validated, canonical repository-relative model directory.
@@ -403,6 +409,7 @@ extension ModelConfiguration: Equatable {
             && lhs.excludedComponents == rhs.excludedComponents
             && lhs.downloadPatterns == rhs.downloadPatterns
             && lhs.generationConfig == rhs.generationConfig
+            && lhs.embeddingStorage == rhs.embeddingStorage
             && sameMessageGenerator(lhs.messageGenerator, rhs.messageGenerator)
     }
 

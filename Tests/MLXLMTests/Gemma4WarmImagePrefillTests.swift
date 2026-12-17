@@ -113,8 +113,11 @@ struct Gemma4WarmImagePrefillTests {
 
         // Inside the image.
         #expect(model.splitPreparedInput(full, droppingFirst: firstSoftToken + 2) == nil)
-        // After the only image: the suffix would carry no media.
-        #expect(model.splitPreparedInput(full, droppingFirst: tokens.count - 2) == nil)
+        // After the only image: the suffix is text and carries no image.
+        let textSuffix = try #require(
+            model.splitPreparedInput(full, droppingFirst: tokens.count - 2))
+        #expect(textSuffix.image == nil)
+        #expect(textSuffix.text.tokens.asArray(Int.self) == Array(tokens.suffix(2)))
         // Placeholder runs that do not match the payload.
         let twoImages = Self.input(
             tokens + Self.imageBlock(), image: LMInput.ProcessedImage(pixels: Self.pixels(seed: 0)))

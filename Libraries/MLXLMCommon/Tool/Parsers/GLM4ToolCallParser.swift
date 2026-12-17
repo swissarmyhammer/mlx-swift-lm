@@ -66,16 +66,25 @@ public struct GLM4ToolCallParser: ToolCallParser, Sendable {
                     of: "</arg_value>", range: valueStart.upperBound ..< text.endIndex)
             else { break }
 
+            // The template writes values verbatim: strings and untyped non-JSON
+            // values keep their whitespace (indentation, a final newline).
             let value = String(text[valueStart.upperBound ..< valueEnd.lowerBound])
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
 
             // GLM4: deserialize if NOT a string type in schema
             func typed(_ name: String, _ value: String) -> any Sendable {
-                isStringType(funcName: funcName, argName: name, tools: tools)
-                    ? value : tryParseJSON(value) ?? value
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if isStringType(funcName: funcName, argName: name, tools: tools) {
+                    return value
+                } else if getParameterType(funcName: funcName, paramName: name, tools: tools) == nil
+                {
+                    return tryParseJSON(trimmed) ?? value
+                } else {
+                    return tryParseJSON(trimmed) ?? trimmed
+                }
             }
 
-            if let nested = Self.nestedPairs(in: value) {
+            if let nested = Self.nestedPairs(in: trimmed) {
                 // The value wraps the real arguments of the call.
                 for (name, nestedValue) in nested {
                     arguments[name] = typed(name, nestedValue)

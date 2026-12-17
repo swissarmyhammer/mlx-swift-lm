@@ -415,6 +415,8 @@ extension MLXLanguageModel.Executor {
                 prompt: try await schemaInput(),
                 modelID: modelID,
                 requestedMaxTokens: requestedMaxTokens,
+                requestedTemperature: request.generationOptions.temperature,
+                samplingConfiguration: samplingConfiguration,
                 entryID: entryID,
                 promptCache: promptCache,
                 speculation: speculation,
@@ -442,7 +444,7 @@ extension MLXLanguageModel.Executor {
     ///
     /// The grammar phase takes the prompt cache of the session for the
     /// prefix its prompt shares with the ledger of that cache, and checks
-    /// its own ledger in (see ``runGuidedLoop(input:checkpointBoundaries:grammar:maxTokens:promptCache:speculation:context:onText:)``).
+    /// its own ledger in (see ``runGuidedLoop(input:checkpointBoundaries:grammar:maxTokens:promptCache:speculation:sampling:context:onText:)``).
     /// The think-then-call phase before it plans from the cache of the
     /// session and checks its own ledger in, as a plain pass does (see
     /// ``runToolCallReasoningPhase(input:checkpointBoundaries:config:primedInside:maxTokens:requestedTemperature:samplingConfiguration:reasoningEntryID:responseEntryID:promptCache:speculation:context:channel:)``).
@@ -606,6 +608,10 @@ extension MLXLanguageModel.Executor {
             input: phase2Input, checkpointBoundaries: phase2Prompt.checkpointBoundaries,
             grammar: grammar,
             maxTokens: phase2MaxTokens, promptCache: promptCache, speculation: speculation,
+            sampling: Self.guidedSampling(
+                maxTokens: phase2MaxTokens,
+                requestedTemperature: request.generationOptions.temperature,
+                samplingConfiguration: samplingConfiguration),
             context: context
         ) { outputBuffer += $0 }
         try Task.checkCancellation()
@@ -1339,6 +1345,7 @@ extension MLXLanguageModel.Executor {
         maxTokens: Int,
         promptCache: ExecutorPromptCacheSlot,
         speculation: MTPSpeculation?,
+        sampling: GuidedSampling? = nil,
         context: ModelContext,
         onText: (String) -> Void
     ) throws -> GuidedPassOutcome {
@@ -1354,7 +1361,8 @@ extension MLXLanguageModel.Executor {
                 return try runGuidedGeneration(
                     input: plan?.input ?? input, carried: plan?.guidedCarriedCache,
                     grammar: grammar, maxTokens: maxTokens, speculation: speculation,
-                    handOff: handOff.cacheHandOff, context: context, onText: onText)
+                    sampling: sampling, handOff: handOff.cacheHandOff, context: context,
+                    onText: onText)
             }
         } catch GuidedGenerationError.incompleteOutput {
             generatedTokenCount = nil
@@ -1379,6 +1387,7 @@ extension MLXLanguageModel.Executor {
     ///   - grammar: The grammar and reserves of the pass
     ///   - maxTokens: The token budget of the pass
     ///   - speculation: The MTP drafter the pass speculates with, or nil
+    ///   - sampling: The processor and sampler of the request, or nil to decode greedily
     ///   - handOff: Receives what the loop leaves for the prompt cache
     ///   - context: The loaded model context
     ///   - onText: Receives each piece of text the pass emits
@@ -1386,8 +1395,8 @@ extension MLXLanguageModel.Executor {
     /// - Throws: The errors of the loop.
     private static func runGuidedGeneration(
         input: LMInput, carried: GuidedCarriedCache?, grammar: GuidedGrammar, maxTokens: Int,
-        speculation: MTPSpeculation?, handOff: GuidedCacheHandOff, context: ModelContext,
-        onText: (String) -> Void
+        speculation: MTPSpeculation?, sampling: GuidedSampling?, handOff: GuidedCacheHandOff,
+        context: ModelContext, onText: (String) -> Void
     ) throws -> Int {
         try GuidedGenerationLoop.run(
             input: input,
@@ -1402,6 +1411,8 @@ extension MLXLanguageModel.Executor {
             whitespaceBias: grammar.bias.whitespace,
             whitespaceTokenIDs: grammar.bias.whitespaceTokenIDs,
             stringTokens: grammar.bias.stringTokens,
+            logitProcessor: sampling?.processor,
+            logitSampler: sampling?.sampler,
             prefill: .init(stepSize: Self.prefillStepSize),
             speculation: speculation,
             carried: carried,
@@ -1411,6 +1422,42 @@ extension MLXLanguageModel.Executor {
             GuidedGenerationDiagnosticSink.current?.recordEmit()
             return !Task.isCancelled
         }
+    }
+
+    /// The processor and sampler a guided pass decodes with.
+    struct GuidedSampling {
+        /// The logit processor of the request, such as a repetition penalty, or nil.
+        let processor: (any LogitProcessor)?
+        /// The sampler of the request, or nil to take the argmax.
+        let sampler: (any LogitSampler)?
+    }
+
+    /// The processor and sampler of a guided pass, from the sampling options of the request.
+    ///
+    /// A request that sets neither a temperature nor a sampling mode decodes greedily, as a
+    /// guided pass always has, so it keeps MTP speculation: a pass with a processor or a
+    /// sampler decodes plainly. A greedy mode or a zero temperature takes the argmax and also
+    /// keeps speculation.
+    ///
+    /// - Parameters:
+    ///   - maxTokens: The token budget of the pass
+    ///   - requestedTemperature: The caller's temperature, when set
+    ///   - samplingConfiguration: The translated sampling mode
+    /// - Returns: The processor and sampler, or nil to decode greedily.
+    static func guidedSampling(
+        maxTokens: Int, requestedTemperature: Double?,
+        samplingConfiguration: MLXSamplingConfiguration?
+    ) -> GuidedSampling? {
+        guard requestedTemperature != nil || samplingConfiguration?.mode != nil else {
+            return nil
+        }
+        let parameters = makeParameters(
+            maxTokens: maxTokens, requestedTemperature: requestedTemperature,
+            samplingConfiguration: samplingConfiguration)
+        let processor = parameters.makeProcessor()
+        let sampler = parameters.temperature == 0 ? nil : parameters.makeSampler()
+        guard processor != nil || sampler != nil else { return nil }
+        return GuidedSampling(processor: processor, sampler: sampler)
     }
 
     /// The description of the error for a model that declares where its answer opens but
@@ -1523,13 +1570,15 @@ extension MLXLanguageModel.Executor {
     ///
     /// The pass takes the prompt cache of the session for the prefix its prompt shares with the
     /// ledger of that cache, and checks its own ledger in (see
-    /// ``runGuidedLoop(input:checkpointBoundaries:grammar:maxTokens:promptCache:speculation:context:onText:)``).
+    /// ``runGuidedLoop(input:checkpointBoundaries:grammar:maxTokens:promptCache:speculation:sampling:context:onText:)``).
     ///
     /// - Parameters:
     ///   - schemaJSON: The JSON schema the grammar constrains to
     ///   - prompt: The rendered prompt, and the index of it where the pass takes its checkpoint
     ///   - modelID: The model identifier the constraint caches key on
     ///   - requestedMaxTokens: The caller's token budget, when set
+    ///   - requestedTemperature: The caller's temperature, when set
+    ///   - samplingConfiguration: The translated sampling mode
     ///   - entryID: The transcript entry id for response events
     ///   - promptCache: The session's prompt-cache slot
     ///   - speculation: The MTP drafter the grammar pass speculates with, or nil
@@ -1540,6 +1589,8 @@ extension MLXLanguageModel.Executor {
         prompt: GuidedPrompt,
         modelID: String,
         requestedMaxTokens: Int?,
+        requestedTemperature: Double?,
+        samplingConfiguration: MLXSamplingConfiguration?,
         entryID: ResponseEntryID,
         promptCache: ExecutorPromptCacheSlot,
         speculation: MTPSpeculation?,
@@ -1567,6 +1618,9 @@ extension MLXLanguageModel.Executor {
             input: prompt.input, checkpointBoundaries: prompt.checkpointBoundaries,
             grammar: grammar,
             maxTokens: maxTokens, promptCache: promptCache, speculation: speculation,
+            sampling: Self.guidedSampling(
+                maxTokens: maxTokens, requestedTemperature: requestedTemperature,
+                samplingConfiguration: samplingConfiguration),
             context: context
         ) { textContinuation.yield($0) }
 

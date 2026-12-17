@@ -647,6 +647,17 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
             let presented = wrapped && vacantRows == 0 ? maxCacheSize : liveRows
             let cappedOffset = min(maxCacheSize - 1, presented)
 
+            // A narrower window measures the pinned prefix by position. Once the cache has
+            // evicted, the rows after the prefix sit `offset - cappedOffset` positions later
+            // than their row.
+            if keep > 0, actualWindowSize < maxCacheSize {
+                guard offset + n > actualWindowSize || returnArray else { return .causal }
+                let rinds = MLXArray(Int32(0) ..< Int32(cappedOffset + n))[.newAxis]
+                let keys = which(rinds .< keep, rinds, rinds + (offset - cappedOffset))
+                let queries = MLXArray(Int32(offset) ..< Int32(offset + n))[0..., .newAxis]
+                return .array((queries .>= keys) & (queries .< keys + actualWindowSize))
+            }
+
             // Decide if we need an array mask
             if cappedOffset + n > actualWindowSize || returnArray {
                 if keep > 0, actualWindowSize == maxCacheSize {
@@ -665,27 +676,33 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
             if rewindCapacity > 0 {
                 let live = wrapped && vacantRows == 0 ? storageCapacity : liveRows
                 let count = Swift.min(maxCacheSize - 1, live) + 1
-                guard count > windowSize else { return .none }
-                return .array(MLXArray.arange(count, dtype: .int32) .>= (count - windowSize))
+                let pinsNarrowerWindow = keep > 0 && windowSize < maxCacheSize
+                guard count > windowSize || (pinsNarrowerWindow && offset >= windowSize) else {
+                    return .none
+                }
+                // The write returns the window oldest first, so the new token is the last row.
+                return .array(windowMask(rows: count, newest: count - 1, windowSize: windowSize))
             }
 
             // May need a mask when window_size < max_size and cache has wrapped
             if offset >= windowSize, maxCacheSize > windowSize {
-                var currentIdx = idx
-                if currentIdx >= maxCacheSize {
-                    currentIdx = 0
-                }
-
                 let maskSize = (!wrapped && idx < maxCacheSize) ? idx + 1 : maxCacheSize
-                let mask = MLXArray.arange(maskSize, dtype: .int32) .>= Int32(maskSize - windowSize)
-
-                // Roll the mask to account for rotation
-                let rolledMask = roll(mask, shift: currentIdx + 1)
-
-                return .array(rolledMask)
+                // A full ring writes the new token just after the pinned prefix.
+                let newest = idx >= maxCacheSize ? keep : idx
+                return .array(windowMask(rows: maskSize, newest: newest, windowSize: windowSize))
             }
             return .none
         }
+    }
+
+    /// The rows a single new token sees through a window narrower than the cache. A pinned row
+    /// is as old as its position; the others count back from the new token around the ring.
+    private func windowMask(rows: Int, newest: Int, windowSize: Int) -> MLXArray {
+        let row = MLXArray(Int32(0) ..< Int32(rows))
+        let ring = Int32(Swift.max(maxCacheSize - keep, 1))
+        let age = which(
+            row .< Int32(keep), Int32(offset) - row, (Int32(newest) + ring - row) % ring)
+        return age .< Int32(windowSize)
     }
 
     /// The causal mask of a write of `n` rows after `offset` presented rows, in which each query

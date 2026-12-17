@@ -151,6 +151,9 @@ public struct ResolvedModelConfiguration: Sendable {
     /// - ``ModelConfiguration/excludedComponents``
     public var excludedComponents: Set<ModelComponent>
 
+    /// Storage for supported frozen, lookup-only embedding tables.
+    public var embeddingStorage: EmbeddingStoragePolicy
+
     /// Creates a resolved configuration from local directories.
     ///
     /// - Parameters:
@@ -169,6 +172,7 @@ public struct ResolvedModelConfiguration: Sendable {
     ///   - generationConfig: the sampling defaults of the checkpoint.
     ///   - weightFileSelection: how to choose the weight files.
     ///   - excludedComponents: components to load the model without.
+    ///   - embeddingStorage: storage for supported frozen, lookup-only embedding tables.
     public init(
         modelDirectory: URL,
         tokenizerDirectory: URL,
@@ -183,7 +187,8 @@ public struct ResolvedModelConfiguration: Sendable {
         messageGenerator: (any MessageGenerator)? = nil,
         generationConfig: GenerationConfigFile? = nil,
         weightFileSelection: WeightFileSelection = .automatic,
-        excludedComponents: Set<ModelComponent> = []
+        excludedComponents: Set<ModelComponent> = [],
+        embeddingStorage: EmbeddingStoragePolicy = .automatic
     ) {
         self.modelDirectory = modelDirectory
         self.tokenizerDirectory = tokenizerDirectory
@@ -200,6 +205,7 @@ public struct ResolvedModelConfiguration: Sendable {
         self.generationConfig = generationConfig
         self.weightFileSelection = weightFileSelection
         self.excludedComponents = excludedComponents
+        self.embeddingStorage = embeddingStorage
     }
 }
 

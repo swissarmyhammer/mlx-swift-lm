@@ -2240,7 +2240,11 @@ private final class Qwen35Vision: Module {
 
 /// The Qwen 3.5 vision-language model: the Qwen3-VL vision tower and a
 /// hybrid language model of gated delta nets and full attention.
-public class Qwen35: Module, VLMModel {
+public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
+    public var inputOnlyEmbeddings: [Embedding] {
+        languageModel.lmHead == nil ? [] : [languageModel.model.embedTokens]
+    }
+
     @ModuleInfo(key: "vision_tower") private var visionModel: Qwen3VLVision.VisionModel?
     @ModuleInfo(key: "language_model") var languageModel: Qwen35Language.LanguageModel
 
@@ -2396,7 +2400,8 @@ public class Qwen35: Module, VLMModel {
             let vision = try vision()
             let typedPixels = concatenated(pixelParts).asType(vision.patchEmbed.proj.weight.dtype)
             pixelValues = typedPixels
-            let inputIds = input.text.tokens
+            let tokens = input.text.tokens
+            let inputIds = tokens.ndim == 1 ? tokens[.newAxis, 0...] : tokens
             let textEmbeds = languageModel.model.embedTokens(inputIds)
             let (visionHidden, _) = vision(typedPixels, gridTHW: frames)
             let visionFeatures = visionHidden.asType(textEmbeds.dtype)

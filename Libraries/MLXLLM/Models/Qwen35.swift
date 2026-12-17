@@ -1252,7 +1252,11 @@ public class Qwen35TextModelInner: Module {
     }
 }
 
-public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
+public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider,
+    InputOnlyEmbeddingsProviding
+{
+    public var inputOnlyEmbeddings: [Embedding] { lmHead == nil ? [] : [model.embedTokens] }
+
     public let vocabularySize: Int
     /// The key and value heads of each layer: after ``shardLayers(group:hooks:)``, the share of
     /// this process.
@@ -1554,7 +1558,9 @@ extension Qwen35TextModel: TensorParallelShardable {
 
 // MARK: - Top-level Model
 
-public class Qwen35Model: Module, LLMModel, KVCacheDimensionProvider {
+public class Qwen35Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEmbeddingsProviding {
+    public var inputOnlyEmbeddings: [Embedding] { languageModel.inputOnlyEmbeddings }
+
     public let vocabularySize: Int
     /// The key and value heads of each layer: after ``shardLayers(group:hooks:)``, the share of
     /// this process.

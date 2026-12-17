@@ -149,7 +149,8 @@ public class LlamaModelInner: Module {
 }
 
 /// Model for Llama and Mistral model types.
-public class LlamaModel: Module, LLMModel, KVCacheDimensionProvider {
+public class LlamaModel: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEmbeddingsProviding {
+    public var inputOnlyEmbeddings: [Embedding] { lmHead == nil ? [] : [model.embedTokens] }
 
     public let vocabularySize: Int
     public let kvHeads: [Int]
@@ -180,6 +181,14 @@ public class LlamaModel: Module, LLMModel, KVCacheDimensionProvider {
         } else {
             return model.embedTokens.asLinear(out)
         }
+    }
+
+    public func nextTokenLogits(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput {
+        .init(
+            logits: nextTokenVocabularyProjection(
+                model(input.tokens, cache: cache), head: lmHead, embedding: model.embedTokens))
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {

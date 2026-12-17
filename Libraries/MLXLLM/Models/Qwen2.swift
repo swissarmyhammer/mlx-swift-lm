@@ -164,7 +164,9 @@ public class Qwen2ModelInner: Module {
     }
 }
 
-public class Qwen2Model: Module, LLMModel, KVCacheDimensionProvider {
+public class Qwen2Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEmbeddingsProviding {
+    public var inputOnlyEmbeddings: [Embedding] { lmHead == nil ? [] : [model.embedTokens] }
+
     public let vocabularySize: Int
     public let kvHeads: [Int]
     public var kvCacheStart: KVCacheStart {
@@ -195,6 +197,14 @@ public class Qwen2Model: Module, LLMModel, KVCacheDimensionProvider {
             out = model.embedTokens.asLinear(out)
         }
         return out
+    }
+
+    public func nextTokenLogits(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput {
+        .init(
+            logits: nextTokenVocabularyProjection(
+                model(input.tokens, cache: cache), head: lmHead, embedding: model.embedTokens))
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {

@@ -11,6 +11,12 @@ public let compiledSiluProduct: @Sendable (MLXArray, MLXArray) -> MLXArray = com
     MLXNN.silu(gate) * up
 }
 
+public let compiledGeluApproximateProduct: @Sendable (MLXArray, MLXArray) -> MLXArray = compile(
+    shapeless: true
+) { gate, up in
+    MLXNN.geluApproximate(gate) * up
+}
+
 /// Combines expert outputs weighted by routing coefficients, summing across experts per token: `(outputs * weights).sum(axis: -2)`, where `weights` has been expanded to broadcast against `outputs`' trailing feature axis.
 public let weightedExpertSum: @Sendable (MLXArray, MLXArray) -> MLXArray = compile(
     shapeless: true
@@ -237,18 +243,25 @@ open class SwitchGLU: Module {
     ///     projection before multiplying elementwise by the up projection. When
     ///     `nil` (the default), the compiled `silu(gate) * up` product
     ///     (``compiledSiluProduct``) is used instead.
+    ///   - activationProduct: optional compiled `activation(gate) * up` kernel, for example
+    ///     ``compiledGeluApproximateProduct``. It replaces the separate activation and product;
+    ///     `activation` then names the same activation for the paths that apply it alone.
     ///   - bias: whether the per-expert projections carry a bias term.
     public init(
         inputDims: Int,
         hiddenDims: Int,
         numExperts: Int,
         activation: ((MLXArray) -> MLXArray)? = nil,
+        activationProduct: (@Sendable (MLXArray, MLXArray) -> MLXArray)? = nil,
         bias: Bool = false
     ) {
         self.inputDims = inputDims
         self.hiddenDims = hiddenDims
         self.numExperts = numExperts
-        if let activation {
+        if let activationProduct {
+            self.activation = activation ?? MLXNN.silu
+            self.activationProduct = activationProduct
+        } else if let activation {
             self.activation = activation
             self.activationProduct = nil
         } else {
@@ -311,7 +324,8 @@ open class SwitchGLU: Module {
         _ x: MLXArray, _ indices: MLXArray, weights: MLXArray
     ) -> Bool {
         let projections = [gateProj, upProj, downProj]
-        return inputDims.isMultiple(of: weightedExpertUnsortWidthMultiple)
+        return Device.defaultDevice().deviceType == .gpu
+            && inputDims.isMultiple(of: weightedExpertUnsortWidthMultiple)
             && x.ndim == 2
             && x.dim(1) == inputDims
             && x.dtype == .bfloat16
@@ -413,6 +427,9 @@ open class FusedGateUpSwitchGLU: Module {
     ///     product. The closure receives the split halves as `(gate, up)`,
     ///     matching the `activationProduct` convention above. Takes precedence
     ///     over `activation` if both are supplied.
+    ///   - activationProduct: optional compiled `activation(gate) * up` kernel, for example
+    ///     ``compiledGeluApproximateProduct``. It replaces the separate activation and product;
+    ///     `activation` then names the same activation for the paths that apply it alone.
     ///   - bias: whether the per-expert projections carry a bias term.
     public init(
         inputDims: Int,
@@ -420,12 +437,17 @@ open class FusedGateUpSwitchGLU: Module {
         numExperts: Int,
         activation: ((MLXArray) -> MLXArray)? = nil,
         twoArgActivation: ((MLXArray, MLXArray) -> MLXArray)? = nil,
+        activationProduct: (@Sendable (MLXArray, MLXArray) -> MLXArray)? = nil,
         bias: Bool = false
     ) {
         self.inputDims = inputDims
         self.hiddenDims = hiddenDims
         self.numExperts = numExperts
-        if let twoArgActivation {
+        if let activationProduct, twoArgActivation == nil {
+            self.activation = activation ?? MLXNN.silu
+            self.activationProduct = activationProduct
+            self.twoArgActivation = nil
+        } else if let twoArgActivation {
             self.activation = { $0 }
             self.activationProduct = nil
             self.twoArgActivation = twoArgActivation
