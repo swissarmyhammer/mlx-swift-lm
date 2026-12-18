@@ -139,6 +139,12 @@ public final class MistralLarge5MTPDraftModel: Module, ResumableMTPDrafterModel,
     /// `maximumNativeTargetCacheRewind` holds and the bonus token.
     public let maximumBlockSize: Int? = GatedDeltaDecodeKernel.mostTokens
 
+    /// One draft for each round. On an M5 Max (oQ4e, 256 tokens), a verify costs approximately
+    /// 2 ms more for each token it adds: the routed experts of each token are new weights to
+    /// read, and the quantized projections slow down from 4 rows. Block 2 gave 105-107 tok/s,
+    /// and blocks 3 to 5 gave 96-110 tok/s, with more spread between runs.
+    public var preferredBlockSize: Int? { 2 }
+
     /// The drafter owns a private cache and reads the target hidden rows only.
     public let requiresSharedTargetKV = false
 
