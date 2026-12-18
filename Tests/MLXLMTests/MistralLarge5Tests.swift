@@ -1,0 +1,237 @@
+// Copyright © 2026 Apple Inc.
+
+import Foundation
+import MLX
+import MLXNN
+import Testing
+
+@testable import MLXLLM
+@testable import MLXLMCommon
+
+/// A tiny `mistral_large5` model in float32: every block kind (GDP with a dense FFN, GDP alone,
+/// attention with a MoE, GDP with a MoE), and an indexer top-k of 4, so that a prompt of more
+/// than 4 tokens takes the sparse attention path.
+enum MistralLarge5TinyFixture {
+    static let json = """
+        {
+          "model_type": "mistral_large5",
+          "text_config": {
+            "vocab_size": 64, "hidden_size": 64, "num_attention_heads": 2,
+            "num_key_value_heads": 1, "head_dim": 32, "v_head_dim": 32,
+            "intermediate_size": 96, "rms_norm_eps": 1e-5, "tie_word_embeddings": false,
+            "hybrid_layer_pattern": "M-M*EME",
+            "activation_tanh_clamp_scale": 16.0, "num_residual_streams": 3,
+            "wide_residual_max_forget": 0.1,
+            "linear_num_key_heads": 2, "linear_num_value_heads": 2,
+            "linear_key_head_dim": 32, "linear_value_head_dim": 16,
+            "linear_conv_kernel_dim": 4, "linear_num_householder": 3,
+            "n_routed_experts": 8, "num_experts_per_tok": 2, "moe_intermediate_size": 32,
+            "moe_latent_size": 16, "n_shared_experts": 1, "routed_scaling_factor": 3.16,
+            "use_load_balancing_bias": true, "router_bias_space": "score",
+            "scoring_func": "sigmoid", "norm_topk_prob": true,
+            "index_topk": 4, "index_n_heads": 2, "index_head_dim": 16,
+            "indexer_norm_eps": 1e-6, "unemb_logits_in_fp32": true,
+            "mtp_config": {
+              "n_layers": 1, "depth": 3, "norm_strategy": "megatron", "is_moe": true,
+              "shortcut_moe": true,
+              "dsa": {"topk": 4, "n_heads": 2, "head_dim": 16, "norm_eps": 1e-6}
+            }
+          }
+        }
+        """
+
+    static func configuration() throws -> MistralLarge5Configuration {
+        try JSONDecoder().decode(MistralLarge5Configuration.self, from: Data(json.utf8))
+    }
+
+    /// A model with seeded random weights; the router biases and the wide-residual logits are
+    /// random too, so that no stream weight is the 0.5 of a zero logit.
+    static func model() throws -> MistralLarge5Model {
+        MLXRandom.seed(7)
+        let model = MistralLarge5Model(try configuration())
+        var updates: [(String, MLXArray)] = []
+        for (key, value) in model.parameters().flattened()
+        where key.hasSuffix("_logit") || key.hasSuffix("router_biases") {
+            updates.append((key, MLXRandom.normal(value.shape) * 0.5))
+        }
+        model.update(parameters: ModuleParameters.unflattened(updates))
+        eval(model)
+        return model
+    }
+}
+
+private func maxDifference(_ a: MLXArray, _ b: MLXArray) -> Float {
+    abs(a.asType(.float32) - b.asType(.float32)).max().item(Float.self)
+}
+
+@Suite("mistral_large5", .serialized)
+struct MistralLarge5Tests {
+    @Test("The hybrid layer pattern splits into the mixer and the FFN of each block")
+    func layerPattern() throws {
+        let (mixers, ffns) = try MistralLarge5LayerPattern.parse("M-M*EME")
+        #expect(mixers == [.linearAttention, .linearAttention, .fullAttention, .linearAttention])
+        #expect(ffns == [.dense, .none, .moe, .moe])
+        #expect(throws: MistralLarge5ConfigurationError.self) {
+            try MistralLarge5LayerPattern.parse("M-E")
+        }
+    }
+
+    @Test("The NemoChonk layer pattern gives 40 blocks with an indexer at each attention block")
+    func nemoChonkPattern() throws {
+        let pattern = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
+        let json = #"{"text_config": {"hybrid_layer_pattern": "\#(pattern)"}}"#
+        let text = try JSONDecoder().decode(
+            MistralLarge5Configuration.self, from: Data(json.utf8)
+        ).textConfig
+        #expect(text.hiddenLayers == 40)
+        #expect(text.mixers.filter { $0 == .fullAttention }.count == 8)
+        #expect(text.feedForwards.filter { $0 == .none }.count == 8)
+        #expect(
+            (0 ..< 40).filter { text.hasIndexer(layer: $0) }
+                == [3, 7, 12, 17, 22, 27, 32, 36])
+        #expect(text.indexTopK == 2048)
+    }
+
+    @Test("The GDP kernel matches the ops recurrence", arguments: [false, true])
+    func gdpKernelMatchesReference(masked: Bool) {
+        MLXRandom.seed(3)
+        let (b, t, h, dk, dv, m) = (2, 5, 3, 64, 16, 3)
+        let q = MLXRandom.normal([b, t, h, dk])
+        let k = MLXRandom.normal([b, t, h, m, dk])
+        let v = MLXRandom.normal([b, t, h, m, dv])
+        let g = MLXRandom.uniform(low: 0.5, high: 1.0, [b, t, h])
+        let beta = MLXRandom.uniform(low: 0, high: 1, [b, t, h, m])
+        let state = MLXRandom.normal([b, h, dv, dk]) * 0.1
+        let mask: MLXArray? =
+            masked
+            ? MLXArray([true, true, false, true, true, false, true, true, true, true])
+                .reshaped(b, t) : nil
+        for keepsAll in [false, true] {
+            let (y, s) = MistralLarge5GDPRecurrence.callAsFunction(
+                q: q, k: k, v: v, g: g, beta: beta, state: state, mask: mask,
+                keepsAllStates: keepsAll)
+            let (yRef, sRef) = MistralLarge5GDPRecurrence.reference(
+                q: q, k: k, v: v, g: g, beta: beta, state: state, mask: mask,
+                keepsAllStates: keepsAll)
+            #expect(maxDifference(y, yRef) < 1e-4, "output, all states \(keepsAll)")
+            #expect(maxDifference(s, sRef) < 1e-4, "state, all states \(keepsAll)")
+        }
+    }
+
+    @Test("A prefill and a token-by-token decode give the same logits, over the sparse path")
+    func prefillMatchesDecode() throws {
+        let model = try MistralLarge5TinyFixture.model()
+        let tokens: [Int32] = [1, 7, 3, 9, 2, 11, 5, 13, 4, 8]
+        let full = model(MLXArray(tokens)[.newAxis], cache: try model.newCache(parameters: nil))
+
+        let cache = try model.newCache(parameters: nil)
+        var stepped: [MLXArray] = []
+        // Two tokens on the dense path (no more keys than the top-k of 4), then a chunk of
+        // four past the top-k, then one token at a time. The full prefill takes the sparse
+        // path for every row, thus its first rows must mask the keys after them.
+        stepped.append(model(MLXArray(Array(tokens[..<2]))[.newAxis], cache: cache))
+        stepped.append(model(MLXArray(Array(tokens[2 ..< 6]))[.newAxis], cache: cache))
+        for token in tokens[6...] {
+            stepped.append(model(MLXArray([token])[.newAxis], cache: cache))
+        }
+        let incremental = concatenated(stepped, axis: 1)
+        #expect(full.shape == [1, tokens.count, 64])
+        #expect(maxDifference(full, incremental) < 1e-3)
+    }
+
+    @Test("A verify rewound by each count of rejected drafts holds the cache of the kept tokens")
+    func rewoundVerifyMatchesKeptTokens() throws {
+        let model = try MistralLarge5TinyFixture.model()
+        let prompt: [Int32] = [1, 7, 3, 9, 2, 11]
+        let verify: [Int32] = [4, 8, 6, 10]
+
+        func verifiedCache(_ tokens: ArraySlice<Int32>) throws -> [KVCache] {
+            let cache = try model.newCache(parameters: nil)
+            eval(model(MLXArray(prompt)[.newAxis], cache: cache))
+            var state = LMOutput.State()
+            state[mtpEmitFlagKey] = true
+            state[mtpVerifyKeepsSnapshotsKey] = true
+            let output = model(
+                LMInput.Text(tokens: MLXArray(Array(tokens))[.newAxis]), cache: cache,
+                state: state)
+            eval(output.logits)
+            #expect(output.state?[mtpLastHiddenStatesKey]?.shape == [1, tokens.count, 64])
+            return cache
+        }
+
+        #expect(model.maximumNativeTargetCacheRewind == GatedDeltaDecodeKernel.mostRewoundTokens)
+        for rollback in 1 ..< verify.count {
+            let rewound = try verifiedCache(verify[...])
+            #expect(rewindSpeculativePromptCache(rewound, numTokens: rollback) == rollback)
+            let kept = try verifiedCache(verify.dropLast(rollback))
+            #expect(rewound.map(\.offset) == kept.map(\.offset), "rollback \(rollback)")
+            for (layer, (got, expected)) in zip(rewound, kept).enumerated() {
+                try #require(got.state.count == expected.state.count, "layer \(layer)")
+                for (a, b) in zip(got.state, expected.state) {
+                    #expect(maxDifference(a, b) < 1e-5, "rollback \(rollback) layer \(layer)")
+                }
+            }
+            // The next token after the rewind gives the logits of the run of the kept tokens.
+            let next = MLXArray([Int32(12)])[.newAxis]
+            #expect(
+                maxDifference(model(next, cache: rewound), model(next, cache: kept)) < 1e-4)
+        }
+    }
+
+    @Test("Each GDP block keeps a MambaCache and each attention block a CacheList")
+    func cacheKinds() throws {
+        let model = try MistralLarge5TinyFixture.model()
+        let cache = try model.newCache(parameters: nil)
+        #expect(cache.count == 4)
+        #expect(cache[0] is MambaCache && cache[1] is MambaCache && cache[3] is MambaCache)
+        #expect(cache[2] is CacheList)
+    }
+
+    @Test("The text model drops the MTP head and the vision encoder, and strips the prefix")
+    func textCheckpointNames() throws {
+        let model = try MistralLarge5TinyFixture.model()
+        let weights = [
+            "language_model.model.norm.weight": MLXArray.ones([64]),
+            "language_model.lm_head.weight": MLXArray.ones([64, 64]),
+            "language_model.mtp.norm.weight": MLXArray.ones([64]),
+            "vision_tower.patch_conv.weight": MLXArray.ones([1]),
+            "multi_modal_projector.norm.weight": MLXArray.ones([1]),
+        ]
+        let sanitized = try model.sanitize(weights: weights)
+        #expect(Set(sanitized.keys) == ["model.norm.weight", "lm_head.weight"])
+        #expect(
+            model.excludedCheckpointNamespaces.contains("language_model.mtp")
+                && model.excludedCheckpointNamespaces.contains("vision_tower"))
+    }
+
+    @Test("The MTP drafter keeps only the MTP tensors, in its mtp namespace, and drafts")
+    func drafter() throws {
+        let configuration = try MistralLarge5TinyFixture.configuration()
+        let drafter = MistralLarge5MTPDraftModel(configuration)
+        let sanitized = try drafter.sanitize(weights: [
+            "language_model.mtp.norm.weight": MLXArray.ones([64]),
+            "language_model.model.norm.weight": MLXArray.ones([64]),
+        ])
+        #expect(Set(sanitized.keys) == ["mtp.norm.weight"])
+        let keys = Set(drafter.parameters().flattened().map(\.0))
+        #expect(keys.contains("mtp.eagle_linear.weight"))
+        #expect(keys.contains("mtp.layers.0.self_attn.indexer.wq_b.weight"))
+        #expect(keys.contains("mtp.layers.0.mlp.shortcut_norm.weight"))
+        #expect(!keys.contains("mtp.layers.0.mlp.shortcut_wide_residual.read_logit"))
+
+        let target = try MistralLarge5TinyFixture.model()
+        try drafter.validateCompatibility(with: target)
+        var state = drafter.makeState(parameters: nil)
+        let tokens = MLXArray([Int32(3), 5, 7, 9, 11, 13])[.newAxis]
+        let hidden = MLXRandom.normal([1, 6, 64])
+        #expect(
+            drafter.appendDrafterState(
+                target: target, tokens: tokens, targetHidden: hidden, positionDeltas: nil,
+                state: &state, sampler: ArgMaxSampler()))
+        let drafts = drafter.draftBlock(
+            target: target, lastToken: MLXArray([Int32(2)]), lastHidden: hidden[0..., (-1)...],
+            sharedKV: [:], positionDeltas: nil, queryOffset: 6, blockSize: 4, state: &state,
+            sampler: ArgMaxSampler())
+        #expect(drafts.size == 3)
+    }
+}

@@ -43,6 +43,7 @@ enum HybridRecurrentModelFixture: String, CaseIterable, Sendable {
     case prismHadamardQwen35VL
     case inkling2
     case qwen4Exp
+    case mistralLarge5
 
     /// The seed of the initializer weights of each tiny model.
     private static let weightSeed: UInt64 = 43
@@ -155,6 +156,12 @@ enum HybridRecurrentModelFixture: String, CaseIterable, Sendable {
             // PLE, each with an `ArraysCache` of four slots, and full-attention layers 1 and 3,
             // each with a `CacheList` of the attention and the indexer cache.
             return Qwen4ExpModel(try Qwen4ExpTinyFixture.configuration())
+        case .mistralLarge5:
+            // The tiny mistral_large5 model of `MistralLarge5Tests`: GDP blocks 0, 1 and 3, each
+            // with a `MambaCache`, and attention block 2 with a `CacheList` of the attention and
+            // the indexer key cache. Its indexer top-k of 4 sends the prompt through sparse
+            // attention.
+            return MistralLarge5Model(try MistralLarge5TinyFixture.configuration())
         }
     }
 

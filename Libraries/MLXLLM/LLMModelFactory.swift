@@ -123,6 +123,7 @@ public enum LLMTypeRegistry {
         "jamba": create(JambaConfiguration.self, JambaModel.init),
         "mamba2": create(Mamba2Configuration.self, Mamba2Model.init),
         "mistral3": create(Mistral3TextConfiguration.self, Mistral3TextModel.init),
+        "mistral_large5": create(MistralLarge5Configuration.self, MistralLarge5Model.init),
         // Ministral3 (e.g. Devstral-2-123B) shares the Mistral3 text architecture:
         // Mistral3Text.swift is the port of mlx-lm's ministral3.py.
         "ministral3": create(Mistral3TextConfiguration.self, Mistral3TextModel.init),
@@ -656,6 +657,14 @@ public class LLMRegistry: AbstractModelRegistry, @unchecked Sendable {
         defaultPrompt: "Why is the sky blue?"
     )
 
+    /// NemoChonk-Nano-95B-A7B-Preview (`mistral_large5`), oQ4e (routed experts in MXFP4), with
+    /// its MTP head. The text model loads; the Pixtral vision encoder of the checkpoint does
+    /// not. Register ``MistralLarge5MTPRegistration`` to draft with the MTP head.
+    static public let nemoChonk_nano_95B_A7B_oQ4e_mtp = ModelConfiguration(
+        id: "mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp",
+        defaultPrompt: "Why is the sky blue?"
+    )
+
     private static func all() -> [ModelConfiguration] {
         [
             bonsai2_27B_ternary_2bit,
@@ -734,6 +743,7 @@ public class LLMRegistry: AbstractModelRegistry, @unchecked Sendable {
             gpt_oss_20b_MXFP4_Q8,
             jamba_3b_4bit,
             nemotron_labs_diffusion_3b_4bit,
+            nemoChonk_nano_95B_A7B_oQ4e_mtp,
             flint_oQ8e,
             qwen4_35B_A3B_4bit,
             qwen4_35B_A3B_oQ3e_mtp,
