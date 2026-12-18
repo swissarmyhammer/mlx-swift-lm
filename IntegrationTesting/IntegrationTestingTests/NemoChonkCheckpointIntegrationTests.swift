@@ -163,6 +163,100 @@ extension ModelLoadingSuite.NemoChonkCheckpointIntegrationTests {
         #expect(info.passthroughReason == nil)
     }
 
+    @Test("The chat conventions are [THINK] reasoning and the Mistral tool-call format")
+    func chatConventions() async throws {
+        let context = try await loadContext()
+        let reasoning = try #require(context.configuration.reasoningConfig)
+        #expect(reasoning.startDelimiter == "[THINK]")
+        #expect(reasoning.endDelimiter == "[/THINK]")
+        #expect(context.configuration.toolCallFormat == .mistral)
+    }
+
+    @Test(
+        "A generation routes the [THINK] block to reasoning and keeps it out of the answer",
+        arguments: [nil, "low"] as [String?])
+    func reasoningLeavesTheAnswer(effort: String?) async throws {
+        let context = try await loadContext()
+        var additionalContext: [String: any Sendable] = [:]
+        if let effort { additionalContext["reasoning_effort"] = effort }
+        let input = try await context.processor.prepare(
+            input: UserInput(
+                chat: [.user("What is the capital of France? Answer in one word.")],
+                additionalContext: additionalContext))
+        var answer = ""
+        var reasoning = ""
+        for await event in try generate(
+            input: input,
+            parameters: GenerateParameters(maxTokens: nemoChonkMTPMaxTokens, temperature: 0),
+            context: context)
+        {
+            switch event {
+            case .chunk(let text): answer += text
+            case .reasoning(let text): reasoning += text
+            default: break
+            }
+        }
+        print(
+            "NemoChonk effort \(effort ?? "default"): reasoning \(reasoning.debugDescription), "
+                + "answer \(answer.debugDescription)")
+        #expect(!answer.contains("[THINK]") && !answer.contains("[/THINK]"))
+        #expect(!reasoning.contains("[THINK]") && !reasoning.contains("[/THINK]"))
+        #expect(answer.contains("Paris"))
+    }
+
+    @Test(
+        "A tool call after a [THINK] block, closed or not, parses through the real tokenizer",
+        arguments: ["[/THINK]", ""])
+    func toolCallAfterReasoning(close: String) async throws {
+        let context = try await loadContext()
+        let reasoningConfig = try #require(context.configuration.reasoningConfig)
+        let format = context.configuration.toolCallFormat ?? .json
+        let tools: [[String: any Sendable]] = [
+            [
+                "type": "function",
+                "function": [
+                    "name": "get_weather",
+                    "description": "The weather of a city.",
+                    "parameters": [
+                        "type": "object",
+                        "properties": ["city": ["type": "string"]],
+                        "required": ["city"],
+                    ] as [String: any Sendable],
+                ] as [String: any Sendable],
+            ]
+        ]
+        let output =
+            "[THINK]The user wants the weather in Paris. I will call the tool.\(close)"
+            + "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}"
+        let tokens = context.tokenizer.encode(text: output, addSpecialTokens: false)
+        #expect(tokens.contains(34) && tokens.contains(9))
+        #expect(tokens.contains(35) == !close.isEmpty)
+
+        var handler = TextToolTokenLoopHandler(
+            tokenizer: context.tokenizer, format: format, tools: tools,
+            reasoning: (config: reasoningConfig, primedInside: false))
+        var events: [Generation] = []
+        for token in tokens {
+            _ = handler.onToken(token, logProbabilities: nil) {
+                events.append($0)
+                return true
+            }
+        }
+        _ = handler.onGenerationEnd {
+            events.append($0)
+            return true
+        }
+
+        let answer = events.compactMap { if case .chunk(let t) = $0 { t } else { nil } }.joined()
+        let reasoning = events.compactMap { if case .reasoning(let t) = $0 { t } else { nil } }
+            .joined()
+        let calls = events.compactMap { if case .toolCall(let c) = $0 { c } else { nil } }
+        #expect(reasoning.contains("I will call the tool."))
+        #expect(answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "\(answer)")
+        #expect(calls.map(\.function.name) == ["get_weather"])
+        #expect(calls.first?.function.arguments["city"] == .string("Paris"))
+    }
+
     /// A one-word question with thinking off.
     private static let capitalQuestion = UserInput(
         chat: [.user("What is the capital of France? Answer in one word.")],

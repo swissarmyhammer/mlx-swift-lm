@@ -1342,6 +1342,31 @@ public final class MistralLarge5Model: Module, LLMModel, KVCacheDimensionProvide
     }
 }
 
+extension MistralLarge5Model {
+    /// The `[THINK]` / `[/THINK]` reasoning of the `mistral_large5` chat template.
+    public var reasoningConfig: ReasoningConfig? { .mistralLarge5 }
+}
+
+extension ReasoningConfig {
+    /// The reasoning protocol of `mistral_large5` (NemoChonk): the model opens `[THINK]` itself
+    /// after `[/INST]` and closes it with `[/THINK]`. Neither marker is a special token, so both
+    /// reach the detokenized text.
+    ///
+    /// The template has no off switch: `enable_thinking: false`, and a `reasoning_effort` of
+    /// `none` or `minimal`, all render `reasoning_effort: low`, and at `low` the model still
+    /// writes a short `[THINK]` block. Thinking is thus `alwaysOn`; a caller lowers its effort
+    /// through the `reasoning_effort` template value.
+    ///
+    /// A tool call may open before `[/THINK]`, so `[TOOL_CALLS]` also ends a reasoning span.
+    /// The template writes the `reasoning_content` of a past turn back inside `[THINK]` and
+    /// `[/THINK]`, where the model wrote it, so the history replays the reasoning and a later
+    /// round extends the prompt cache.
+    public static let mistralLarge5 = ReasoningConfig(
+        startDelimiter: "[THINK]", endDelimiter: "[/THINK]", promptStrategy: .alwaysOn,
+        implicitEndDelimiters: ["[TOOL_CALLS]"], replaysReasoningIntoHistory: true,
+        replaysUnclosedReasoningIntoHistory: true)
+}
+
 extension MistralLarge5Model: SpeculativeCacheRewindModel {
     /// The drafts of the longest verify whose rejected tokens the model rewinds in place.
     public var maximumNativeTargetCacheRewind: Int { GatedDeltaDecodeKernel.mostRewoundTokens }
