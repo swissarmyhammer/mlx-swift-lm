@@ -1,0 +1,565 @@
+// Copyright © 2026 Apple Inc.
+//
+// The fused Metal kernels of the mistral_large5 decode step: the write and the reads of the
+// wide residual streams, and the router of the latent shortcut MoE.
+
+import Foundation
+@_spi(UpdateCount) import MLX
+import MLXLMCommon
+import MLXNN
+
+/// One Metal kernel for a write to the wide residual streams and the RMS-normalized reads that
+/// follow it.
+///
+/// As MLX operations, one write and two reads are approximately 13 small dispatches. A decode
+/// step of NemoChonk has approximately 120 reads and writes, and the cost of each small dispatch
+/// is approximately 3 µs, thus the op path takes approximately 2 ms of each decode step. The
+/// kernel gives one threadgroup to each row, thus one dispatch does the write and all the reads
+/// of a row.
+///
+/// The kernel follows the op path step by step: the write rounds the streams to their dtype, a
+/// read rounds the mix to the dtype of the streams before the norm, and the norm multiplies the
+/// weight by the normalized value rounded to the dtype, as `MLXFast.rmsNorm` does. The kernel
+/// adds the squares of the norm in another order than `MLXFast.rmsNorm`, thus the two can
+/// differ in the last float32 places of the inverse RMS.
+enum MistralLarge5StreamKernel {
+    /// The number of threads of the threadgroup of one row.
+    static let threads = 1024
+
+    /// The width of one SIMD group.
+    private static let simdWidth = 32
+
+    /// The kernel source. `HAS_WRITE` tells if the kernel writes `update` into the streams.
+    private static func source(hasWrite: Bool) -> String {
+        let load =
+            hasWrite
+            ? """
+                    float u = float(update[row * HIDDEN + i]);  // U, any float dtype
+                    for (uint j = 0; j < STREAMS; j++) {
+                        float v = float(streams[(row * STREAMS + j) * HIDDEN + i]);
+                        T rounded = T(v * retention[j] + u * write_weight[j]);
+                        streams_out[(row * STREAMS + j) * HIDDEN + i] = rounded;
+                        s[j][n] = float(rounded);
+                    }
+            """
+            : """
+                    for (uint j = 0; j < STREAMS; j++) {
+                        T value = streams[(row * STREAMS + j) * HIDDEN + i];
+                        streams_out[(row * STREAMS + j) * HIDDEN + i] = value;
+                        s[j][n] = float(value);
+                    }
+            """
+        return """
+                #pragma clang fp contract(off)
+                const uint row = threadgroup_position_in_grid.x;
+                const uint tid = thread_position_in_threadgroup.x;
+                const uint lane = thread_index_in_simdgroup;
+                const uint group = simdgroup_index_in_threadgroup;
+                threadgroup float partial[\(simdWidth)];
+                threadgroup float inverse_rms;
+
+                float s[STREAMS][PER_THREAD];
+                for (uint n = 0; n < PER_THREAD; n++) {
+                    const uint i = tid + n * THREADS;
+                    if (i < HIDDEN) {
+            \(load)
+                    }
+                }
+
+                for (uint r = 0; r < READS; r++) {
+                    float mix[PER_THREAD];
+                    float squares = 0.0f;
+                    for (uint n = 0; n < PER_THREAD; n++) {
+                        const uint i = tid + n * THREADS;
+                        mix[n] = 0.0f;
+                        if (i < HIDDEN) {
+                            float m = 0.0f;
+                            for (uint j = 0; j < STREAMS; j++) {
+                                float product = s[j][n] * read_factor[r * STREAMS + j];
+                                m = m + product;
+                            }
+                            mix[n] = float(T(m));
+                            squares += mix[n] * mix[n];
+                        }
+                    }
+                    squares = simd_sum(squares);
+                    if (lane == 0) {
+                        partial[group] = squares;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (group == 0) {
+                        float total = lane < THREADS / \(simdWidth) ? partial[lane] : 0.0f;
+                        total = simd_sum(total);
+                        if (lane == 0) {
+                            inverse_rms = metal::precise::rsqrt(total / HIDDEN + eps[0]);
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    const float inv = inverse_rms;
+                    for (uint n = 0; n < PER_THREAD; n++) {
+                        const uint i = tid + n * THREADS;
+                        if (i < HIDDEN) {
+                            reads[(r * ROWS + row) * HIDDEN + i] =
+                                norm_weight[r * HIDDEN + i] * T(mix[n] * inv);
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            """
+    }
+
+    private static let writeKernel = MLXFast.metalKernel(
+        name: "mistral_large5_stream_write_read",
+        inputNames: [
+            "streams", "update", "retention", "write_weight", "read_factor", "norm_weight", "eps",
+        ],
+        outputNames: ["streams_out", "reads"], source: source(hasWrite: true))
+
+    private static let readKernel = MLXFast.metalKernel(
+        name: "mistral_large5_stream_read",
+        inputNames: ["streams", "read_factor", "norm_weight", "eps"],
+        outputNames: ["streams_out", "reads"], source: source(hasWrite: false))
+
+    /// The precomputed factors of one write.
+    struct Write {
+        /// `1 - maxForget * sigmoid(-retentionLogit)`, float32, `[streams]`.
+        let retention: MLXArray
+        /// `2 sigmoid(writeLogit)`, float32, `[streams]`.
+        let weight: MLXArray
+    }
+
+    /// The precomputed factors of a group of reads of the same streams.
+    struct Reads {
+        /// `sigmoid(readLogit)` rounded to the stream dtype, float32, `[reads, streams]`.
+        let factors: MLXArray
+        /// The RMSNorm weights, `[reads, hidden]`.
+        let normWeights: MLXArray
+        /// The RMSNorm epsilon, float32, `[1]`.
+        let eps: MLXArray
+        /// The number of reads.
+        let count: Int
+    }
+
+    /// The read group of `readers`, each with the RMSNorm of its read, for streams of `dtype`.
+    static func reads(
+        _ readers: [(MistralLarge5WideResidualReadout, RMSNorm)], dtype: DType
+    ) -> Reads {
+        Reads(
+            factors: stacked(readers.map { $0.0.readFactors(dtype) }),
+            normWeights: stacked(readers.map { $0.1.weight.asType(dtype) }),
+            eps: MLXArray([readers[0].1.eps]), count: readers.count)
+    }
+
+    /// Tells if the kernel can run on `streams`: a GPU stream and a hidden size that the
+    /// threadgroup covers in a few values for each thread.
+    static func canRun(_ streams: MLXArray) -> Bool {
+        Device.defaultDevice().deviceType == .gpu && streams.dim(-1) <= threads * 8
+    }
+
+    /// Writes `update` into `streams` (when `write` is not `nil`) and reads the result.
+    ///
+    /// - Parameters:
+    ///   - streams: `[B, L, streams, hidden]`.
+    ///   - update: `[B, L, hidden]`, or `nil` when `write` is `nil`.
+    ///   - write: The factors of the write, or `nil` for reads only.
+    ///   - reads: The factors of the reads.
+    /// - Returns: The streams after the write, and one `[B, L, hidden]` row block for each read.
+    static func run(
+        streams: MLXArray, update: MLXArray?, write: Write?, reads: Reads
+    ) -> (MLXArray, [MLXArray]) {
+        let batch = streams.dim(0)
+        let length = streams.dim(1)
+        let streamCount = streams.dim(2)
+        let hidden = streams.dim(3)
+        let rows = batch * length
+        let template: [(String, any KernelTemplateArg)] = [
+            ("T", streams.dtype), ("HIDDEN", hidden), ("STREAMS", streamCount),
+            ("READS", reads.count), ("ROWS", rows), ("THREADS", threads),
+            ("PER_THREAD", (hidden + threads - 1) / threads),
+        ]
+        let outputShapes = [streams.shape, [reads.count, batch, length, hidden]]
+        let outputDTypes = [streams.dtype, streams.dtype]
+        let outputs: [MLXArray]
+        if let write, let update {
+            outputs = writeKernel(
+                [
+                    streams, update, write.retention, write.weight,
+                    reads.factors, reads.normWeights, reads.eps,
+                ],
+                template: template + [("U", update.dtype)], grid: (rows * threads, 1, 1),
+                threadGroup: (threads, 1, 1), outputShapes: outputShapes,
+                outputDTypes: outputDTypes)
+        } else {
+            outputs = readKernel(
+                [streams, reads.factors, reads.normWeights, reads.eps],
+                template: template, grid: (rows * threads, 1, 1), threadGroup: (threads, 1, 1),
+                outputShapes: outputShapes, outputDTypes: outputDTypes)
+        }
+        return (outputs[0], (0 ..< reads.count).map { outputs[1][$0] })
+    }
+}
+
+/// One Metal kernel for the router of the latent shortcut MoE: the sigmoid scores, the top-k
+/// of the scores plus the bias, and the normalized, scaled weights of the chosen experts.
+///
+/// As MLX operations, the router after the gate projection is approximately six small
+/// dispatches (scores and keys, the partition, a slice, a gather, the normalization). The
+/// kernel is one SIMD group for each row: each lane keeps `EXPERTS / 32` keys, and each of the
+/// `K` rounds takes the largest key with a SIMD reduction.
+///
+/// The kernel computes the sigmoid as MLX does. It gives the experts in the order of their
+/// keys, highest first, and the lowest index on a tie. `argPartition` gives the same set in
+/// another order, thus the weighted sum of the expert outputs adds them in another order.
+enum MistralLarge5RouterKernel {
+    private static let simdWidth = 32
+
+    private static let source = """
+            const uint row = threadgroup_position_in_grid.x;
+            const uint lane = thread_index_in_simdgroup;
+            constexpr uint PER_LANE = EXPERTS / \(simdWidth);
+
+            float score[PER_LANE];
+            float key[PER_LANE];
+            for (uint n = 0; n < PER_LANE; n++) {
+                const uint e = lane + n * \(simdWidth);
+                float x = float(logits[row * EXPERTS + e]);
+                float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
+                score[n] = (x < 0.0f) ? y : 1.0f - y;
+                key[n] = score[n] + bias[e];
+            }
+
+            float chosen_score = 0.0f;
+            uint chosen_index = 0;
+            for (uint k = 0; k < TOP_K; k++) {
+                float best = -INFINITY;
+                uint best_index = 0xFFFFFFFF;
+                for (uint n = 0; n < PER_LANE; n++) {
+                    const uint e = lane + n * \(simdWidth);
+                    if (key[n] > best || (key[n] == best && e < best_index)) {
+                        best = key[n];
+                        best_index = e;
+                    }
+                }
+                const float top = simd_max(best);
+                const uint top_index = simd_min(best == top ? best_index : 0xFFFFFFFF);
+                if (best_index == top_index) {
+                    const uint n = top_index / \(simdWidth);
+                    for (uint m = 0; m < PER_LANE; m++) {
+                        if (m == n) {
+                            key[m] = -INFINITY;
+                        }
+                    }
+                }
+                const uint owner = top_index % \(simdWidth);
+                float owner_score = 0.0f;
+                for (uint m = 0; m < PER_LANE; m++) {
+                    if (m == top_index / \(simdWidth)) {
+                        owner_score = score[m];
+                    }
+                }
+                owner_score = simd_shuffle(owner_score, owner);
+                if (lane == k) {
+                    chosen_score = owner_score;
+                    chosen_index = top_index;
+                }
+            }
+
+            float total = simd_sum(lane < TOP_K ? chosen_score : 0.0f);
+            if (lane < TOP_K) {
+                indices[row * TOP_K + lane] = chosen_index;
+                weights[row * TOP_K + lane] =
+                    NORMALIZE ? chosen_score / metal::max(total, 1e-20f) * scale[0]
+                              : chosen_score * scale[0];
+            }
+        """
+
+    private static let kernel = MLXFast.metalKernel(
+        name: "mistral_large5_router", inputNames: ["logits", "bias", "scale"],
+        outputNames: ["indices", "weights"], source: source)
+
+    /// Tells if the kernel can pick `k` of `experts`: on a GPU stream, with the experts in
+    /// whole SIMD widths and at most one pick for each lane.
+    static func canRun(experts: Int, k: Int) -> Bool {
+        Device.defaultDevice().deviceType == .gpu && experts % simdWidth == 0
+            && k <= simdWidth && k >= 1
+    }
+
+    /// The experts and their weights for each row of `logits`.
+    ///
+    /// - Parameters:
+    ///   - logits: The gate logits, `[..., experts]`.
+    ///   - bias: The selection bias in score space, `[experts]`.
+    ///   - k: The number of experts of each row.
+    ///   - normalizes: Normalize the weights to sum to one before the scale.
+    ///   - scale: The routed scaling factor, float32 `[1]`.
+    /// - Returns: The expert indices (`uint32`) and their float32 weights, `[..., k]` each.
+    static func run(
+        logits: MLXArray, bias: MLXArray, k: Int, normalizes: Bool, scale: MLXArray
+    ) -> (MLXArray, MLXArray) {
+        let experts = logits.dim(-1)
+        let rows = logits.size / experts
+        let shape = Array(logits.shape.dropLast()) + [k]
+        let outputs = kernel(
+            [logits, bias.asType(.float32), scale],
+            template: [
+                ("EXPERTS", experts), ("TOP_K", k), ("NORMALIZE", normalizes),
+            ],
+            grid: (rows * simdWidth, 1, 1), threadGroup: (simdWidth, 1, 1),
+            outputShapes: [shape, shape], outputDTypes: [.uint32, .float32])
+        return (outputs[0], outputs[1])
+    }
+}
+
+/// Two Metal kernels for the routed experts of the latent shortcut MoE when their weights are
+/// MXFP4 with groups of 32: the gathered `w1` with the clamped squared ReLU, then the gathered
+/// `w2` with the weighted sum over the chosen experts.
+///
+/// The MLX MXFP4 matrix-vector kernel decodes each 4-bit value through an fp4 type conversion,
+/// and each lane reads 8 contiguous bytes. On an M5 Max it reads the experts of NemoChonk at
+/// approximately 310 GB/s, where the affine 4-bit kernel reads the same shapes at approximately
+/// 430 GB/s. These kernels read one 32-bit word (8 values) for each lane, so that the lanes of
+/// a SIMD group read 128 contiguous bytes. Each value becomes a half from its bits:
+/// `sign << 15 | code << 9` is the e2m1 value times 2^-14, and the factor 2^14 joins the scale
+/// of the group.
+///
+/// The kernels round where the op path rounds: the `w1` output to the activation dtype, each
+/// step of the activation, each expert output, the weight of each expert and its product. They
+/// add the products of a dot product in another order than MLX, thus their answer can differ
+/// from the op path by one unit of the last place of the activation dtype.
+enum MistralLarge5ExpertKernel {
+    private static let simdWidth = 32
+    /// The output rows of one SIMD group of the `w1` kernel.
+    private static let rowsPerSIMDGroup = 4
+    /// The output rows of one threadgroup of the `w2` kernel. Few rows give more threadgroups
+    /// for the 768 output rows of a decode step of NemoChonk.
+    private static let downRows = 2
+    /// The SIMD groups of one threadgroup of the `w1` kernel.
+    private static let upGroups = 8
+    /// The most routes (rows times chosen experts) the kernels take. Larger blocks go to the
+    /// sorted MLX gather, which reads each expert once for all its rows.
+    static let mostRoutes = 64
+
+    /// The dot products of `ROWS` weight rows with one input row. `IN_WORDS` is the words of a
+    /// weight row; the input row is `x_row`, the first weight row `w_row`, its scales `s_row`.
+    private static let dotProducts = """
+            float acc[ROWS];
+            for (uint r = 0; r < ROWS; r++) {
+                acc[r] = 0.0f;
+            }
+            for (uint i = 0; i < IN_WORDS / 32; i++) {
+                const uint word = lane + 32 * i;
+                float xv[8];
+                for (uint k = 0; k < 8; k++) {
+                    xv[k] = float(x_row[8 * word + k]);
+                }
+                for (uint r = 0; r < ROWS; r++) {
+                    const uint w = w_row[r * IN_WORDS + word];
+                    const uchar s = s_row[r * (IN_WORDS / 4) + word / 4];
+                    float dot = 0.0f;
+                    for (uint k = 0; k < 4; k++) {
+                        // Values k and k + 4 of the word, one in each half of a half2.
+                        const uint n = (w >> (4 * k)) & 0x000F000Fu;
+                        const half2 h = as_type<half2>(
+                            ((n & 0x00080008u) << 12) | ((n & 0x00070007u) << 9));
+                        dot += xv[k] * float(h.x) + xv[k + 4] * float(h.y);
+                    }
+                    const float scale = as_type<float>(uint(s) << 23) * 16384.0f;
+                    acc[r] += dot * scale;
+                }
+            }
+            for (uint r = 0; r < ROWS; r++) {
+                acc[r] = simd_sum(acc[r]);
+            }
+        """
+
+    private static let upSource = """
+            const uint lane = thread_index_in_simdgroup;
+            const uint group =
+                threadgroup_position_in_grid.x * GROUPS + simdgroup_index_in_threadgroup;
+            const uint row_blocks = OUT_ROWS / ROWS;
+            const uint route = group / row_blocks;
+            const uint first_row = (group % row_blocks) * ROWS;
+            const uint expert = indices[route];
+            const device T* x_row = x + (route / TOP_K) * (IN_WORDS * 8);
+            const device uint* w_row = weight + (expert * OUT_ROWS + first_row) * IN_WORDS;
+            const device uchar* s_row = scales + (expert * OUT_ROWS + first_row) * (IN_WORDS / 4);
+        \(dotProducts)
+            if (lane == 0) {
+                for (uint r = 0; r < ROWS; r++) {
+                    const T projected = T(acc[r]);
+                    const T clamped =
+                        T(clamp_scale[0] * metal::precise::tanh(float(projected) / clamp_scale[0]));
+                    const T relu = clamped > T(0) ? clamped : T(0);
+                    hidden[route * OUT_ROWS + first_row + r] = relu * relu;
+                }
+            }
+        """
+
+    /// One threadgroup for each block of `ROWS` output rows of a token, with one SIMD group for
+    /// each chosen expert. The SIMD groups read their experts at the same time, and the first
+    /// SIMD group adds the weighted outputs in the order of the experts.
+    private static let downSource = """
+            const uint lane = thread_index_in_simdgroup;
+            const uint e = simdgroup_index_in_threadgroup;
+            const uint row_blocks = OUT_ROWS / ROWS;
+            const uint token = threadgroup_position_in_grid.x / row_blocks;
+            const uint first_row = (threadgroup_position_in_grid.x % row_blocks) * ROWS;
+            threadgroup float weighted[TOP_K * ROWS];
+
+            const uint route = token * TOP_K + e;
+            const uint expert = indices[route];
+            const device T* x_row = hidden + route * (IN_WORDS * 8);
+            const device uint* w_row = weight + (expert * OUT_ROWS + first_row) * IN_WORDS;
+            const device uchar* s_row = scales + (expert * OUT_ROWS + first_row) * (IN_WORDS / 4);
+        \(dotProducts)
+            if (lane == 0) {
+                const T route_weight = T(weights[route]);
+                for (uint r = 0; r < ROWS; r++) {
+                    weighted[e * ROWS + r] = float(T(acc[r]) * route_weight);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (e == 0 && lane < ROWS) {
+                float total = 0.0f;
+                for (uint j = 0; j < TOP_K; j++) {
+                    total += weighted[j * ROWS + lane];
+                }
+                out[token * OUT_ROWS + first_row + lane] = T(total);
+            }
+        """
+
+    private static let upKernel = MLXFast.metalKernel(
+        name: "mistral_large5_experts_up",
+        inputNames: ["x", "indices", "weight", "scales", "clamp_scale"],
+        outputNames: ["hidden"], source: upSource)
+
+    private static let downKernel = MLXFast.metalKernel(
+        name: "mistral_large5_experts_down",
+        inputNames: ["hidden", "indices", "weights", "weight", "scales"],
+        outputNames: ["out"], source: downSource)
+
+    /// The packed weights of one MXFP4 switch projection.
+    struct Projection {
+        /// `[experts, outputs, inputs / 8]`, uint32.
+        let weight: MLXArray
+        /// `[experts, outputs, inputs / 32]`, uint8.
+        let scales: MLXArray
+        var inputs: Int { weight.dim(2) * 8 }
+        var outputs: Int { weight.dim(1) }
+
+        /// The packed weights of `layer`, or `nil` when it is not an MXFP4 projection with
+        /// groups of 32 in the shapes the kernels take.
+        init?(_ layer: SwitchLinear) {
+            guard let layer = layer as? QuantizedSwitchLinear, layer.mode == .mxfp4,
+                layer.groupSize == 32, layer.bits == 4, layer.expertBias == nil
+            else { return nil }
+            let weight = layer.packedWeight
+            let scales = layer.packedScales
+            guard weight.dtype == .uint32, scales.dtype == .uint8, weight.ndim == 3 else {
+                return nil
+            }
+            self.weight = weight
+            self.scales = scales
+            // Whole words for each lane, and whole threadgroups of output rows.
+            guard inputs % (simdWidth * 8) == 0,
+                outputs % (rowsPerSIMDGroup * upGroups) == 0
+            else {
+                return nil
+            }
+        }
+    }
+
+    /// Tells if the kernels take `routes` routes of `k` experts each, of rows of `dtype`. The
+    /// `w2` kernel gives one SIMD group to each chosen expert, thus at most 32.
+    static func canRun(routes: Int, k: Int, dtype: DType) -> Bool {
+        Device.defaultDevice().deviceType == .gpu && routes <= mostRoutes && k <= simdWidth
+            && (dtype == .bfloat16 || dtype == .float16)
+    }
+
+    /// The weighted sum of the outputs of the chosen experts of each row of `x`.
+    ///
+    /// - Parameters:
+    ///   - x: The expert inputs, `[..., inputs]`.
+    ///   - indices: The chosen experts, `[..., k]`.
+    ///   - weights: The weights of the chosen experts, `[..., k]`.
+    ///   - up: The `w1` projection.
+    ///   - down: The `w2` projection.
+    ///   - clampScale: The clamp of the activation, float32 `[1]`.
+    /// - Returns: `[..., inputs]` in the dtype of `x`.
+    static func run(
+        x: MLXArray, indices: MLXArray, weights: MLXArray, up: Projection, down: Projection,
+        clampScale: MLXArray
+    ) -> MLXArray {
+        let hidden = activatedHidden(x: x, indices: indices, up: up, clampScale: clampScale)
+        return weightedSum(
+            hidden: hidden, indices: indices, weights: weights, down: down,
+            shape: Array(x.shape.dropLast()) + [down.outputs])
+    }
+
+    /// The activated `w1` output of each route, `[routes, hidden]`.
+    static func activatedHidden(
+        x: MLXArray, indices: MLXArray, up: Projection, clampScale: MLXArray
+    ) -> MLXArray {
+        let k = indices.dim(-1)
+        let routes = indices.size
+        let rows = routes / k
+        let hiddenDims = up.outputs
+        return upKernel(
+            [
+                x.reshaped(rows, up.inputs), indices.reshaped(-1).asType(.uint32), up.weight,
+                up.scales, clampScale,
+            ],
+            template: [
+                ("T", x.dtype), ("IN_WORDS", up.inputs / 8), ("OUT_ROWS", hiddenDims),
+                ("ROWS", rowsPerSIMDGroup), ("GROUPS", upGroups), ("TOP_K", k),
+            ],
+            grid: (routes * hiddenDims / rowsPerSIMDGroup * simdWidth, 1, 1),
+            threadGroup: (simdWidth * upGroups, 1, 1),
+            outputShapes: [[routes, hiddenDims]], outputDTypes: [x.dtype])[0]
+    }
+
+    /// The weighted sum over the chosen experts of the `w2` output of each route.
+    static func weightedSum(
+        hidden: MLXArray, indices: MLXArray, weights: MLXArray, down: Projection, shape: [Int]
+    ) -> MLXArray {
+        let k = indices.dim(-1)
+        let rows = indices.size / k
+        return downKernel(
+            [
+                hidden, indices.reshaped(-1).asType(.uint32), weights.reshaped(-1).asType(.float32),
+                down.weight, down.scales,
+            ],
+            template: [
+                ("T", hidden.dtype), ("IN_WORDS", down.inputs / 8), ("OUT_ROWS", down.outputs),
+                ("ROWS", downRows), ("TOP_K", k),
+            ],
+            grid: (rows * down.outputs / downRows * simdWidth * k, 1, 1),
+            threadGroup: (simdWidth * k, 1, 1),
+            outputShapes: [[rows, down.outputs]], outputDTypes: [hidden.dtype]
+        )[0].reshaped(shape)
+    }
+}
+
+/// A value made from some arrays, kept until one of them changes.
+///
+/// A module update either replaces an array (a new object) or gives it new contents (the same
+/// object, a higher ``MLXArray/updateCount``), thus the key is the identity and the update
+/// count of each source.
+struct MistralLarge5DerivedValue<Value> {
+    private var key: [ObjectIdentifier: Int] = [:]
+    private var dtype: DType?
+    private var value: Value?
+
+    /// The kept value when `sources` and `dtype` are those it was made from, else a new value
+    /// from `make`, which this call keeps.
+    mutating func value(
+        sources: [MLXArray], dtype: DType? = nil, make: () -> Value
+    ) -> Value {
+        let current = Dictionary(
+            sources.map { (ObjectIdentifier($0), $0.updateCount) }, uniquingKeysWith: { a, _ in a })
+        if let value, current == key, self.dtype == dtype { return value }
+        let made = make()
+        (key, self.dtype, value) = (current, dtype, made)
+        return made
+    }
+}

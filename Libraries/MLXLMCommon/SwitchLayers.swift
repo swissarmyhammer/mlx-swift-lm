@@ -673,3 +673,14 @@ open class QuantizedSwitchLinear: SwitchLinear, Quantized {
         return applyBias(result, bias: self.bias, indices: indices)
     }
 }
+
+extension QuantizedSwitchLinear {
+    /// The packed weight, `[experts, outputs, packed inputs]`, for a kernel that reads it.
+    public var packedWeight: MLXArray { weight }
+    /// The scales, `[experts, outputs, groups]`.
+    public var packedScales: MLXArray { scales }
+    /// The affine biases of the groups, or `nil` for a mode without them.
+    public var packedBiases: MLXArray? { biases }
+    /// The bias of each expert output, or `nil`.
+    public var expertBias: MLXArray? { bias }
+}

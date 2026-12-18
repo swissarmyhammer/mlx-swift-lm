@@ -310,9 +310,13 @@ public final class MistralLarge5MTPDraftModel: Module, ResumableMTPDrafterModel,
         return target
     }
 
-    /// The projection of the predictor's rows to logits: the target's LM head.
+    /// The projection of the predictor's rows to logits: the target's LM head, over the rows in
+    /// their own dtype (see ``MistralLarge5Model/logits(of:inputPrecision:)``). The logits are
+    /// float32, as the target's are.
     private func head(of target: MistralLarge5Model) -> MTPVocabularyHead {
-        MTPVocabularyHead { hidden in target.logits(of: hidden) }
+        MTPVocabularyHead { hidden in
+            target.logits(of: hidden, inputPrecision: false).asType(.float32)
+        }
     }
 
     /// The predictor of this drafter over the embedding and the LM head of `target`.

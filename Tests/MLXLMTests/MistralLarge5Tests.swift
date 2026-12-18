@@ -118,6 +118,147 @@ struct MistralLarge5Tests {
         }
     }
 
+    @Test("The stream kernel path of the trunk gives the logits of the op path")
+    func streamKernelMatchesTheOps() throws {
+        let model = try MistralLarge5TinyFixture.model()
+        let tokens = MLXArray([Int32(1), 7, 3, 9, 2, 11])[.newAxis]
+        model.model.usesStreamKernel = true
+        let fused = model(tokens, cache: try model.newCache(parameters: nil))
+        model.model.usesStreamKernel = false
+        let ops = model(tokens, cache: try model.newCache(parameters: nil))
+        model.model.usesStreamKernel = true
+        // float32: the kernel and `MLXFast.rmsNorm` add the squares in another order.
+        #expect(maxDifference(fused, ops) < 1e-4)
+
+        // The kernel keeps its factors; an update of the logits after the first call must
+        // reach it.
+        var updates: [(String, MLXArray)] = []
+        for (key, value) in model.parameters().flattened() where key.hasSuffix("_logit") {
+            updates.append((key, value + 0.7))
+        }
+        model.update(parameters: ModuleParameters.unflattened(updates))
+        let fusedAfter = model(tokens, cache: try model.newCache(parameters: nil))
+        model.model.usesStreamKernel = false
+        let opsAfter = model(tokens, cache: try model.newCache(parameters: nil))
+        model.model.usesStreamKernel = true
+        #expect(maxDifference(fusedAfter, opsAfter) < 1e-4)
+        #expect(maxDifference(fusedAfter, fused) > 1e-3)
+    }
+
+    @Test(
+        "The MXFP4 expert kernels give the weighted expert sum of the op path",
+        arguments: [1, 2, 4])
+    func expertKernelsMatchTheOps(rows: Int) throws {
+        MLXRandom.seed(UInt64(17 + rows))
+        let experts = 64
+        let k = 10
+        let inputs = 256
+        let hidden = 512
+        let mlp = MistralLarge5SwitchMLP(
+            inputDims: inputs, hiddenDims: hidden, expertCount: experts, clampScale: 16)
+        mlp.update(
+            parameters: ModuleParameters.unflattened([
+                ("w1.weight", MLXRandom.normal([experts, hidden, inputs]) * 0.2),
+                ("w2.weight", MLXRandom.normal([experts, inputs, hidden]) * 0.05),
+            ]))
+        mlp.update(
+            modules: ModuleChildren.unflattened([
+                ("w1", QuantizedSwitchLinear(mlp.w1, groupSize: 32, bits: 4, mode: .mxfp4)),
+                ("w2", QuantizedSwitchLinear(mlp.w2, groupSize: 32, bits: 4, mode: .mxfp4)),
+            ]))
+        let (up, down) = try #require(mlp.expertKernelProjections)
+
+        let x = MLXRandom.normal([1, rows, inputs]).asType(.bfloat16)
+        let indices = argSort(MLXRandom.uniform(0 ..< 1, [1, rows, experts]), axis: -1)[
+            .ellipsis, ..<k
+        ].asType(.uint32)
+        let weights = softmax(MLXRandom.normal([1, rows, k]), axis: -1) * 3.16
+
+        let kernel = MistralLarge5ExpertKernel.run(
+            x: x, indices: indices, weights: weights, up: up, down: down,
+            clampScale: MLXArray([Float(16)]))
+        let ops = (mlp(x, indices) * expandedDimensions(weights, axis: -1).asType(x.dtype))
+            .sum(axis: -2)
+
+        #expect(kernel.shape == [1, rows, inputs])
+        #expect(kernel.dtype == .bfloat16)
+        // One unit of the last bfloat16 place, from the order of the adds of the dot products.
+        let scale = abs(ops.asType(.float32)).max().item(Float.self)
+        #expect(maxDifference(kernel, ops) <= scale * 1.6e-2)
+    }
+
+    @Test(
+        "The stream kernel writes and reads as the ops do, in each float dtype",
+        arguments: [DType.float32, .bfloat16, .float16])
+    func streamKernelMatchesTheOpsInEachDType(_ dtype: DType) throws {
+        MLXRandom.seed(11)
+        let hidden = 3072
+        let streams = MLXRandom.normal([2, 3, 3, hidden]).asType(dtype)
+        let update = MLXRandom.normal([2, 3, hidden]).asType(dtype)
+        let writer = MistralLarge5WideResidual(streamCount: 3, maxForget: 0.1)
+        writer.update(
+            parameters: ModuleParameters.unflattened([
+                ("read_logit", MLXRandom.normal([3])),
+                ("write_logit", MLXRandom.normal([3])),
+                ("retention_logit", MLXRandom.normal([3])),
+            ]))
+        let reader = MistralLarge5WideResidualReadout(streamCount: 3)
+        reader.update(
+            parameters: ModuleParameters.unflattened([("read_logit", MLXRandom.normal([3]))]))
+        let norms = (0 ..< 2).map { _ in RMSNorm(dimensions: hidden, eps: 1e-5) }
+        for norm in norms {
+            norm.update(
+                parameters: ModuleParameters.unflattened([
+                    ("weight", (1 + 0.1 * MLXRandom.normal([hidden])).asType(dtype))
+                ]))
+        }
+
+        let written = writer.write(streams, update)
+        let expected = [writer.read(written, norm: norms[0]), reader.read(written, norm: norms[1])]
+        let reads = MistralLarge5StreamKernel.reads(
+            [(writer, norms[0]), (reader, norms[1])], dtype: dtype)
+        let (kernelStreams, kernelReads) = MistralLarge5StreamKernel.run(
+            streams: streams, update: update, write: writer.writeFactors, reads: reads)
+        let (readOnlyStreams, readOnly) = MistralLarge5StreamKernel.run(
+            streams: written, update: nil, write: nil, reads: reads)
+
+        #expect(maxDifference(kernelStreams, written) == 0)
+        #expect(maxDifference(readOnlyStreams, written) == 0)
+        // The kernel adds the squares of the norm in another order than `MLXFast.rmsNorm`. In
+        // float32 this moves the last places; the rounding to a 16-bit dtype hides it (the
+        // seeded data gives the same bits).
+        let tolerance: Float = dtype == .float32 ? 1e-5 : 0
+        for (actual, wanted) in zip(kernelReads + readOnly, expected + expected) {
+            #expect(actual.dtype == dtype)
+            #expect(maxDifference(actual, wanted) <= tolerance)
+        }
+    }
+
+    @Test("The router kernel picks the experts and the weights of the op router")
+    func routerKernelMatchesTheOps() throws {
+        MLXRandom.seed(5)
+        let experts = 512
+        let k = 10
+        let logits = MLXRandom.normal([3, 2, experts]).asType(.bfloat16)
+        let bias = MLXRandom.normal([experts]) * 0.1
+        let scale: Float = 3.16
+        let (indices, weights) = MistralLarge5RouterKernel.run(
+            logits: logits, bias: bias, k: k, normalizes: true, scale: MLXArray([scale]))
+
+        let scores = sigmoid(logits.asType(.float32))
+        let keys = scores + bias
+        let expectedIndices = argSort(-keys, axis: -1)[.ellipsis, ..<k]
+        var expectedWeights = takeAlong(scores, expectedIndices, axis: -1)
+        expectedWeights = expectedWeights / expectedWeights.sum(axis: -1, keepDims: true) * scale
+
+        #expect(indices.dtype == .uint32)
+        #expect(indices.shape == [3, 2, k])
+        #expect(
+            indices.asType(.int32).asArray(Int32.self)
+                == expectedIndices.asType(.int32).asArray(Int32.self))
+        #expect(maxDifference(weights, expectedWeights) < 1e-6)
+    }
+
     @Test("A prefill and a token-by-token decode give the same logits, over the sparse path")
     func prefillMatchesDecode() throws {
         let model = try MistralLarge5TinyFixture.model()

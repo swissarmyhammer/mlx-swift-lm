@@ -129,6 +129,16 @@ class MistralLarge5WideResidualReadout: Module {
     ///   - streams: The streams, `[B, L, streams, hidden]`.
     ///   - norm: The RMSNorm of the mix.
     /// - Returns: `[B, L, hidden]` in the dtype of `streams`.
+    /// The read factors of the stream kernel, and the dtype they were rounded to.
+    private var _readFactors = MistralLarge5DerivedValue<MLXArray>()
+
+    /// `sigmoid(readLogit)` rounded to `dtype`, in float32, kept until the logits change.
+    func readFactors(_ dtype: DType) -> MLXArray {
+        _readFactors.value(sources: [readLogit], dtype: dtype) {
+            sigmoid(readLogit.asType(.float32)).asType(dtype).asType(.float32)
+        }
+    }
+
     func read(_ streams: MLXArray, norm: RMSNorm) -> MLXArray {
         MLXFast.rmsNorm(
             MistralLarge5Fused.wideReadMix(streams, readLogit), weight: norm.weight,
@@ -160,6 +170,18 @@ final class MistralLarge5WideResidual: MistralLarge5WideResidualReadout {
     ///   - streams: `[B, L, streams, hidden]`.
     ///   - update: `[B, L, hidden]`.
     /// - Returns: `[B, L, streams, hidden]` in the dtype of `streams`.
+    /// The write factors of the stream kernel, kept until the logits change.
+    private var _writeFactors = MistralLarge5DerivedValue<MistralLarge5StreamKernel.Write>()
+
+    /// The factors of a write for ``MistralLarge5StreamKernel``.
+    var writeFactors: MistralLarge5StreamKernel.Write {
+        _writeFactors.value(sources: [writeLogit, retentionLogit]) {
+            MistralLarge5StreamKernel.Write(
+                retention: 1 - maxForget * sigmoid(-retentionLogit.asType(.float32)),
+                weight: 2 * sigmoid(writeLogit.asType(.float32)))
+        }
+    }
+
     func write(_ streams: MLXArray, _ update: MLXArray) -> MLXArray {
         MistralLarge5Fused.wideWrite([
             streams, update, writeLogit, retentionLogit, MLXArray(maxForget),
@@ -192,9 +214,34 @@ final class MistralLarge5SwitchMLP: Module {
     @ModuleInfo(key: "w1") var w1: SwitchLinear
     @ModuleInfo(key: "w2") var w2: SwitchLinear
     let clampScale: Float
+    /// `clampScale` as a float32 `[1]` array for ``MistralLarge5ExpertKernel``.
+    let _clampScaleArray: MLXArray
+    /// The packed projections of ``MistralLarge5ExpertKernel``, kept until the weights change.
+    /// The value is `nil` when the projections are not MXFP4 in the kernel's shapes.
+    private var _expertKernelProjections = MistralLarge5DerivedValue<
+        (MistralLarge5ExpertKernel.Projection, MistralLarge5ExpertKernel.Projection)?
+    >()
+
+    /// The packed `w1` and `w2` of ``MistralLarge5ExpertKernel``, or `nil` when the kernel does
+    /// not take them.
+    var expertKernelProjections:
+        (MistralLarge5ExpertKernel.Projection, MistralLarge5ExpertKernel.Projection)?
+    {
+        let sources = [w1, w2].compactMap { $0 as? QuantizedSwitchLinear }.flatMap {
+            [$0.packedWeight, $0.packedScales]
+        }
+        return _expertKernelProjections.value(sources: sources) {
+            guard let up = MistralLarge5ExpertKernel.Projection(w1),
+                let down = MistralLarge5ExpertKernel.Projection(w2),
+                up.outputs == down.inputs, down.outputs == up.inputs
+            else { return nil }
+            return (up, down)
+        }
+    }
 
     init(inputDims: Int, hiddenDims: Int, expertCount: Int, clampScale: Float) {
         self.clampScale = clampScale
+        _clampScaleArray = MLXArray([clampScale])
         _w1.wrappedValue = SwitchLinear(
             inputDims: inputDims, outputDims: hiddenDims, numExperts: expertCount, bias: false)
         _w2.wrappedValue = SwitchLinear(
@@ -243,6 +290,8 @@ final class MistralLarge5MoE: Module {
 
     let expertsPerToken: Int
     let routedScalingFactor: Float
+    /// `routedScalingFactor` as a float32 `[1]` array for the router kernel.
+    let _routedScale: MLXArray
     let sigmoidScores: Bool
     let biasOnLogits: Bool
     let normalizesWeights: Bool
@@ -256,6 +305,7 @@ final class MistralLarge5MoE: Module {
         let c = configuration
         expertsPerToken = c.expertsPerToken
         routedScalingFactor = c.routedScalingFactor
+        _routedScale = MLXArray([c.routedScalingFactor])
         sigmoidScores = c.scoringFunction == "sigmoid"
         biasOnLogits = c.routerBiasSpace == "logit"
         normalizesWeights = c.normTopKProbability
@@ -288,6 +338,13 @@ final class MistralLarge5MoE: Module {
     /// - Returns: The experts `[B, L, k]` and their weights `[B, L, k]`, float32.
     func route(_ routerInput: MLXArray) -> (MLXArray, MLXArray) {
         let logits = gate(routerInput)
+        if sigmoidScores, !biasOnLogits, let routerBiases,
+            MistralLarge5RouterKernel.canRun(experts: logits.dim(-1), k: expertsPerToken)
+        {
+            return MistralLarge5RouterKernel.run(
+                logits: logits, bias: routerBiases, k: expertsPerToken,
+                normalizes: normalizesWeights, scale: _routedScale)
+        }
         let scores: MLXArray
         let negatedKeys: MLXArray
         if sigmoidScores, !biasOnLogits, let routerBiases {
@@ -320,8 +377,18 @@ final class MistralLarge5MoE: Module {
     ///     experts read.
     func callAsFunction(_ ffnInput: MLXArray, shortcutInput: MLXArray) -> MLXArray {
         let (indices, weights) = route(shortcutInput)
-        var routed = switchMLP(routedExpertDownProj(shortcutInput), indices)
-        routed = MistralLarge5Fused.combineExperts(routed, weights)
+        let latent = routedExpertDownProj(shortcutInput)
+        var routed: MLXArray
+        if let (up, down) = switchMLP.expertKernelProjections,
+            MistralLarge5ExpertKernel.canRun(
+                routes: indices.size, k: indices.dim(-1), dtype: latent.dtype)
+        {
+            routed = MistralLarge5ExpertKernel.run(
+                x: latent, indices: indices, weights: weights, up: up, down: down,
+                clampScale: switchMLP._clampScaleArray)
+        } else {
+            routed = MistralLarge5Fused.combineExperts(switchMLP(latent, indices), weights)
+        }
         routed = routedExpertUpProj(routedExpertNorm(routed))
         return routed + sharedExperts(ffnInput)
     }
@@ -743,6 +810,94 @@ final class MistralLarge5DecoderLayer: Module {
         }
     }
 
+    /// The read groups of the stream kernel, kept until their parameters change: the reads
+    /// before the mixer, and the read before the FFN.
+    private var _streamReads = MistralLarge5DerivedValue<
+        (MistralLarge5StreamKernel.Reads, MistralLarge5StreamKernel.Reads?)
+    >()
+
+    /// The reads of the stream kernel for streams of `dtype`.
+    private func streamReads(_ dtype: DType) -> (
+        MistralLarge5StreamKernel.Reads, MistralLarge5StreamKernel.Reads?
+    ) {
+        var readers: [(MistralLarge5WideResidualReadout, RMSNorm)] = [
+            (attentionWideResidual, inputLayerNorm)
+        ]
+        if let moe = mlp as? MistralLarge5MoE, let shortcut = moe.shortcutWideResidual,
+            let norm = moe.shortcutNorm
+        {
+            readers.append((shortcut, norm))
+        }
+        let ffnReader = ffnWideResidual.flatMap { residual in
+            postAttentionLayerNorm.map { (residual as MistralLarge5WideResidualReadout, $0) }
+        }
+        let sources = (readers + (ffnReader.map { [$0] } ?? [])).flatMap {
+            [$0.0.readLogit, $0.1.weight]
+        }
+        return _streamReads.value(sources: sources, dtype: dtype) {
+            (
+                MistralLarge5StreamKernel.reads(readers, dtype: dtype),
+                ffnReader.map { MistralLarge5StreamKernel.reads([$0], dtype: dtype) }
+            )
+        }
+    }
+
+    /// The block through ``MistralLarge5StreamKernel``. The last write of the block is not
+    /// done: the block returns it, and the next kernel (of the next block or of the readout)
+    /// does it with its reads.
+    ///
+    /// - Parameters:
+    ///   - streams: The wide residual streams, `[B, L, streams, hidden]`, before `pending`.
+    ///   - pending: The write that the previous block did not do, or `nil` at the first block.
+    ///   - attentionMask: The mask of an attention mixer.
+    ///   - ssmMask: The mask of a GDP mixer, or `nil`.
+    ///   - cache: The cache of ``makeCache()``, or `nil`.
+    ///   - keepsSnapshots: The call is a verify that keeps the GDP states after each token.
+    /// - Returns: The streams, and the write that is not done.
+    func fused(
+        _ streams: MLXArray, pending: MistralLarge5PendingWrite?,
+        attentionMask: MLXFast.ScaledDotProductAttentionMaskMode, ssmMask: MLXArray?,
+        cache: KVCache?, keepsSnapshots: Bool
+    ) -> (MLXArray, MistralLarge5PendingWrite) {
+        let (beforeReads, ffnReads) = streamReads(streams.dtype)
+        let (afterWrite, inputs) = MistralLarge5StreamKernel.run(
+            streams: streams, update: pending?.update, write: pending?.residual.writeFactors,
+            reads: beforeReads)
+        let mixerOutput = mixer(
+            inputs[0], attentionMask: attentionMask, ssmMask: ssmMask, cache: cache,
+            keepsSnapshots: keepsSnapshots)
+        guard let mlp, let ffnWideResidual, let ffnReads else {
+            return (afterWrite, .init(residual: attentionWideResidual, update: mixerOutput))
+        }
+        let (afterMixer, ffnInputs) = MistralLarge5StreamKernel.run(
+            streams: afterWrite, update: mixerOutput,
+            write: attentionWideResidual.writeFactors, reads: ffnReads)
+        let ffnOutput: MLXArray
+        if let moe = mlp as? MistralLarge5MoE {
+            ffnOutput = moe(ffnInputs[0], shortcutInput: inputs[1])
+        } else if let dense = mlp as? MistralLarge5FeedForward {
+            ffnOutput = dense(ffnInputs[0])
+        } else {
+            fatalError("unexpected FFN \(type(of: mlp))")
+        }
+        return (afterMixer, .init(residual: ffnWideResidual, update: ffnOutput))
+    }
+
+    /// The mixer output of `input`.
+    private func mixer(
+        _ input: MLXArray, attentionMask: MLXFast.ScaledDotProductAttentionMaskMode,
+        ssmMask: MLXArray?, cache: KVCache?, keepsSnapshots: Bool
+    ) -> MLXArray {
+        switch selfAttn {
+        case let gdp as MistralLarge5GDPAttention:
+            gdp(input, mask: ssmMask, cache: cache as? ArraysCache, keepsSnapshots: keepsSnapshots)
+        case let attention as MistralLarge5Attention:
+            attention(input, mask: attentionMask, cache: cache)
+        default:
+            fatalError("unexpected mixer \(type(of: selfAttn))")
+        }
+    }
+
     /// - Parameters:
     ///   - streams: The wide residual streams, `[B, L, streams, hidden]`.
     ///   - attentionMask: The mask of an attention mixer.
@@ -760,17 +915,9 @@ final class MistralLarge5DecoderLayer: Module {
             moe.shortcutWideResidual!.read(streams, norm: moe.shortcutNorm!)
         }
 
-        let mixerOutput: MLXArray
-        switch selfAttn {
-        case let gdp as MistralLarge5GDPAttention:
-            mixerOutput = gdp(
-                mixerInput, mask: ssmMask, cache: cache as? ArraysCache,
-                keepsSnapshots: keepsSnapshots)
-        case let attention as MistralLarge5Attention:
-            mixerOutput = attention(mixerInput, mask: attentionMask, cache: cache)
-        default:
-            fatalError("unexpected mixer \(type(of: selfAttn))")
-        }
+        let mixerOutput = mixer(
+            mixerInput, attentionMask: attentionMask, ssmMask: ssmMask, cache: cache,
+            keepsSnapshots: keepsSnapshots)
         var streams = attentionWideResidual.write(streams, mixerOutput)
 
         if let mlp, let ffnWideResidual, let postAttentionLayerNorm {
@@ -789,6 +936,14 @@ final class MistralLarge5DecoderLayer: Module {
     }
 }
 
+/// A write to the wide residual streams that a block leaves to the next stream kernel.
+struct MistralLarge5PendingWrite {
+    /// The writer, with the factors of the write.
+    let residual: MistralLarge5WideResidual
+    /// The row block to write, `[B, L, hidden]`.
+    let update: MLXArray
+}
+
 /// The trunk: the embedding, the blocks over three wide residual streams, and the readout.
 public final class MistralLarge5ModelInner: Module {
     @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
@@ -798,6 +953,19 @@ public final class MistralLarge5ModelInner: Module {
     @ModuleInfo(key: "norm") var norm: RMSNorm
 
     let streamCount: Int
+    /// Run the blocks through ``MistralLarge5StreamKernel``. Tests turn it off to compare the
+    /// kernel with the op path.
+    var usesStreamKernel = true
+    /// The read of the readout for the stream kernel, kept until its parameters change.
+    private var _readoutReads = MistralLarge5DerivedValue<MistralLarge5StreamKernel.Reads>()
+
+    /// The read of the readout for streams of `dtype`.
+    private func readoutReads(_ dtype: DType) -> MistralLarge5StreamKernel.Reads {
+        _readoutReads.value(sources: [wideResidualReadout.readLogit, norm.weight], dtype: dtype) {
+            MistralLarge5StreamKernel.reads([(wideResidualReadout, norm)], dtype: dtype)
+        }
+    }
+
     /// The first attention block, whose cache makes the mask of every attention block.
     let firstAttentionLayer: Int?
     /// The first GDP block, whose cache makes the mask of every GDP block.
@@ -841,6 +1009,19 @@ public final class MistralLarge5ModelInner: Module {
 
         var streams = broadcast(
             h[0..., 0..., .newAxis, 0...], to: [h.dim(0), h.dim(1), streamCount, h.dim(2)])
+        if usesStreamKernel, MistralLarge5StreamKernel.canRun(streams) {
+            var pending: MistralLarge5PendingWrite?
+            for (i, layer) in layers.enumerated() {
+                (streams, pending) = layer.fused(
+                    streams, pending: pending, attentionMask: attentionMask, ssmMask: ssmMask,
+                    cache: cache?[i], keepsSnapshots: keepsSnapshots)
+            }
+            let readout = readoutReads(streams.dtype)
+            return MistralLarge5StreamKernel.run(
+                streams: streams, update: pending?.update, write: pending?.residual.writeFactors,
+                reads: readout
+            ).1[0]
+        }
         for (i, layer) in layers.enumerated() {
             streams = layer(
                 streams, attentionMask: attentionMask, ssmMask: ssmMask, cache: cache?[i],
@@ -888,8 +1069,17 @@ public final class MistralLarge5Model: Module, LLMModel, KVCacheDimensionProvide
 
     /// The logits of normalized hidden rows: the LM head over float32 rows when the
     /// configuration asks for it (`unemb_logits_in_fp32`).
-    func logits(of hidden: MLXArray) -> MLXArray {
-        let h = configuration.textConfig.logitsInFloat32 ? hidden.asType(.float32) : hidden
+    /// The logits of `hidden`, from float32 rows when the configuration asks for it.
+    ///
+    /// - Parameters:
+    ///   - hidden: The normalized hidden rows.
+    ///   - inputPrecision: `false` keeps the rows in their own dtype. The MTP drafter passes
+    ///     `false`: the target verifies each draft, so the drafter needs only the ranking, and
+    ///     the 8-bit head reads float32 rows approximately 30% slower than bfloat16 rows.
+    func logits(of hidden: MLXArray, inputPrecision: Bool = true) -> MLXArray {
+        let h =
+            inputPrecision && configuration.textConfig.logitsInFloat32
+            ? hidden.asType(.float32) : hidden
         if let lmHead { return lmHead(h) }
         return model.embedTokens.asLinear(h)
     }
