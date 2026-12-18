@@ -563,3 +563,207 @@ struct MistralLarge5DerivedValue<Value> {
         return made
     }
 }
+
+/// Two Metal kernels around the recurrence of a gated DeltaProduct layer, for blocks without a
+/// padding mask: the conv window, the depthwise conv with `silu` and the decay and update gates
+/// in one dispatch, and the gated group RMSNorm of the output in one dispatch.
+///
+/// As MLX operations they are approximately ten small dispatches for each layer, thus
+/// approximately 0.8 ms of a decode step of NemoChonk. The kernels round where the op path
+/// rounds: the conv output and each step of `silu` to the dtype of the rows, and the norm
+/// output to the dtype of the rows. They add the conv taps, the softplus and the sum of the
+/// squares in their own order, thus they can differ from the op path in the last places.
+enum MistralLarge5GDPKernel {
+    private static let simdWidth = 32
+    private static let prepareThreads = 256
+
+    private static let prepareSource = """
+            const uint c = thread_position_in_grid.x;
+            if (c < BATCH * CONV_DIM) {
+                const uint b = c / CONV_DIM;
+                const uint channel = c % CONV_DIM;
+                float taps[KERNEL];
+                for (uint j = 0; j < KERNEL; j++) {
+                    taps[j] = float(conv_weight[channel * KERNEL + j]);
+                }
+                float window_values[KERNEL - 1 + STEPS];
+                for (uint j = 0; j < KERNEL - 1; j++) {
+                    const T value = conv_state[(b * (KERNEL - 1) + j) * CONV_DIM + channel];
+                    window_values[j] = float(value);
+                    window[(b * (KERNEL - 1 + STEPS) + j) * CONV_DIM + channel] = value;
+                }
+                for (uint t = 0; t < STEPS; t++) {
+                    const T value = qkv_gate[(b * STEPS + t) * ROW_WIDTH + channel];
+                    window_values[KERNEL - 1 + t] = float(value);
+                    window[(b * (KERNEL - 1 + STEPS) + KERNEL - 1 + t) * CONV_DIM + channel] =
+                        value;
+                }
+                for (uint t = 0; t < STEPS; t++) {
+                    float sum = 0.0f;
+                    for (uint j = 0; j < KERNEL; j++) {
+                        sum += window_values[t + j] * taps[j];
+                    }
+                    const T conv = T(sum);
+                    const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(float(conv))));
+                    const T sig = T(float(conv) < 0.0f ? y : 1.0f - y);
+                    mixed[(b * STEPS + t) * CONV_DIM + channel] = conv * sig;
+                }
+            }
+            const uint gate_count = BATCH * STEPS * HEADS * (1 + HOUSEHOLDER);
+            if (c < gate_count) {
+                const uint row = c / (HEADS * (1 + HOUSEHOLDER));
+                const uint i = c % (HEADS * (1 + HOUSEHOLDER));
+                const float logit = float(decay_beta[row * (HEADS * (1 + HOUSEHOLDER)) + i]);
+                if (i < HEADS) {
+                    const float x = logit + float(dt_bias[i]);
+                    const float hi = metal::max(x, 0.0f);
+                    const float lo = metal::min(x, 0.0f);
+                    const float soft = hi + metal::precise::log(1.0f + metal::precise::exp(lo - hi));
+                    float log_decay = -metal::precise::exp(float(a_log[i])) * soft;
+                    if (HAS_BOUND) {
+                        log_decay = metal::max(log_decay, lower_bound[0]);
+                    }
+                    g[row * HEADS + i] = metal::precise::exp(log_decay);
+                } else {
+                    const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(logit)));
+                    beta[row * (HEADS * HOUSEHOLDER) + (i - HEADS)] = logit < 0.0f ? y : 1.0f - y;
+                }
+            }
+        """
+
+    private static let prepareKernel = MLXFast.metalKernel(
+        name: "mistral_large5_gdp_prepare",
+        inputNames: [
+            "qkv_gate", "conv_state", "conv_weight", "decay_beta", "a_log", "dt_bias",
+            "lower_bound",
+        ],
+        outputNames: ["window", "mixed", "g", "beta"], source: prepareSource)
+
+    /// The prepared inputs of the recurrence.
+    struct Prepared {
+        /// The conv state and the new rows, `[B, K - 1 + T, convDim]`.
+        let window: MLXArray
+        /// `silu` of the conv output, `[B, T, convDim]`.
+        let mixed: MLXArray
+        /// The decay of each head, float32 `[B, T, H]`.
+        let g: MLXArray
+        /// The update strength of each Householder step, float32 `[B, T, H, steps]`.
+        let beta: MLXArray
+    }
+
+    /// Tells if the kernels take rows of `dtype` with a conv weight of `convWeight`.
+    static func canRun(dtype: DType, convWeight: MLXArray) -> Bool {
+        Device.defaultDevice().deviceType == .gpu && (dtype == .bfloat16 || dtype == .float16)
+            && convWeight.ndim == 3 && convWeight.dim(2) == 1
+    }
+
+    /// The conv window, the conv output with `silu`, and the gates of a block.
+    ///
+    /// - Parameters:
+    ///   - qkvGate: The `wqkv_gate` output, `[B, T, convDim + outputDim]`.
+    ///   - convState: The last `K - 1` conv inputs, `[B, K - 1, convDim]`.
+    ///   - convWeight: The depthwise conv weight, `[convDim, K, 1]`.
+    ///   - decayBeta: The `w_decay_beta` output, `[B, T, H * (1 + steps)]`.
+    ///   - aLog: `A_log`, `[H]`.
+    ///   - dtBias: `dt_bias`, `[H]`.
+    ///   - lowerBound: The lower bound of the log decay, or `nil`.
+    ///   - heads: The value heads.
+    ///   - householderSteps: The Householder steps of each token.
+    static func prepare(
+        qkvGate: MLXArray, convState: MLXArray, convWeight: MLXArray, decayBeta: MLXArray,
+        aLog: MLXArray, dtBias: MLXArray, lowerBound: Float?, heads: Int, householderSteps: Int
+    ) -> Prepared {
+        let batch = qkvGate.dim(0)
+        let steps = qkvGate.dim(1)
+        let convDim = convWeight.dim(0)
+        let kernelSize = convWeight.dim(1)
+        let gateCount = batch * steps * heads * (1 + householderSteps)
+        let threads = Swift.max(batch * convDim, gateCount)
+        let dtype = qkvGate.dtype
+        let outputs = prepareKernel(
+            [
+                qkvGate, convState.asType(dtype), convWeight, decayBeta, aLog, dtBias,
+                MLXArray([lowerBound ?? 0]),
+            ],
+            template: [
+                ("T", dtype), ("BATCH", batch), ("STEPS", steps), ("CONV_DIM", convDim),
+                ("ROW_WIDTH", qkvGate.dim(2)), ("KERNEL", kernelSize), ("HEADS", heads),
+                ("HOUSEHOLDER", householderSteps), ("HAS_BOUND", lowerBound != nil),
+            ],
+            grid: ((threads + prepareThreads - 1) / prepareThreads * prepareThreads, 1, 1),
+            threadGroup: (prepareThreads, 1, 1),
+            outputShapes: [
+                [batch, kernelSize - 1 + steps, convDim], [batch, steps, convDim],
+                [batch, steps, heads], [batch, steps, heads, householderSteps],
+            ],
+            outputDTypes: [dtype, dtype, .float32, .float32])
+        return Prepared(window: outputs[0], mixed: outputs[1], g: outputs[2], beta: outputs[3])
+    }
+
+    private static let normSource = """
+            const uint lane = thread_index_in_simdgroup;
+            const uint group = threadgroup_position_in_grid.x * GROUPS + simdgroup_index_in_threadgroup;
+            const uint row = group / HEADS;
+            const uint head = group % HEADS;
+            if (row >= ROWS) {
+                return;
+            }
+            float xf[PER_LANE];
+            float squares = 0.0f;
+            for (uint n = 0; n < PER_LANE; n++) {
+                const uint i = head * GROUP_SIZE + lane + 32 * n;
+                const float gate_value = float(qkv_gate[row * ROW_WIDTH + GATE_OFFSET + i]);
+                const float e = 1.0f / (1.0f + metal::precise::exp(metal::abs(gate_value)));
+                const float silu = gate_value * (gate_value < 0.0f ? e : 1.0f - e);
+                xf[n] = float(y[row * OUT_DIM + i]) * silu;
+                squares += xf[n] * xf[n];
+            }
+            squares = simd_sum(squares);
+            const float inv = metal::precise::rsqrt(squares / GROUP_SIZE + eps[0]);
+            for (uint n = 0; n < PER_LANE; n++) {
+                const uint i = head * GROUP_SIZE + lane + 32 * n;
+                out[row * OUT_DIM + i] = T(float(xf[n] * inv) * float(weight[i]));
+            }
+        """
+
+    private static let normKernel = MLXFast.metalKernel(
+        name: "mistral_large5_gdp_norm", inputNames: ["y", "qkv_gate", "weight", "eps"],
+        outputNames: ["out"], source: normSource)
+
+    /// Tells if the norm kernel takes groups of `groupSize`.
+    static func canNorm(groupSize: Int) -> Bool {
+        groupSize % simdWidth == 0
+    }
+
+    /// The gated group RMSNorm of the recurrence output: `y * silu(gate)` in float32, the RMSNorm
+    /// of each group of `groupSize`, times `weight`, in the dtype of `qkvGate`.
+    ///
+    /// - Parameters:
+    ///   - y: The recurrence output, `[B, T, outputDim]`.
+    ///   - qkvGate: The `wqkv_gate` output; the gate is its last `outputDim` values.
+    ///   - weight: The norm weight, `[outputDim]`.
+    ///   - groupSize: The values of one group.
+    ///   - eps: The epsilon, float32 `[1]`.
+    static func norm(
+        y: MLXArray, qkvGate: MLXArray, weight: MLXArray, groupSize: Int, eps: MLXArray
+    ) -> MLXArray {
+        let outputDim = y.dim(-1)
+        let rows = y.size / outputDim
+        let heads = outputDim / groupSize
+        let groups = 4
+        let simdGroups = rows * heads
+        let threadgroups = (simdGroups + groups - 1) / groups
+        return normKernel(
+            [y, qkvGate, weight, eps],
+            template: [
+                ("T", qkvGate.dtype), ("OUT_DIM", outputDim), ("ROW_WIDTH", qkvGate.dim(-1)),
+                ("GATE_OFFSET", qkvGate.dim(-1) - outputDim), ("HEADS", heads),
+                ("GROUP_SIZE", groupSize), ("PER_LANE", groupSize / simdWidth), ("GROUPS", groups),
+                ("ROWS", rows),
+            ],
+            grid: (threadgroups * groups * simdWidth, 1, 1),
+            threadGroup: (groups * simdWidth, 1, 1),
+            outputShapes: [Array(y.shape.dropLast()) + [outputDim]],
+            outputDTypes: [qkvGate.dtype])[0]
+    }
+}

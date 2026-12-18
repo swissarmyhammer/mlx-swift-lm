@@ -147,8 +147,8 @@ struct MistralLarge5Tests {
 
     @Test(
         "The MXFP4 expert kernels give the weighted expert sum of the op path",
-        arguments: [1, 2, 4])
-    func expertKernelsMatchTheOps(rows: Int) throws {
+        arguments: [(1, false), (2, false), (4, false), (6, false), (3, true), (6, true)])
+    func expertKernelsMatchTheOps(rows: Int, sameExperts: Bool) throws {
         MLXRandom.seed(UInt64(17 + rows))
         let experts = 64
         let k = 10
@@ -169,9 +169,12 @@ struct MistralLarge5Tests {
         let (up, down) = try #require(mlp.expertKernelProjections)
 
         let x = MLXRandom.normal([1, rows, inputs]).asType(.bfloat16)
-        let indices = argSort(MLXRandom.uniform(0 ..< 1, [1, rows, experts]), axis: -1)[
-            .ellipsis, ..<k
-        ].asType(.uint32)
+        // Random choices share some experts between rows; the same choices for each row share
+        // all of them. The kernels read each expert once for all its routes.
+        let choices = MLXRandom.uniform(0 ..< 1, [1, sameExperts ? 1 : rows, experts])
+        let indices = broadcast(
+            argSort(choices, axis: -1)[.ellipsis, ..<k], to: [1, rows, k]
+        ).asType(.uint32)
         let weights = softmax(MLXRandom.normal([1, rows, k]), axis: -1) * 3.16
 
         let kernel = MistralLarge5ExpertKernel.run(
@@ -232,6 +235,51 @@ struct MistralLarge5Tests {
             #expect(actual.dtype == dtype)
             #expect(maxDifference(actual, wanted) <= tolerance)
         }
+    }
+
+    @Test("The GDP kernels give the output and the states of the op path, in bfloat16")
+    func gdpKernelsMatchTheOps() throws {
+        let json = MistralLarge5TinyFixture.json.replacingOccurrences(
+            of: "\"linear_value_head_dim\": 16", with: "\"linear_value_head_dim\": 64")
+        let configuration = try JSONDecoder().decode(
+            MistralLarge5Configuration.self, from: Data(json.utf8))
+        MLXRandom.seed(23)
+        let layer = MistralLarge5GDPAttention(configuration.textConfig)
+        var updates: [(String, MLXArray)] = []
+        for (key, value) in layer.parameters().flattened() {
+            let random = MLXRandom.normal(value.shape) * (key == "A_log" ? 0.5 : 0.2)
+            updates.append(
+                (key, random.asType(key == "A_log" || key == "dt_bias" ? .float32 : .bfloat16)))
+        }
+        layer.update(parameters: ModuleParameters.unflattened(updates))
+
+        func run(_ kernels: Bool) -> (outputs: [MLXArray], cache: MambaCache) {
+            layer.usesKernels = kernels
+            let cache = MambaCache()
+            var outputs: [MLXArray] = []
+            MLXRandom.seed(29)
+            for (steps, keeps) in [(3, false), (1, false), (3, true)] {
+                let x = (MLXRandom.normal([1, steps, 64]) * 0.5).asType(.bfloat16)
+                outputs.append(layer(x, mask: nil, cache: cache, keepsSnapshots: keeps))
+            }
+            return (outputs, cache)
+        }
+        let fused = run(true)
+        let ops = run(false)
+        layer.usesKernels = true
+
+        for (actual, wanted) in zip(fused.outputs, ops.outputs) {
+            #expect(actual.dtype == .bfloat16)
+            let scale = abs(wanted.asType(.float32)).max().item(Float.self)
+            #expect(maxDifference(actual, wanted) <= scale * 2e-2)
+        }
+        for slot in [0, 1] {
+            let actual = try #require(fused.cache[slot])
+            let wanted = try #require(ops.cache[slot])
+            let scale = abs(wanted.asType(.float32)).max().item(Float.self)
+            #expect(maxDifference(actual, wanted) <= scale * 2e-2)
+        }
+        #expect(fused.cache.offset == ops.cache.offset)
     }
 
     @Test("The router kernel picks the experts and the weights of the op router")

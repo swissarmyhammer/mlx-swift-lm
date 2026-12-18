@@ -444,6 +444,12 @@ final class MistralLarge5GDPAttention: Module {
     let convDim: Int
     let outputDim: Int
 
+    /// Run the prepare and norm kernels of ``MistralLarge5GDPKernel`` when the block has no
+    /// padding mask. Tests turn it off to compare the kernels with the op path.
+    var usesKernels = true
+    /// `rmsNormEps` of the output norm as a float32 `[1]` array.
+    let _normEps: MLXArray
+
     /// The slot of the conv state in the layer cache.
     static let convStateSlot = 0
     /// The slot of the recurrent state in the layer cache.
@@ -473,7 +479,62 @@ final class MistralLarge5GDPAttention: Module {
         _oNorm.wrappedValue = MistralLarge5GatedNorm(
             dimensions: outputDim, groupSize: valueHeadDim, eps: c.rmsNormEps)
         _oProj.wrappedValue = Linear(outputDim, c.hiddenSize, bias: false)
+        _normEps = MLXArray([c.rmsNormEps])
         super.init()
+    }
+
+    /// The mixer output through ``MistralLarge5GDPKernel``, for a block without a padding mask.
+    private func fused(
+        qkvGate: MLXArray, decayBeta: MLXArray, convState: MLXArray, cache: ArraysCache?,
+        keepsSnapshots: Bool
+    ) -> MLXArray {
+        let batch = qkvGate.dim(0)
+        let steps = qkvGate.dim(1)
+        let prepared = MistralLarge5GDPKernel.prepare(
+            qkvGate: qkvGate, convState: convState, convWeight: conv1d.weight,
+            decayBeta: decayBeta, aLog: aLog, dtBias: dtBias, lowerBound: decayLowerBound,
+            heads: valueHeads, householderSteps: householderSteps)
+        let mixed = prepared.mixed
+        let q = mixed[.ellipsis, ..<queryDim].reshaped(batch, steps, keyHeads, keyHeadDim)
+        let k = mixed[.ellipsis, queryDim ..< (queryDim + keyDim)].reshaped(
+            batch, steps, keyHeads, householderSteps, keyHeadDim)
+        let v = mixed[.ellipsis, (queryDim + keyDim)...].reshaped(
+            batch, steps, valueHeads, householderSteps, valueHeadDim)
+
+        let (output, states) = MistralLarge5GDPRecurrence.callAsFunction(
+            q: q, k: k, v: v, g: prepared.g, beta: prepared.beta,
+            state: cache?[Self.recurrentStateSlot], mask: nil, keepsAllStates: keepsSnapshots)
+
+        if let cache {
+            storeStates(
+                cache: cache, window: prepared.window, states: states, steps: steps,
+                keepsSnapshots: keepsSnapshots)
+        }
+        let normed = MistralLarge5GDPKernel.norm(
+            y: output.reshaped(batch, steps, outputDim), qkvGate: qkvGate, weight: oNorm.weight,
+            groupSize: valueHeadDim, eps: _normEps)
+        return oProj(normed)
+    }
+
+    /// Keeps the conv window and the recurrent state of a block in `cache`, with the
+    /// snapshots of a verify, and advances the cache.
+    private func storeStates(
+        cache: ArraysCache, window: MLXArray, states: MLXArray, steps: Int, keepsSnapshots: Bool
+    ) {
+        cache[Self.convStateSlot] = window[0..., steps...]
+        if keepsSnapshots {
+            cache[Self.recurrentStateSlot] = states[0..., steps - 1]
+            guard let mamba = cache as? MambaCache else {
+                preconditionFailure("a verify that keeps snapshots runs over a MambaCache")
+            }
+            mamba.saveSpeculativeSnapshots(
+                GatedDeltaDecodeKernel.Snapshots(
+                    recurrent: states[0..., ..<(steps - 1)].transposed(1, 0, 2, 3, 4),
+                    convWindow: window))
+        } else {
+            cache[Self.recurrentStateSlot] = states
+        }
+        cache.advance(steps)
     }
 
     /// The mixer output of `x` after the states in `cache`, which this call advances.
@@ -501,6 +562,14 @@ final class MistralLarge5GDPAttention: Module {
         let convState =
             cache?[Self.convStateSlot]
             ?? MLXArray.zeros([batch, convKernelSize - 1, convDim], dtype: x.dtype)
+        if mask == nil, usesKernels,
+            MistralLarge5GDPKernel.canRun(dtype: qkvGate.dtype, convWeight: conv1d.weight),
+            MistralLarge5GDPKernel.canNorm(groupSize: valueHeadDim), conv1d.bias == nil
+        {
+            return fused(
+                qkvGate: qkvGate, decayBeta: decayBeta, convState: convState, cache: cache,
+                keepsSnapshots: keepsSnapshots)
+        }
         if let mask {
             mixed = MLX.where(mask[.ellipsis, .newAxis], mixed, MLXArray(0, dtype: mixed.dtype))
         }
@@ -526,20 +595,9 @@ final class MistralLarge5GDPAttention: Module {
             state: cache?[Self.recurrentStateSlot], mask: mask, keepsAllStates: keepsSnapshots)
 
         if let cache {
-            cache[Self.convStateSlot] = convInput[0..., (steps)...]
-            if keepsSnapshots {
-                cache[Self.recurrentStateSlot] = states[0..., steps - 1]
-                guard let mamba = cache as? MambaCache else {
-                    preconditionFailure("a verify that keeps snapshots runs over a MambaCache")
-                }
-                mamba.saveSpeculativeSnapshots(
-                    GatedDeltaDecodeKernel.Snapshots(
-                        recurrent: states[0..., ..<(steps - 1)].transposed(1, 0, 2, 3, 4),
-                        convWindow: convInput))
-            } else {
-                cache[Self.recurrentStateSlot] = states
-            }
-            cache.advance(steps)
+            storeStates(
+                cache: cache, window: convInput, states: states, steps: steps,
+                keepsSnapshots: keepsSnapshots)
         }
 
         let normed = oNorm(output.reshaped(batch, steps, outputDim), gate: gate)
@@ -1069,17 +1127,25 @@ public final class MistralLarge5Model: Module, LLMModel, KVCacheDimensionProvide
 
     /// The logits of normalized hidden rows: the LM head over float32 rows when the
     /// configuration asks for it (`unemb_logits_in_fp32`).
-    /// The logits of `hidden`, from float32 rows when the configuration asks for it.
+    /// The logits of `hidden`, in float32 when the configuration asks for it
+    /// (`unemb_logits_in_fp32`).
+    ///
+    /// The reference reads the head with float32 rows. The 8-bit head reads float32 rows
+    /// approximately 40% slower than rows in their own dtype (2.4 ms against 1.7 ms of a decode
+    /// step of NemoChonk), thus the default reads the rows in their own dtype and casts the
+    /// logits.
     ///
     /// - Parameters:
     ///   - hidden: The normalized hidden rows.
-    ///   - inputPrecision: `false` keeps the rows in their own dtype. The MTP drafter passes
-    ///     `false`: the target verifies each draft, so the drafter needs only the ranking, and
-    ///     the 8-bit head reads float32 rows approximately 30% slower than bfloat16 rows.
-    func logits(of hidden: MLXArray, inputPrecision: Bool = true) -> MLXArray {
-        let h =
-            inputPrecision && configuration.textConfig.logitsInFloat32
-            ? hidden.asType(.float32) : hidden
+    ///   - inputPrecision: `true` reads the head with float32 rows, as the reference does.
+    func logits(of hidden: MLXArray, inputPrecision: Bool = false) -> MLXArray {
+        let float32 = configuration.textConfig.logitsInFloat32
+        let h = inputPrecision && float32 ? hidden.asType(.float32) : hidden
+        let logits = headLogits(h)
+        return float32 ? logits.asType(.float32) : logits
+    }
+
+    private func headLogits(_ h: MLXArray) -> MLXArray {
         if let lmHead { return lmHead(h) }
         return model.embedTokens.asLinear(h)
     }
