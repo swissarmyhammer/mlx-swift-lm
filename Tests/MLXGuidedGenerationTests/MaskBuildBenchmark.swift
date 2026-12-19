@@ -16,13 +16,14 @@ import Testing
 /// per-token cost, so this measures it directly. No model required.
 ///
 /// Two views per vocab size:
-///  - `build`: cost of `bitmaskToMLXArray` alone — the CPU work (alloc +
-///    bit-unpack loop + MLXArray host copy) that relocation would hide behind
-///    the forward pass.
-///  - `sample`: `applyMaskAndSample` with vs without a mask. Both include the
-///    argmax + `item()` device sync; the delta is the mask's marginal
-///    sample-time cost. The build is now hoisted into the loop's overlap
-///    window, so this delta excludes it (dense add only).
+///  - `build`: cost of `bitmaskToMLXArray` alone — the work on the calling
+///    thread (word copy + graph of the GPU bit expansion) that relocation
+///    hides behind the forward pass.
+///  - `sample`: `applyMaskAndSample` with a prebuilt mask, with a mask built
+///    in the same step, and without a mask. All include the argmax + `item()`
+///    device sync. `delta` is the prebuilt mask's marginal cost (dense add
+///    only); `fresh_delta` adds the build and its GPU expansion, which is the
+///    whole per-step cost of the mask.
 ///
 /// Opt-in (prints timings, asserts nothing):
 ///   GUIDED_GEN_BENCH=1 xcodebuild test -scheme mlx-swift-lm-Package \
@@ -31,8 +32,8 @@ import Testing
 @Suite(.serialized)
 struct MaskBuildBenchmark {
 
-    /// Representative model logit dimensions: Qwen-small, Llama-3, Qwen-2.5, Gemma.
-    static let vocabSizes = [32_000, 128_256, 151_936, 256_000]
+    /// Representative model logit dimensions: Qwen-small, Llama-3, Qwen-2.5, Qwen4, Gemma.
+    static let vocabSizes = [32_000, 128_256, 151_936, 248_320, 256_000]
 
     private static func makeMaskWords(vocab: Int, allowed: Int) -> [UInt32] {
         var words = [UInt32](repeating: 0, count: (vocab + 31) / 32)
@@ -79,7 +80,7 @@ struct MaskBuildBenchmark {
         let warmup = 50
         let iters = 500
 
-        print("[MASKBENCH] === bitmaskToMLXArray build cost (relocatable CPU work) ===")
+        print("[MASKBENCH] === bitmaskToMLXArray build cost (calling-thread work) ===")
         print("[MASKBENCH] vocab | build_us/call | us/200tok | us/500tok")
         for vocab in Self.vocabSizes {
             let words = Self.makeMaskWords(vocab: vocab, allowed: 256)
@@ -132,14 +133,25 @@ struct MaskBuildBenchmark {
         }
     }
 
+    /// One guided sampling step that builds its mask first, as the loop does each token.
+    private static func sampleWithFreshMask(
+        logits: MLXArray, words: UnsafeBufferPointer<UInt32>, vocab: Int
+    ) -> UInt32 {
+        let maskArray = GuidedGenerationLoop.bitmaskToMLXArray(
+            words.baseAddress!, maskBitCount: vocab, totalCount: vocab)
+        return GuidedGenerationLoop.applyMaskAndSample(logits: logits, maskArray: maskArray)
+    }
+
     @Test
     func sampleTimeCost() {
         let clock = ContinuousClock()
         let warmup = 20
         let iters = 200
 
-        print("[MASKBENCH] === applyMaskAndSample per-call (add + argmax/item; mask prebuilt) ===")
-        print("[MASKBENCH] vocab | withMask_us | nilMask_us | delta_us")
+        print("[MASKBENCH] === applyMaskAndSample per-call (add + argmax/item) ===")
+        print(
+            "[MASKBENCH] vocab | withMask_us | freshMask_us | nilMask_us | delta_us | fresh_delta_us"
+        )
         for vocab in Self.vocabSizes {
             let logits = MLXArray([Float](repeating: 0, count: vocab))[.newAxis, .newAxis, 0...]
             let words = Self.makeMaskWords(vocab: vocab, allowed: 256)
@@ -158,6 +170,17 @@ struct MaskBuildBenchmark {
             }
             let withMask = Self.microsPerCall(clock.now - start, iters: iters)
 
+            let freshMask = words.withUnsafeBufferPointer { buffer in
+                for _ in 0 ..< warmup {
+                    tok = Self.sampleWithFreshMask(logits: logits, words: buffer, vocab: vocab)
+                }
+                let freshStart = clock.now
+                for _ in 0 ..< iters {
+                    tok = Self.sampleWithFreshMask(logits: logits, words: buffer, vocab: vocab)
+                }
+                return Self.microsPerCall(clock.now - freshStart, iters: iters)
+            }
+
             for _ in 0 ..< warmup {
                 tok = GuidedGenerationLoop.applyMaskAndSample(logits: logits, maskArray: nil)
             }
@@ -168,7 +191,7 @@ struct MaskBuildBenchmark {
             let nilMask = Self.microsPerCall(clock.now - start, iters: iters)
             _ = tok
             print(
-                "[MASKBENCH][sample] \(vocab) | \(Self.f(withMask)) | \(Self.f(nilMask)) | \(Self.f(withMask - nilMask))"
+                "[MASKBENCH][sample] \(vocab) | \(Self.f(withMask)) | \(Self.f(freshMask)) | \(Self.f(nilMask)) | \(Self.f(withMask - nilMask)) | \(Self.f(freshMask - nilMask))"
             )
         }
     }

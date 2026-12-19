@@ -457,6 +457,10 @@ public enum GuidedGenerationLoop {
     /// beyond the embedding dimension), we only read `min(maskBitCount, totalCount)`
     /// bits. Positions beyond the mask are left at -inf.
     ///
+    /// The CPU copies only the packed words. The expansion to one float per
+    /// logit runs on the GPU, because a Swift loop over a 248k vocabulary costs
+    /// about 15 ms per token in a debug build.
+    ///
     /// Internal (not private) so the mask-build microbenchmark can time it in
     /// isolation.
     static func bitmaskToMLXArray(
@@ -464,15 +468,34 @@ public enum GuidedGenerationLoop {
         maskBitCount: Int,
         totalCount: Int
     ) -> MLXArray {
-        var floats = [Float](repeating: -Float.infinity, count: totalCount)
-        let readCount = min(maskBitCount, totalCount)
-        for i in 0 ..< readCount {
-            let word = maskPtr[i / bitsPerMaskWord]
-            let bit = (word >> (UInt32(i) % UInt32(bitsPerMaskWord))) & 1
-            if bit == 1 {
-                floats[i] = 0.0
-            }
+        let words = MLXArray(
+            maskWords(maskPtr, readCount: min(maskBitCount, totalCount), totalCount: totalCount))
+        let bits = (words.expandedDimensions(axis: -1) >> MLXArray(maskWordBitShifts)) & 1
+        return which(bits.flattened()[0 ..< totalCount], Float(0), -Float.infinity)
+    }
+
+    /// The shift of each token bit in a packed mask word, lowest bit first.
+    private static let maskWordBitShifts = Array(0 ..< UInt32(bitsPerMaskWord))
+
+    /// The packed words that cover `totalCount` logits, with every bit at or
+    /// past `readCount` cleared.
+    ///
+    /// - Parameters:
+    ///   - maskPtr: The packed grammar bitmask, at least `readCount` bits long.
+    ///   - readCount: The number of leading bits to keep.
+    ///   - totalCount: The number of logits the words must cover.
+    /// - Returns: `ceil(totalCount / 32)` words.
+    private static func maskWords(
+        _ maskPtr: UnsafePointer<UInt32>, readCount: Int, totalCount: Int
+    ) -> [UInt32] {
+        let fullWordCount = readCount / bitsPerMaskWord
+        let partialBitCount = readCount % bitsPerMaskWord
+        var words = Array(UnsafeBufferPointer(start: maskPtr, count: fullWordCount))
+        if partialBitCount > 0 {
+            words.append(maskPtr[fullWordCount] & ((1 << partialBitCount) - 1))
         }
-        return MLXArray(floats)
+        let coveringWordCount = (totalCount + bitsPerMaskWord - 1) / bitsPerMaskWord
+        words.append(contentsOf: repeatElement(0, count: coveringWordCount - words.count))
+        return words
     }
 }
