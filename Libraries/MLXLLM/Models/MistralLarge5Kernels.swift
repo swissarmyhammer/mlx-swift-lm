@@ -807,12 +807,17 @@ enum MistralLarge5SparseKernel {
             const uint key = threadgroup_position_in_grid.x * 64
                 + simdgroup_index_in_threadgroup * 8 + key_in_group;
             const uint b = threadgroup_position_in_grid.y;
-            const uint key_count = keys_shape[2];
+            const uint main_count = keys_shape[2];
+            const uint key_count = uint(offset[0]) + ROWS;
             const bool live = key < key_count;
             const uint dim0 = part * (D / 4);
 
             float k[D / 4];
-            const device T* k_row = keys + (size_t(b) * key_count + (live ? key : 0)) * D + dim0;
+            const uint read_key = live ? key : 0;
+            const device T* k_row = read_key < main_count
+                ? keys + (size_t(b) * main_count + read_key) * D + dim0
+                : tail_keys + (size_t(b) * tail_keys_shape[2] + (read_key - main_count)) * D
+                    + dim0;
             for (uint i = 0; i < D / 4; i++) {
                 k[i] = float(k_row[i]);
             }
@@ -838,10 +843,11 @@ enum MistralLarge5SparseKernel {
         """
 
     private static let scoreKernel = MLXFast.metalKernel(
-        name: "mistral_large5_indexer_scores", inputNames: ["q", "weights", "keys", "offset"],
+        name: "mistral_large5_indexer_scores",
+        inputNames: ["q", "weights", "keys", "tail_keys", "offset"],
         outputNames: ["scores"], source: scoreSource)
 
-    /// Whether ``scores(q:weights:keys:offset:)`` takes these arrays.
+    /// Whether ``scores(q:weights:keys:tailKeys:offset:)`` takes these arrays.
     static func canScore(q: MLXArray, keys: MLXArray) -> Bool {
         q.ndim == 4 && q.dim(1) <= mostRows && q.dim(-1) % 4 == 0 && q.dim(-1) / 4 <= 64
             && keys.ndim == 4 && keys.dim(1) == 1 && keys.dim(-1) == q.dim(-1)
@@ -855,16 +861,23 @@ enum MistralLarge5SparseKernel {
     /// - Parameters:
     ///   - q: The indexer queries, `[B, L, H, D]`.
     ///   - weights: The scaled head weights, `[B, L, H]`, float32.
-    ///   - keys: The indexer keys of the cache, `[B, 1, N, D]`.
-    ///   - offset: The position of the first query row.
-    /// - Returns: `[B, L, N]`, float32.
-    static func scores(q: MLXArray, weights: MLXArray, keys: MLXArray, offset: Int) -> MLXArray {
+    ///   - keys: The first indexer keys of the cache, `[B, 1, M, D]`.
+    ///   - tailKeys: A buffer whose first rows are the keys after `keys`, `[B, 1, C, D]`, or
+    ///     `nil` when `keys` holds every key.
+    ///   - offset: The position of the first query row. The key count is `offset + L`: the
+    ///     last query row is the last key.
+    /// - Returns: `[B, L, offset + L]`, float32.
+    static func scores(
+        q: MLXArray, weights: MLXArray, keys: MLXArray, tailKeys: MLXArray?, offset: Int
+    ) -> MLXArray {
         let batch = q.dim(0)
         let rows = q.dim(1)
-        let keyCount = keys.dim(2)
+        let keyCount = offset + rows
+        precondition(
+            keyCount <= keys.dim(2) + (tailKeys?.dim(2) ?? 0), "the scored keys are in the cache")
         let groups = (keyCount + scoreKeysPerGroup - 1) / scoreKeysPerGroup
         return scoreKernel(
-            [q, weights.asType(.float32), keys, MLXArray([Int32(offset)])],
+            [q, weights.asType(.float32), keys, tailKeys ?? keys, MLXArray([Int32(offset)])],
             template: [
                 ("T", q.dtype), ("H", q.dim(2)), ("D", q.dim(3)), ("ROWS", rows),
             ],
@@ -890,7 +903,7 @@ enum MistralLarge5SparseKernel {
             const uint b = threadgroup_position_in_grid.z;
             const uint blocks = threadgroups_per_grid.x;
             const uint dim0 = lane * (D / 32);
-            const uint key_count = keys_shape[2];
+            const uint main_count = keys_shape[2];
             const int last_visible = offset[0] + int(r);
 
             float qv[D / 32];
@@ -906,7 +919,10 @@ enum MistralLarge5SparseKernel {
                 const int idx = picks[j];
                 float score = -INFINITY;
                 if (idx >= 0 && idx <= last_visible) {
-                    const device T* k_row = keys + (size_t(b) * key_count + idx) * D + dim0;
+                    const device T* k_row = uint(idx) < main_count
+                        ? keys + (size_t(b) * main_count + idx) * D + dim0
+                        : tail_keys + (size_t(b) * tail_keys_shape[2] + (idx - main_count)) * D
+                            + dim0;
                     float dot = 0.0f;
                     for (uint i = 0; i < D / 32; i++) {
                         dot += qv[i] * float(k_row[i]);
@@ -930,8 +946,11 @@ enum MistralLarge5SparseKernel {
                     }
                     const float p = fast::exp(s[j] - block_max);
                     sum += p;
-                    const device T* v_row =
-                        values + (size_t(b) * key_count + picks[j]) * DV + vdim0;
+                    const uint idx = uint(picks[j]);
+                    const device T* v_row = idx < main_count
+                        ? values + (size_t(b) * main_count + idx) * DV + vdim0
+                        : tail_values + (size_t(b) * tail_values_shape[2] + (idx - main_count)) * DV
+                            + vdim0;
                     for (uint i = 0; i < DV / 32; i++) {
                         acc[i] += p * float(v_row[i]);
                     }
@@ -984,7 +1003,9 @@ enum MistralLarge5SparseKernel {
 
     private static let attendKernel = MLXFast.metalKernel(
         name: "mistral_large5_sparse_attend",
-        inputNames: ["queries", "keys", "values", "selected", "offset", "scale"],
+        inputNames: [
+            "queries", "keys", "values", "tail_keys", "tail_values", "selected", "offset", "scale",
+        ],
         outputNames: ["partial_out", "partial_max", "partial_sum"], source: attendSource)
 
     private static let combineKernel = MLXFast.metalKernel(
@@ -992,7 +1013,8 @@ enum MistralLarge5SparseKernel {
         inputNames: ["partial_out", "partial_max", "partial_sum"], outputNames: ["out"],
         source: combineSource)
 
-    /// Whether ``attend(queries:keys:values:selected:offset:scale:)`` takes these arrays.
+    /// Whether ``attend(queries:keys:values:tailKeys:tailValues:selected:offset:scale:)`` takes
+    /// these arrays.
     static func canAttend(
         queries: MLXArray, keys: MLXArray, values: MLXArray, selected: MLXArray
     ) -> Bool {
@@ -1013,15 +1035,18 @@ enum MistralLarge5SparseKernel {
     ///
     /// - Parameters:
     ///   - queries: `[B, L, heads, D]`.
-    ///   - keys: `[B, 1, N, D]`.
-    ///   - values: `[B, 1, N, Dv]`.
+    ///   - keys: The first keys, `[B, 1, M, D]`.
+    ///   - values: The first values, `[B, 1, M, Dv]`.
+    ///   - tailKeys: A buffer whose first rows are the keys after `keys`, `[B, 1, C, D]`, or
+    ///     `nil` when `keys` holds every key.
+    ///   - tailValues: The buffer of the values beside `tailKeys`, `[B, 1, C, Dv]`.
     ///   - selected: The key positions of each row, `[B, L, topK]`, int32.
     ///   - offset: The position of the first query row.
     ///   - scale: The scale of the scores.
     /// - Returns: `[B, L, heads, Dv]` in the dtype of `queries`.
     static func attend(
-        queries: MLXArray, keys: MLXArray, values: MLXArray, selected: MLXArray, offset: Int,
-        scale: Float
+        queries: MLXArray, keys: MLXArray, values: MLXArray, tailKeys: MLXArray? = nil,
+        tailValues: MLXArray? = nil, selected: MLXArray, offset: Int, scale: Float
     ) -> MLXArray {
         let batch = queries.dim(0)
         let rows = queries.dim(1)
@@ -1031,8 +1056,8 @@ enum MistralLarge5SparseKernel {
         let blocks = topK / keysPerBlock
         let partials = attendKernel(
             [
-                queries, keys, values, selected.asType(.int32), MLXArray([Int32(offset)]),
-                MLXArray([scale]),
+                queries, keys, values, tailKeys ?? keys, tailValues ?? values,
+                selected.asType(.int32), MLXArray([Int32(offset)]), MLXArray([scale]),
             ],
             template: [
                 ("T", queries.dtype), ("D", queries.dim(-1)), ("DV", valueDim),

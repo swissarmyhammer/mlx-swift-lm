@@ -282,16 +282,37 @@ struct MistralLarge5Tests {
         #expect(fused.cache.offset == ops.cache.offset)
     }
 
-    @Test("The indexer score kernel gives the scores of the ops", arguments: [1, 3, 8])
-    func indexerScoreKernelMatchesTheOps(rows: Int) throws {
+    /// `rows` split into the first `mainRows` and a tail buffer of `capacity` rows, whose rows
+    /// after the rest of `rows` hold random values that a kernel must not read.
+    private static func split(
+        _ rows: MLXArray, mainRows: Int, capacity: Int
+    ) -> (main: MLXArray, tail: MLXArray) {
+        let rest = rows[.ellipsis, mainRows..., 0...]
+        var shape = rows.shape
+        shape[2] = capacity - rest.dim(2)
+        let unused = (MLXRandom.normal(shape) * 100).asType(rows.dtype)
+        return (rows[.ellipsis, ..<mainRows, 0...], concatenated([rest, unused], axis: 2))
+    }
+
+    @Test(
+        "The indexer score kernel gives the scores of the ops, from one or two key buffers",
+        arguments: [1, 3, 8], [false, true])
+    func indexerScoreKernelMatchesTheOps(rows: Int, splitsKeys: Bool) throws {
         MLXRandom.seed(UInt64(rows))
         let keyCount = 3000
         let q = MLXRandom.normal([1, rows, 4, 128]).asType(.bfloat16)
         let keys = MLXRandom.normal([1, 1, keyCount, 128]).asType(.bfloat16)
         let weights = MLXRandom.normal([1, rows, 4]) * 0.05
         let offset = keyCount - rows
-        let kernel = MistralLarge5SparseKernel.scores(
-            q: q, weights: weights, keys: keys, offset: offset)
+        let kernel: MLXArray
+        if splitsKeys {
+            let parts = Self.split(keys, mainRows: keyCount - 100, capacity: 256)
+            kernel = MistralLarge5SparseKernel.scores(
+                q: q, weights: weights, keys: parts.main, tailKeys: parts.tail, offset: offset)
+        } else {
+            kernel = MistralLarge5SparseKernel.scores(
+                q: q, weights: weights, keys: keys, tailKeys: nil, offset: offset)
+        }
 
         // The op path of `MistralLarge5Indexer`.
         let dots = matmul(q.transposed(0, 2, 1, 3), keys.swappedAxes(-1, -2)).asType(.float32)
@@ -317,8 +338,11 @@ struct MistralLarge5Tests {
 
     @Test(
         "The sparse attention kernel gives the attention of the ops over the selected keys",
-        arguments: [(1, 64), (3, 64), (1, 2048), (4, 2048)])
-    func sparseAttentionKernelMatchesTheOps(rows: Int, topK: Int) throws {
+        arguments: [(1, 64), (3, 64), (1, 2048), (4, 2048)], [false, true])
+    func sparseAttentionKernelMatchesTheOps(shape: (rows: Int, topK: Int), splitsKeys: Bool)
+        throws
+    {
+        let (rows, topK) = shape
         MLXRandom.seed(UInt64(rows * topK))
         let keyCount = 5000
         let heads = 16
@@ -335,9 +359,23 @@ struct MistralLarge5Tests {
         selected = selected[.newAxis]
         let scale = Float(1) / 16
 
-        let kernel = MistralLarge5SparseKernel.attend(
-            queries: queries, keys: keys, values: values, selected: selected, offset: offset,
-            scale: scale)
+        let kernel: MLXArray
+        if splitsKeys {
+            // Picks in the main part, in the tail and at the last main row.
+            let mainRows = keyCount - 100
+            selected[0..., 0..., 3] = MLXArray(Int32(mainRows - 1))
+            selected[0..., 0..., 4] = MLXArray(Int32(mainRows))
+            let keyParts = Self.split(keys, mainRows: mainRows, capacity: 256)
+            let valueParts = Self.split(values, mainRows: mainRows, capacity: 256)
+            kernel = MistralLarge5SparseKernel.attend(
+                queries: queries, keys: keyParts.main, values: valueParts.main,
+                tailKeys: keyParts.tail, tailValues: valueParts.tail, selected: selected,
+                offset: offset, scale: scale)
+        } else {
+            kernel = MistralLarge5SparseKernel.attend(
+                queries: queries, keys: keys, values: values, selected: selected,
+                offset: offset, scale: scale)
+        }
 
         // The op path of `MistralLarge5Attention.sparseAttention`.
         let queryPositions = MLXArray.arange(offset, keyCount, dtype: .int32)[0..., .newAxis]
@@ -354,6 +392,68 @@ struct MistralLarge5Tests {
         #expect(kernel.dtype == .bfloat16)
         let scaleOfValues = abs(wanted.asType(.float32)).max().item(Float.self)
         #expect(maxDifference(kernel, wanted) <= scaleOfValues * 2e-2)
+    }
+
+    @Test("The tail KV cache holds the keys and values of a KVCacheSimple through writes and trims")
+    func tailCacheMatchesSimpleCache() throws {
+        let cache = MistralLarge5KVCache()
+        let simple = KVCacheSimple()
+        MLXRandom.seed(41)
+        func check() throws {
+            #expect(cache.offset == simple.offset)
+            let actual = try #require(cache.currentKeyValues())
+            let wanted = try #require(simple.currentKeyValues())
+            #expect(actual.keys.shape == wanted.keys.shape)
+            #expect(maxDifference(actual.keys, wanted.keys) == 0)
+            #expect(maxDifference(actual.values, wanted.values) == 0)
+        }
+        func write(_ rows: Int) throws {
+            let keys = MLXRandom.normal([1, 1, rows, 8]).asType(.bfloat16)
+            let values = MLXRandom.normal([1, 1, rows, 4]).asType(.bfloat16)
+            let parts = cache.append(keys: keys, values: values)
+            _ = simple.update(keys: keys, values: values)
+            #expect(parts.count == simple.offset)
+            let joined = parts.joined()
+            let wanted = try #require(simple.currentKeyValues())
+            #expect(maxDifference(joined.keys, wanted.keys) == 0)
+            #expect(maxDifference(joined.values, wanted.values) == 0)
+            try check()
+        }
+        // Short writes go to the tail; a long write and a full tail move rows to the main part.
+        try write(3)
+        try write(300)
+        for _ in 0 ..< 260 { try write(1) }
+        try write(4)
+        #expect(cache.trim(2) == 2)
+        #expect(simple.trim(2) == 2)
+        try check()
+        try write(8)
+        // A trim past the tail cuts the main part.
+        let tailRows = cache.offset - 300 - 3 - 256
+        #expect(cache.trim(tailRows + 5) == tailRows + 5)
+        simple.trim(tailRows + 5)
+        try check()
+        try write(1)
+
+        // A copy takes no later write of the cache it copies.
+        let copy = try #require(cache.copy() as? MistralLarge5KVCache)
+        let before = try #require(copy.currentKeyValues())
+        try write(2)
+        let after = try #require(copy.currentKeyValues())
+        #expect(copy.offset == before.keys.dim(2))
+        #expect(maxDifference(after.keys, before.keys) == 0)
+
+        // The saved state is the state of a `KVCacheSimple`, and it restores.
+        #expect(cache.metaState == simple.metaState)
+        let restored = try MistralLarge5KVCache.restore(
+            state: cache.state, metaState: cache.metaState)
+        #expect(restored.offset == cache.offset)
+        let restoredValues = try #require(restored.currentKeyValues())
+        let wanted = try #require(simple.currentKeyValues())
+        #expect(maxDifference(restoredValues.keys, wanted.keys) == 0)
+        #expect(throws: KVCacheError.self) {
+            try MistralLarge5KVCache.restore(state: [wanted.keys], metaState: [""])
+        }
     }
 
     @Test("The router kernel picks the experts and the weights of the op router")

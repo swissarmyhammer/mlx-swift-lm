@@ -652,25 +652,24 @@ final class MistralLarge5Indexer: Module {
         let batch = x.dim(0)
         let length = x.dim(1)
         let q = wqB(qInputNorm(x)).reshaped(batch, length, heads, headDim)
-        var k = kNorm(wk(x)).reshaped(batch, 1, length, headDim)
+        let newKeys = kNorm(wk(x)).reshaped(batch, 1, length, headDim)
         let weights = weightsProj(x).asType(.float32) * weightsScale
-        if let cache {
-            // The cache keeps no values: it stores the keys twice, a few hundred bytes a token.
-            (k, _) = cache.update(keys: k, values: k)
-        }
-        let keyCount = k.dim(2)
+        // The cache keeps no values: it stores the keys twice, a few hundred bytes a token.
+        let parts = MistralLarge5KVParts.appending(to: cache, keys: newKeys, values: newKeys)
+        let keyCount = parts.count
         guard topK < keyCount else { return nil }
 
         let offset = keyCount - length
         if usesKernels, length <= MistralLarge5SparseKernel.mostRows,
-            MistralLarge5SparseKernel.canScore(q: q, keys: k)
+            MistralLarge5SparseKernel.canScore(q: q, keys: parts.keys)
         {
             let scores = MistralLarge5SparseKernel.scores(
-                q: q, weights: weights, keys: k, offset: offset)
+                q: q, weights: weights, keys: parts.keys, tailKeys: parts.tailKeys,
+                offset: offset)
             return argPartition(-scores, kth: topK - 1, axis: -1)[.ellipsis, ..<topK]
                 .asType(.int32)
         }
-        let keysT = k.swappedAxes(-1, -2)
+        let keysT = parts.joined().keys.swappedAxes(-1, -2)
         // `arange` makes the positions on the GPU. An `MLXArray` of a Swift range fills them on
         // the CPU one at a time, approximately 4 ms for 80k keys in each layer and token.
         let keyPositions = MLXArray.arange(0, keyCount, dtype: .int32)[.newAxis, .newAxis, 0...]
@@ -743,8 +742,13 @@ final class MistralLarge5Attention: Module {
 
     /// The attention cache of a layer: a `CacheList` of the K/V cache and the indexer key
     /// cache when the layer has an indexer, else the K/V cache alone.
+    ///
+    /// A sparse layer keeps its keys in ``MistralLarge5KVCache``s, whose short writes do not copy
+    /// the full cache. A dense layer reads its keys as one array at each step, thus it keeps a
+    /// `KVCacheSimple`.
     func makeCache() -> KVCache {
-        indexer == nil ? KVCacheSimple() : CacheList(KVCacheSimple(), KVCacheSimple())
+        indexer == nil
+            ? KVCacheSimple() : CacheList(MistralLarge5KVCache(), MistralLarge5KVCache())
     }
 
     /// - Parameters:
@@ -760,32 +764,32 @@ final class MistralLarge5Attention: Module {
         let qkv = qkvProj(x)
         let queries = qkv[.ellipsis, ..<querySize].reshaped(batch, length, heads, headDim)
             .transposed(0, 2, 1, 3)
-        var keys = qkv[.ellipsis, querySize ..< (querySize + keySize)].reshaped(
+        let newKeys = qkv[.ellipsis, querySize ..< (querySize + keySize)].reshaped(
             batch, length, kvHeads, headDim
         ).transposed(0, 2, 1, 3)
-        var values = qkv[.ellipsis, (querySize + keySize)...].reshaped(
+        let newValues = qkv[.ellipsis, (querySize + keySize)...].reshaped(
             batch, length, kvHeads, valueHeadDim
         ).transposed(0, 2, 1, 3)
 
         let list = indexer == nil ? nil : cache as? CacheList
-        let kvCache = indexer == nil ? cache : list?[0]
-        if let kvCache {
-            (keys, values) = kvCache.update(keys: keys, values: values)
-        }
+        let parts = MistralLarge5KVParts.appending(
+            to: indexer == nil ? cache : list?[0], keys: newKeys, values: newValues)
         let selected = indexer?(x, cache: list?[1])
 
         if let selected, usesKernels, length <= MistralLarge5SparseKernel.mostRows {
             let rowQueries = qkv[.ellipsis, ..<querySize].reshaped(batch, length, heads, headDim)
             if MistralLarge5SparseKernel.canAttend(
-                queries: rowQueries, keys: keys, values: values, selected: selected)
+                queries: rowQueries, keys: parts.keys, values: parts.values, selected: selected)
             {
                 let output = MistralLarge5SparseKernel.attend(
-                    queries: rowQueries, keys: keys, values: values, selected: selected,
-                    offset: keys.dim(2) - length, scale: scale)
+                    queries: rowQueries, keys: parts.keys, values: parts.values,
+                    tailKeys: parts.tailKeys, tailValues: parts.tailValues, selected: selected,
+                    offset: parts.count - length, scale: scale)
                 return oProj(output.reshaped(batch, length, heads * valueHeadDim))
             }
         }
 
+        let (keys, values) = parts.joined()
         let output: MLXArray
         if let selected {
             output = sparseAttention(
@@ -1226,7 +1230,8 @@ public final class MistralLarge5Model: Module, LLMModel, KVCacheDimensionProvide
     }
 
     /// One cache per block: a `MambaCache` for a GDP block, a `KVCacheSimple` for an attention
-    /// block, and a `CacheList` of the K/V cache and the indexer key cache for an attention
+    /// block, and a `CacheList` of two ``MistralLarge5KVCache``s, the K/V cache and the indexer
+    /// key cache, for an attention
     /// block with an indexer.
     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
         model.layers.map { $0.makeCache() }
