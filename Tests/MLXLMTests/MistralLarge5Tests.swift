@@ -282,6 +282,80 @@ struct MistralLarge5Tests {
         #expect(fused.cache.offset == ops.cache.offset)
     }
 
+    @Test("The indexer score kernel gives the scores of the ops", arguments: [1, 3, 8])
+    func indexerScoreKernelMatchesTheOps(rows: Int) throws {
+        MLXRandom.seed(UInt64(rows))
+        let keyCount = 3000
+        let q = MLXRandom.normal([1, rows, 4, 128]).asType(.bfloat16)
+        let keys = MLXRandom.normal([1, 1, keyCount, 128]).asType(.bfloat16)
+        let weights = MLXRandom.normal([1, rows, 4]) * 0.05
+        let offset = keyCount - rows
+        let kernel = MistralLarge5SparseKernel.scores(
+            q: q, weights: weights, keys: keys, offset: offset)
+
+        // The op path of `MistralLarge5Indexer`.
+        let dots = matmul(q.transposed(0, 2, 1, 3), keys.swappedAxes(-1, -2)).asType(.float32)
+        var wanted = (maximum(dots, 0) * weights.transposed(0, 2, 1)[.ellipsis, .newAxis])
+            .sum(axis: 1)
+        let keyPositions = MLXArray.arange(0, keyCount, dtype: .int32)[.newAxis, .newAxis, 0...]
+        let queryPositions = MLXArray.arange(offset, keyCount, dtype: .int32)[
+            .newAxis, 0..., .newAxis]
+        wanted = MLX.where(keyPositions .<= queryPositions, wanted, MLXArray(-Float.infinity))
+
+        #expect(kernel.shape == [1, rows, keyCount])
+        let hidden = keyPositions .> queryPositions
+        #expect(MLX.where(hidden, kernel, MLXArray(Float(0))).max().item(Float.self) == 0)
+        #expect(
+            MLX.where(hidden, kernel, MLXArray(-Float.infinity)).max().item(Float.self)
+                == -Float.infinity)
+        // A dot that rounds to the other side of a bfloat16 step moves its term by one step.
+        let finiteKernel = MLX.where(hidden, MLXArray(Float(0)), kernel)
+        let finiteWanted = MLX.where(hidden, MLXArray(Float(0)), wanted)
+        let scale = abs(finiteWanted).max().item(Float.self)
+        #expect(abs(finiteKernel - finiteWanted).max().item(Float.self) <= scale * 1e-2)
+    }
+
+    @Test(
+        "The sparse attention kernel gives the attention of the ops over the selected keys",
+        arguments: [(1, 64), (3, 64), (1, 2048), (4, 2048)])
+    func sparseAttentionKernelMatchesTheOps(rows: Int, topK: Int) throws {
+        MLXRandom.seed(UInt64(rows * topK))
+        let keyCount = 5000
+        let heads = 16
+        let queries = MLXRandom.normal([1, rows, heads, 256]).asType(.bfloat16)
+        let keys = MLXRandom.normal([1, 1, keyCount, 256]).asType(.bfloat16)
+        let values = MLXRandom.normal([1, 1, keyCount, 256]).asType(.bfloat16)
+        let offset = keyCount - rows
+        // Distinct picks; some after the last row, which must have no weight, and one -1.
+        let order = argSort(MLXRandom.uniform(0 ..< 1, [rows, keyCount]), axis: -1)
+        var selected = order[0..., ..<topK].asType(.int32)
+        selected[0..., 0] = MLXArray(Int32(keyCount - 1))
+        selected[0..., 1] = MLXArray(Int32(-1))
+        selected[0..., 2] = MLXArray(Int32(0))
+        selected = selected[.newAxis]
+        let scale = Float(1) / 16
+
+        let kernel = MistralLarge5SparseKernel.attend(
+            queries: queries, keys: keys, values: values, selected: selected, offset: offset,
+            scale: scale)
+
+        // The op path of `MistralLarge5Attention.sparseAttention`.
+        let queryPositions = MLXArray.arange(offset, keyCount, dtype: .int32)[0..., .newAxis]
+        let valid = (selected[0] .<= queryPositions) & (selected[0] .>= 0)
+        let idx = maximum(selected[0], 0)
+        let keySel = take(keys[0, 0], idx, axis: 0).reshaped(rows, 1, topK, 256)
+        let valueSel = take(values[0, 0], idx, axis: 0).reshaped(rows, 1, topK, 256)
+        let wanted = MLXFast.scaledDotProductAttention(
+            queries: queries[0].reshaped(rows, heads, 1, 256), keys: keySel, values: valueSel,
+            scale: scale, mask: .array(valid.reshaped(rows, 1, 1, topK))
+        ).reshaped(1, rows, heads, 256)
+
+        #expect(kernel.shape == [1, rows, heads, 256])
+        #expect(kernel.dtype == .bfloat16)
+        let scaleOfValues = abs(wanted.asType(.float32)).max().item(Float.self)
+        #expect(maxDifference(kernel, wanted) <= scaleOfValues * 2e-2)
+    }
+
     @Test("The router kernel picks the experts and the weights of the op router")
     func routerKernelMatchesTheOps() throws {
         MLXRandom.seed(5)

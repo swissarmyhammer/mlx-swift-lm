@@ -625,6 +625,9 @@ final class MistralLarge5Indexer: Module {
     /// step stays small.
     static let scoredRowsPerChunk = 256
 
+    /// Whether a step of few rows scores the keys with ``MistralLarge5SparseKernel``.
+    var usesKernels = true
+
     init(hiddenSize: Int, heads: Int, headDim: Int, topK: Int, normEps: Float) {
         self.heads = heads
         self.headDim = headDim
@@ -659,6 +662,14 @@ final class MistralLarge5Indexer: Module {
         guard topK < keyCount else { return nil }
 
         let offset = keyCount - length
+        if usesKernels, length <= MistralLarge5SparseKernel.mostRows,
+            MistralLarge5SparseKernel.canScore(q: q, keys: k)
+        {
+            let scores = MistralLarge5SparseKernel.scores(
+                q: q, weights: weights, keys: k, offset: offset)
+            return argPartition(-scores, kth: topK - 1, axis: -1)[.ellipsis, ..<topK]
+                .asType(.int32)
+        }
         let keysT = k.swappedAxes(-1, -2)
         // `arange` makes the positions on the GPU. An `MLXArray` of a Swift range fills them on
         // the CPU one at a time, approximately 4 ms for 80k keys in each layer and token.
@@ -704,6 +715,9 @@ final class MistralLarge5Attention: Module {
 
     /// The query rows of one gather of the selected keys.
     static let sparseRowsPerChunk = 16
+
+    /// Whether a step of few rows attends with ``MistralLarge5SparseKernel``.
+    var usesKernels = true
 
     init(
         _ c: MistralLarge5TextConfiguration, indexerTopK: Int?, indexerHeads: Int,
@@ -759,6 +773,18 @@ final class MistralLarge5Attention: Module {
             (keys, values) = kvCache.update(keys: keys, values: values)
         }
         let selected = indexer?(x, cache: list?[1])
+
+        if let selected, usesKernels, length <= MistralLarge5SparseKernel.mostRows {
+            let rowQueries = qkv[.ellipsis, ..<querySize].reshaped(batch, length, heads, headDim)
+            if MistralLarge5SparseKernel.canAttend(
+                queries: rowQueries, keys: keys, values: values, selected: selected)
+            {
+                let output = MistralLarge5SparseKernel.attend(
+                    queries: rowQueries, keys: keys, values: values, selected: selected,
+                    offset: keys.dim(2) - length, scale: scale)
+                return oProj(output.reshaped(batch, length, heads * valueHeadDim))
+            }
+        }
 
         let output: MLXArray
         if let selected {

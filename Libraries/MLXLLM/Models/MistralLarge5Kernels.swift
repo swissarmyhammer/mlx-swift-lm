@@ -99,7 +99,7 @@ enum MistralLarge5StreamKernel {
                     for (uint n = 0; n < PER_THREAD; n++) {
                         const uint i = tid + n * THREADS;
                         if (i < HIDDEN) {
-                            reads[(r * ROWS + row) * HIDDEN + i] =
+                            reads[(r * threadgroups_per_grid.x + row) * HIDDEN + i] =
                                 norm_weight[r * HIDDEN + i] * T(mix[n] * inv);
                         }
                     }
@@ -174,7 +174,7 @@ enum MistralLarge5StreamKernel {
         let rows = batch * length
         let template: [(String, any KernelTemplateArg)] = [
             ("T", streams.dtype), ("HIDDEN", hidden), ("STREAMS", streamCount),
-            ("READS", reads.count), ("ROWS", rows), ("THREADS", threads),
+            ("READS", reads.count), ("THREADS", threads),
             ("PER_THREAD", (hidden + threads - 1) / threads),
         ]
         let outputShapes = [streams.shape, [reads.count, batch, length, hidden]]
@@ -579,37 +579,41 @@ enum MistralLarge5GDPKernel {
 
     private static let prepareSource = """
             const uint c = thread_position_in_grid.x;
-            if (c < BATCH * CONV_DIM) {
+            const uint batch_count = qkv_gate_shape[0];
+            const uint steps = qkv_gate_shape[1];
+            if (c < batch_count * CONV_DIM) {
                 const uint b = c / CONV_DIM;
                 const uint channel = c % CONV_DIM;
                 float taps[KERNEL];
                 for (uint j = 0; j < KERNEL; j++) {
                     taps[j] = float(conv_weight[channel * KERNEL + j]);
                 }
-                float window_values[KERNEL - 1 + STEPS];
+                // The last KERNEL inputs of the conv; the newest is at KERNEL - 1.
+                float recent[KERNEL];
                 for (uint j = 0; j < KERNEL - 1; j++) {
                     const T value = conv_state[(b * (KERNEL - 1) + j) * CONV_DIM + channel];
-                    window_values[j] = float(value);
-                    window[(b * (KERNEL - 1 + STEPS) + j) * CONV_DIM + channel] = value;
+                    recent[j] = float(value);
+                    window[(b * (KERNEL - 1 + steps) + j) * CONV_DIM + channel] = value;
                 }
-                for (uint t = 0; t < STEPS; t++) {
-                    const T value = qkv_gate[(b * STEPS + t) * ROW_WIDTH + channel];
-                    window_values[KERNEL - 1 + t] = float(value);
-                    window[(b * (KERNEL - 1 + STEPS) + KERNEL - 1 + t) * CONV_DIM + channel] =
+                for (uint t = 0; t < steps; t++) {
+                    const T value = qkv_gate[(b * steps + t) * ROW_WIDTH + channel];
+                    window[(b * (KERNEL - 1 + steps) + KERNEL - 1 + t) * CONV_DIM + channel] =
                         value;
-                }
-                for (uint t = 0; t < STEPS; t++) {
+                    recent[KERNEL - 1] = float(value);
                     float sum = 0.0f;
                     for (uint j = 0; j < KERNEL; j++) {
-                        sum += window_values[t + j] * taps[j];
+                        sum += recent[j] * taps[j];
+                    }
+                    for (uint j = 0; j + 1 < KERNEL; j++) {
+                        recent[j] = recent[j + 1];
                     }
                     const T conv = T(sum);
                     const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(float(conv))));
                     const T sig = T(float(conv) < 0.0f ? y : 1.0f - y);
-                    mixed[(b * STEPS + t) * CONV_DIM + channel] = conv * sig;
+                    mixed[(b * steps + t) * CONV_DIM + channel] = conv * sig;
                 }
             }
-            const uint gate_count = BATCH * STEPS * HEADS * (1 + HOUSEHOLDER);
+            const uint gate_count = batch_count * steps * HEADS * (1 + HOUSEHOLDER);
             if (c < gate_count) {
                 const uint row = c / (HEADS * (1 + HOUSEHOLDER));
                 const uint i = c % (HEADS * (1 + HOUSEHOLDER));
@@ -686,7 +690,7 @@ enum MistralLarge5GDPKernel {
                 MLXArray([lowerBound ?? 0]),
             ],
             template: [
-                ("T", dtype), ("BATCH", batch), ("STEPS", steps), ("CONV_DIM", convDim),
+                ("T", dtype), ("CONV_DIM", convDim),
                 ("ROW_WIDTH", qkvGate.dim(2)), ("KERNEL", kernelSize), ("HEADS", heads),
                 ("HOUSEHOLDER", householderSteps), ("HAS_BOUND", lowerBound != nil),
             ],
@@ -705,7 +709,11 @@ enum MistralLarge5GDPKernel {
             const uint group = threadgroup_position_in_grid.x * GROUPS + simdgroup_index_in_threadgroup;
             const uint row = group / HEADS;
             const uint head = group % HEADS;
-            if (row >= ROWS) {
+            uint rows_total = 1;
+            for (int d = 0; d < y_ndim - 1; d++) {
+                rows_total *= y_shape[d];
+            }
+            if (row >= rows_total) {
                 return;
             }
             float xf[PER_LANE];
@@ -759,11 +767,295 @@ enum MistralLarge5GDPKernel {
                 ("T", qkvGate.dtype), ("OUT_DIM", outputDim), ("ROW_WIDTH", qkvGate.dim(-1)),
                 ("GATE_OFFSET", qkvGate.dim(-1) - outputDim), ("HEADS", heads),
                 ("GROUP_SIZE", groupSize), ("PER_LANE", groupSize / simdWidth), ("GROUPS", groups),
-                ("ROWS", rows),
             ],
             grid: (threadgroups * groups * simdWidth, 1, 1),
             threadGroup: (groups * simdWidth, 1, 1),
             outputShapes: [Array(y.shape.dropLast()) + [outputDim]],
             outputDTypes: [qkvGate.dtype])[0]
+    }
+}
+
+/// The Metal kernels of the sparse attention of a short step (a decode step or a verify): the
+/// scores of the DSA indexer, and the attention of each query over its selected keys.
+///
+/// For a step of few query rows, the op path of the sparse attention runs approximately 12
+/// small dispatches in each attention layer. Some of these write the gathered keys and values
+/// to new arrays, and the scores pass through 4 float32 intermediates. These kernels read the
+/// cache once, through the selected indices, and keep the intermediates in registers.
+///
+/// The count of keys grows at each step, thus it is never a template value: each new template
+/// value compiles a new Metal kernel. The kernels read it from the shape of `keys`.
+enum MistralLarge5SparseKernel {
+    /// The most query rows of one call.
+    static let mostRows = 8
+
+    private static let simdWidth = 32
+
+    // MARK: Indexer scores
+
+    /// The keys of one threadgroup of the scores kernel: 8 SIMD groups of 8 keys.
+    private static let scoreKeysPerGroup = 64
+
+    /// One SIMD group scores 8 keys: 4 lanes for each key, 32 dimensions for each lane. Each
+    /// dot product is rounded to the dtype of the keys, as the output of the MLX matmul is,
+    /// then `relu(dot) * weight` is added over the heads in float32, in the order of the op
+    /// path.
+    private static let scoreSource = """
+            const uint lane = thread_index_in_simdgroup;
+            const uint key_in_group = lane / 4;
+            const uint part = lane % 4;
+            const uint key = threadgroup_position_in_grid.x * 64
+                + simdgroup_index_in_threadgroup * 8 + key_in_group;
+            const uint b = threadgroup_position_in_grid.y;
+            const uint key_count = keys_shape[2];
+            const bool live = key < key_count;
+            const uint dim0 = part * (D / 4);
+
+            float k[D / 4];
+            const device T* k_row = keys + (size_t(b) * key_count + (live ? key : 0)) * D + dim0;
+            for (uint i = 0; i < D / 4; i++) {
+                k[i] = float(k_row[i]);
+            }
+            for (uint r = 0; r < ROWS; r++) {
+                float score = 0.0f;
+                for (uint h = 0; h < H; h++) {
+                    const device T* q_row = q + ((size_t(b) * ROWS + r) * H + h) * D + dim0;
+                    float dot = 0.0f;
+                    for (uint i = 0; i < D / 4; i++) {
+                        dot += float(q_row[i]) * k[i];
+                    }
+                    dot += simd_shuffle_xor(dot, 1);
+                    dot += simd_shuffle_xor(dot, 2);
+                    const float rounded = float(T(dot));
+                    score += max(rounded, 0.0f) * weights[(size_t(b) * ROWS + r) * H + h];
+                }
+                if (live && part == 0) {
+                    const bool visible = key <= offset[0] + r;
+                    scores[(size_t(b) * ROWS + r) * key_count + key] =
+                        visible ? score : -INFINITY;
+                }
+            }
+        """
+
+    private static let scoreKernel = MLXFast.metalKernel(
+        name: "mistral_large5_indexer_scores", inputNames: ["q", "weights", "keys", "offset"],
+        outputNames: ["scores"], source: scoreSource)
+
+    /// Whether ``scores(q:weights:keys:offset:)`` takes these arrays.
+    static func canScore(q: MLXArray, keys: MLXArray) -> Bool {
+        q.ndim == 4 && q.dim(1) <= mostRows && q.dim(-1) % 4 == 0 && q.dim(-1) / 4 <= 64
+            && keys.ndim == 4 && keys.dim(1) == 1 && keys.dim(-1) == q.dim(-1)
+            && (q.dtype == .bfloat16 || q.dtype == .float16) && keys.dtype == q.dtype
+            && Device.defaultDevice().deviceType == .gpu
+    }
+
+    /// The indexer score of each key for each query row:
+    /// `sum_h weights[h] * relu(q[h] . key)`, and `-inf` for a key after the row.
+    ///
+    /// - Parameters:
+    ///   - q: The indexer queries, `[B, L, H, D]`.
+    ///   - weights: The scaled head weights, `[B, L, H]`, float32.
+    ///   - keys: The indexer keys of the cache, `[B, 1, N, D]`.
+    ///   - offset: The position of the first query row.
+    /// - Returns: `[B, L, N]`, float32.
+    static func scores(q: MLXArray, weights: MLXArray, keys: MLXArray, offset: Int) -> MLXArray {
+        let batch = q.dim(0)
+        let rows = q.dim(1)
+        let keyCount = keys.dim(2)
+        let groups = (keyCount + scoreKeysPerGroup - 1) / scoreKeysPerGroup
+        return scoreKernel(
+            [q, weights.asType(.float32), keys, MLXArray([Int32(offset)])],
+            template: [
+                ("T", q.dtype), ("H", q.dim(2)), ("D", q.dim(3)), ("ROWS", rows),
+            ],
+            grid: (groups * 8 * simdWidth, batch, 1),
+            threadGroup: (8 * simdWidth, 1, 1),
+            outputShapes: [[batch, rows, keyCount]], outputDTypes: [.float32])[0]
+    }
+
+    // MARK: Attention over the selected keys
+
+    /// The selected keys of one threadgroup of the attention kernel.
+    private static let keysPerBlock = 32
+
+    /// One threadgroup takes one query row and a block of 32 selected keys; its SIMD group `h`
+    /// takes head `h`. Each lane holds 8 dimensions of the query and of the output. The kernel
+    /// writes the maximum, the sum of the exponentials and the weighted sum of the values of
+    /// the block, for the combine kernel.
+    private static let attendSource = """
+            const uint lane = thread_index_in_simdgroup;
+            const uint h = simdgroup_index_in_threadgroup;
+            const uint block = threadgroup_position_in_grid.x;
+            const uint r = threadgroup_position_in_grid.y;
+            const uint b = threadgroup_position_in_grid.z;
+            const uint blocks = threadgroups_per_grid.x;
+            const uint dim0 = lane * (D / 32);
+            const uint key_count = keys_shape[2];
+            const int last_visible = offset[0] + int(r);
+
+            float qv[D / 32];
+            const device T* q_row = queries + ((size_t(b) * ROWS + r) * HEADS + h) * D + dim0;
+            for (uint i = 0; i < D / 32; i++) {
+                qv[i] = float(q_row[i]) * scale[0];
+            }
+
+            const device int* picks = selected + (size_t(b) * ROWS + r) * TOP_K + block * BLOCK;
+            float block_max = -INFINITY;
+            float s[BLOCK];
+            for (uint j = 0; j < BLOCK; j++) {
+                const int idx = picks[j];
+                float score = -INFINITY;
+                if (idx >= 0 && idx <= last_visible) {
+                    const device T* k_row = keys + (size_t(b) * key_count + idx) * D + dim0;
+                    float dot = 0.0f;
+                    for (uint i = 0; i < D / 32; i++) {
+                        dot += qv[i] * float(k_row[i]);
+                    }
+                    score = simd_sum(dot);
+                }
+                s[j] = score;
+                block_max = max(block_max, score);
+            }
+
+            float acc[DV / 32];
+            for (uint i = 0; i < DV / 32; i++) {
+                acc[i] = 0.0f;
+            }
+            float sum = 0.0f;
+            if (block_max > -INFINITY) {
+                const uint vdim0 = lane * (DV / 32);
+                for (uint j = 0; j < BLOCK; j++) {
+                    if (s[j] == -INFINITY) {
+                        continue;
+                    }
+                    const float p = fast::exp(s[j] - block_max);
+                    sum += p;
+                    const device T* v_row =
+                        values + (size_t(b) * key_count + picks[j]) * DV + vdim0;
+                    for (uint i = 0; i < DV / 32; i++) {
+                        acc[i] += p * float(v_row[i]);
+                    }
+                }
+            }
+
+            const size_t slot = ((size_t(b) * ROWS + r) * HEADS + h) * blocks + block;
+            for (uint i = 0; i < DV / 32; i++) {
+                partial_out[slot * DV + lane * (DV / 32) + i] = acc[i];
+            }
+            if (lane == 0) {
+                partial_max[slot] = block_max;
+                partial_sum[slot] = sum;
+            }
+        """
+
+    /// One SIMD group adds the blocks of one query row and head.
+    private static let combineSource = """
+            const uint lane = thread_index_in_simdgroup;
+            const uint slot = threadgroup_position_in_grid.x * GROUPS + simdgroup_index_in_threadgroup;
+            if (slot >= SLOTS) {
+                return;
+            }
+            float m = -INFINITY;
+            for (uint k = 0; k < BLOCKS; k++) {
+                m = max(m, partial_max[slot * BLOCKS + k]);
+            }
+            float total = 0.0f;
+            float acc[DV / 32];
+            for (uint i = 0; i < DV / 32; i++) {
+                acc[i] = 0.0f;
+            }
+            for (uint k = 0; k < BLOCKS; k++) {
+                const float bm = partial_max[slot * BLOCKS + k];
+                if (bm == -INFINITY) {
+                    continue;
+                }
+                const float f = fast::exp(bm - m);
+                total += f * partial_sum[slot * BLOCKS + k];
+                const device float* part = partial_out + (slot * BLOCKS + k) * DV + lane * (DV / 32);
+                for (uint i = 0; i < DV / 32; i++) {
+                    acc[i] += f * part[i];
+                }
+            }
+            const float inv = 1.0f / total;
+            for (uint i = 0; i < DV / 32; i++) {
+                out[slot * DV + lane * (DV / 32) + i] = T(acc[i] * inv);
+            }
+        """
+
+    private static let attendKernel = MLXFast.metalKernel(
+        name: "mistral_large5_sparse_attend",
+        inputNames: ["queries", "keys", "values", "selected", "offset", "scale"],
+        outputNames: ["partial_out", "partial_max", "partial_sum"], source: attendSource)
+
+    private static let combineKernel = MLXFast.metalKernel(
+        name: "mistral_large5_sparse_combine",
+        inputNames: ["partial_out", "partial_max", "partial_sum"], outputNames: ["out"],
+        source: combineSource)
+
+    /// Whether ``attend(queries:keys:values:selected:offset:scale:)`` takes these arrays.
+    static func canAttend(
+        queries: MLXArray, keys: MLXArray, values: MLXArray, selected: MLXArray
+    ) -> Bool {
+        queries.ndim == 4 && queries.dim(1) <= mostRows && queries.dim(2) <= 32
+            && queries.dim(-1) % 32 == 0 && queries.dim(-1) / 32 <= 16
+            && keys.ndim == 4 && keys.dim(1) == 1 && keys.dim(-1) == queries.dim(-1)
+            && values.ndim == 4 && values.dim(1) == 1 && values.dim(2) == keys.dim(2)
+            && values.dim(-1) % 32 == 0 && values.dim(-1) / 32 <= 16
+            && selected.dim(-1) % keysPerBlock == 0
+            && (queries.dtype == .bfloat16 || queries.dtype == .float16)
+            && keys.dtype == queries.dtype && values.dtype == queries.dtype
+            && Device.defaultDevice().deviceType == .gpu
+    }
+
+    /// Attention of each query row over its selected keys, for one shared key and value head.
+    ///
+    /// A selected key after the row of the query, or a negative index, has no weight.
+    ///
+    /// - Parameters:
+    ///   - queries: `[B, L, heads, D]`.
+    ///   - keys: `[B, 1, N, D]`.
+    ///   - values: `[B, 1, N, Dv]`.
+    ///   - selected: The key positions of each row, `[B, L, topK]`, int32.
+    ///   - offset: The position of the first query row.
+    ///   - scale: The scale of the scores.
+    /// - Returns: `[B, L, heads, Dv]` in the dtype of `queries`.
+    static func attend(
+        queries: MLXArray, keys: MLXArray, values: MLXArray, selected: MLXArray, offset: Int,
+        scale: Float
+    ) -> MLXArray {
+        let batch = queries.dim(0)
+        let rows = queries.dim(1)
+        let heads = queries.dim(2)
+        let valueDim = values.dim(-1)
+        let topK = selected.dim(-1)
+        let blocks = topK / keysPerBlock
+        let partials = attendKernel(
+            [
+                queries, keys, values, selected.asType(.int32), MLXArray([Int32(offset)]),
+                MLXArray([scale]),
+            ],
+            template: [
+                ("T", queries.dtype), ("D", queries.dim(-1)), ("DV", valueDim),
+                ("HEADS", heads), ("ROWS", rows), ("TOP_K", topK), ("BLOCK", keysPerBlock),
+            ],
+            grid: (blocks * heads * simdWidth, rows, batch),
+            threadGroup: (heads * simdWidth, 1, 1),
+            outputShapes: [
+                [batch, rows, heads, blocks, valueDim], [batch, rows, heads, blocks],
+                [batch, rows, heads, blocks],
+            ],
+            outputDTypes: [.float32, .float32, .float32])
+        let slots = batch * rows * heads
+        let groups = 4
+        return combineKernel(
+            partials,
+            template: [
+                ("T", queries.dtype), ("DV", valueDim), ("BLOCKS", blocks), ("SLOTS", slots),
+                ("GROUPS", groups),
+            ],
+            grid: ((slots + groups - 1) / groups * groups * simdWidth, 1, 1),
+            threadGroup: (groups * simdWidth, 1, 1),
+            outputShapes: [[batch, rows, heads, valueDim]],
+            outputDTypes: [queries.dtype])[0]
     }
 }
