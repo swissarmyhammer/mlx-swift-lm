@@ -2,9 +2,11 @@
 
 #if FoundationModelsIntegration && canImport(FoundationModels, _version: 2)
 
+import IntegrationTestHelpers
 import MLX
 import MLXLMCommon
 import Testing
+import os
 
 @testable import MLXFoundationModels
 
@@ -72,6 +74,103 @@ struct MTPDivergenceRows {
                 plain: Qwen38FourBitMTPModel.topCandidates(of: plainRow.logits[0, -1]),
                 verify: Qwen38FourBitMTPModel.topCandidates(of: verifyRow.logits[0, 0]))
         }
+    }
+}
+
+/// The first token where an MTP decode parts from plain decode: its position, the token each
+/// decode wrote there, and the rows of a replay of plain decode at that position.
+struct MTPReplayedDivergence {
+
+    /// The first position of the ledgers where the two decodes part.
+    let step: Int
+
+    /// The tokens of the render, which both decodes share.
+    let renderCount: Int
+
+    /// The token plain decode wrote at `step`.
+    let plainToken: Int
+
+    /// The token MTP wrote at `step`.
+    let mtpToken: Int
+
+    /// The rows of the replay of plain decode at `step`.
+    let rows: MTPDivergenceRows
+
+    /// The index of `step` among the generated tokens.
+    var generatedIndex: Int { step - renderCount }
+
+    /// The position, the two tokens and the two rows of the replay, as one measurement line.
+    var summary: String {
+        """
+        first divergence at generated token \(generatedIndex) (ledger \(step)): plain wrote \
+        \(plainToken), MTP wrote \(mtpToken); plain row top-2 \(rows.plain), gap \
+        \(MTPDivergenceRows.gap(rows.plain)); verify row top-2 \(rows.verify), gap \
+        \(MTPDivergenceRows.gap(rows.verify))
+        """
+    }
+
+    /// Finds where `mtpLedger` first parts from `plainLedger` and replays plain decode there.
+    ///
+    /// Expects the renders to match, and requires both decodes to write a token at the
+    /// divergence.
+    ///
+    /// - Parameters:
+    ///   - container: The loaded target.
+    ///   - plainLedger: The tokens of plain decode: its render, then what it decoded.
+    ///   - mtpLedger: The tokens of the MTP decode: its render, then what it decoded.
+    ///   - renderCount: The tokens of plain decode's render.
+    ///   - label: Names the decodes in each failure message.
+    /// - Returns: The divergence, with the rows of the replay.
+    /// - Throws: When a decode wrote no token at the divergence, or the replay fails.
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    static func make(
+        _ container: ModelContainer, plainLedger: [Int], mtpLedger: [Int], renderCount: Int,
+        label: String
+    ) async throws -> MTPReplayedDivergence {
+        let step = commonPrefixLength(plainLedger, mtpLedger)
+        #expect(step >= renderCount, "\(label): the renders part at token \(step)")
+        let plainToken = try #require(
+            plainLedger.indices.contains(step) ? plainLedger[step] : nil,
+            "\(label): plain decode ended at the divergence, token \(step - renderCount)")
+        let mtpToken = try #require(
+            mtpLedger.indices.contains(step) ? mtpLedger[step] : nil,
+            "\(label): MTP ended at the divergence, token \(step - renderCount)")
+        let rows = try await MTPDivergenceRows.replay(
+            container, ledger: plainLedger, renderCount: renderCount, step: step,
+            mtpToken: mtpToken)
+        return MTPReplayedDivergence(
+            step: step, renderCount: renderCount, plainToken: plainToken, mtpToken: mtpToken,
+            rows: rows)
+    }
+}
+
+/// The unified log a measurement suite writes its lines to, each line under the suite's prefix.
+struct MTPMeasurementLog {
+
+    /// The subsystem of every measurement log.
+    private static let subsystem = "com.apple.FoundationModels-MLX"
+
+    /// Prefix that makes each measurement line greppable in the log.
+    let prefix: String
+
+    /// The log the measurement lines go to.
+    private let logger: Logger
+
+    /// A log of the measurement subsystem.
+    ///
+    /// - Parameters:
+    ///   - prefix: Prefix that makes each measurement line greppable in the log.
+    ///   - category: The category of the log, which `log show` filters on.
+    init(prefix: String, category: String) {
+        self.prefix = prefix
+        logger = Logger(subsystem: Self.subsystem, category: category)
+    }
+
+    /// Writes `measurement` under the prefix.
+    ///
+    /// - Parameter measurement: The measurement line.
+    func write(_ measurement: String) {
+        logger.notice("\(prefix, privacy: .public) \(measurement, privacy: .public)")
     }
 }
 

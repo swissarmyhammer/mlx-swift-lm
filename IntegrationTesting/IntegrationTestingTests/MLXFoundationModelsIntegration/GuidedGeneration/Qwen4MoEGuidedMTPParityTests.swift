@@ -30,7 +30,6 @@ import MLXLLM
 import MLXLMCommon
 import Testing
 import Tokenizers
-import os
 
 @testable import MLXFoundationModels
 @testable import MLXGuidedGeneration
@@ -74,12 +73,9 @@ struct Qwen4MoEGuidedMTPParityTests {
         + "Give the decision, and as the reason one full sentence of about twenty words that "
         + "names the risk."
 
-    /// Prefix that makes each measurement line greppable in the log.
-    private static let measurementPrefix = "QWEN4 GUIDED MTP:"
-
-    /// The log the measurement lines go to.
-    private static let measurementLog = Logger(
-        subsystem: "com.apple.FoundationModels-MLX", category: "Qwen4GuidedMTP")
+    /// The log the measurement lines go to, each under the `QWEN4 GUIDED MTP:` prefix.
+    private static let measurementLog = MTPMeasurementLog(
+        prefix: "QWEN4 GUIDED MTP:", category: "Qwen4GuidedMTP")
 
     /// What one judge turn recorded, and the cache it checked in.
     private struct Turn {
@@ -109,7 +105,7 @@ struct Qwen4MoEGuidedMTPParityTests {
 
     /// The model, as the Extras pool makes it, with the MTP head or without it.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    private static func model(speculates: Bool) throws -> MLXLanguageModel {
+    private static func makeModel(speculates: Bool) throws -> MLXLanguageModel {
         // The checkpoint ships no `tokenizer.json`; it takes the tokenizer the registry names.
         let configuration = ModelConfiguration(
             id: modelID, revision: revision,
@@ -151,8 +147,8 @@ struct Qwen4MoEGuidedMTPParityTests {
     @Test
     func theJudgeTurnSpeculatesToThePlainTokensUpToANearTie() async throws {
         await releaseAllGPUMemory()
-        let plainModel = try Self.model(speculates: false)
-        let speculativeModel = try Self.model(speculates: true)
+        let plainModel = try Self.makeModel(speculates: false)
+        let speculativeModel = try Self.makeModel(speculates: true)
         let container = try await plainModel.loadContainer()
 
         let directory = FileManager.default.temporaryDirectory
@@ -166,7 +162,7 @@ struct Qwen4MoEGuidedMTPParityTests {
         }
         let tokenizer = await container.tokenizer
         for (name, turn) in [("plain", plain), ("MTP", speculative)] {
-            Self.log(
+            Self.measurementLog.write(
                 """
                 \(name): \(turn.content); render \(turn.renderTokens.count) tokens; generated \
                 \(turn.generatedTokens.map { tokenizer.decode(tokenIds: [$0]) }); margins of \
@@ -176,7 +172,7 @@ struct Qwen4MoEGuidedMTPParityTests {
                 fallbacks \(turn.sink.speculationFallbacks)
                 """)
         }
-        Self.log("plain margins by generated token: \(plain.marginsByToken)")
+        Self.measurementLog.write("plain margins by generated token: \(plain.marginsByToken)")
         #expect(speculative.sink.draftedTokenCount > 0)
         #expect(speculative.sink.speculationFallbacks.isEmpty)
         if plain.ledger != speculative.ledger {
@@ -199,41 +195,22 @@ struct Qwen4MoEGuidedMTPParityTests {
     private func expectNearTie(
         plain: Turn, speculative: Turn, container: ModelContainer
     ) async throws {
-        let step = commonPrefixLength(plain.ledger, speculative.ledger)
-        let renderCount = plain.renderTokens.count
-        #expect(step >= renderCount, "the renders part at token \(step)")
-        let plainToken = try #require(
-            plain.ledger.indices.contains(step) ? plain.ledger[step] : nil,
-            "plain decode ended at the divergence, token \(step - renderCount)")
-        let mtpToken = try #require(
-            speculative.ledger.indices.contains(step) ? speculative.ledger[step] : nil,
-            "MTP ended at the divergence, token \(step - renderCount)")
+        let divergence = try await MTPReplayedDivergence.make(
+            container, plainLedger: plain.ledger, mtpLedger: speculative.ledger,
+            renderCount: plain.renderTokens.count, label: "judge turn")
         let decision = try #require(
-            plain.sink.decisions.firstIndex { $0.tokenCount == step - renderCount },
+            plain.sink.decisions.firstIndex { $0.tokenCount == divergence.generatedIndex },
             "plain decode decided no token at the divergence")
         let margin = plain.sink.decisionMargins[decision]
-        let rows = try await MTPDivergenceRows.replay(
-            container, ledger: plain.ledger, renderCount: renderCount, step: step,
-            mtpToken: mtpToken)
-        let report = """
-            first divergence at generated token \(step - renderCount) (ledger \(step)): plain \
-            wrote \(plainToken), MTP wrote \(mtpToken); plain's margin there \(margin); replay \
-            plain row top-2 \(rows.plain), gap \(MTPDivergenceRows.gap(rows.plain)); replay \
-            verify row top-2 \(rows.verify), gap \(MTPDivergenceRows.gap(rows.verify))
-            """
-        Self.log(report)
+        let report = "\(divergence.summary); plain's margin there in the turn \(margin)"
+        Self.measurementLog.write(report)
         #expect(
             margin <= MTPChatTokenMatch.nearTieLogitTolerance,
             "Bug: MTP parted from plain away from a near tie: \(report)")
         #expect(
-            Set(rows.plain.map(\.token)) == [plainToken, mtpToken],
+            Set(divergence.rows.plain.map(\.token))
+                == [divergence.plainToken, divergence.mtpToken],
             "Bug: MTP wrote a token outside plain's two best: \(report)")
-    }
-
-    /// Writes `measurement` under the measurement prefix.
-    private static func log(_ measurement: String) {
-        measurementLog.notice(
-            "\(measurementPrefix, privacy: .public) \(measurement, privacy: .public)")
     }
 }
 
