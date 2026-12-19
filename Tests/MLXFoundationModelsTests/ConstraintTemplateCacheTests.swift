@@ -93,32 +93,40 @@ extension FoundationModelsCacheTests {
             #expect(await MLXLanguageModel.cachedConstraintTemplateCount(modelID: id) == 3)
         }
 
+        #if os(macOS)
+        /// The body runs in a process of its own. The template cache is process-wide, so the
+        /// templates of every test that runs beside it would take part in the least-recently-used
+        /// order; a process of its own starts with an empty cache. See
+        /// ``FoundationModelsCacheTests``.
+        @available(macOS 27.0, *)
         @Test("the cache keeps the most recently used templates and drops the rest")
-        func evictsLeastRecentlyUsed() async throws {
-            guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        func evictsLeastRecentlyUsed() async {
+            await #expect(processExitsWith: .success) {
+                let caching = ConstraintTemplateCaching()
+                let id = "org/template-lru-\(UUID().uuidString)"
+                let limit = ModelCache.maxConstraintTemplates
 
-            await MLXLanguageModel.evictAll()
-            let id = "org/template-lru-\(UUID().uuidString)"
-            let limit = ModelCache.maxConstraintTemplates
+                // Fill the cache, then touch the first schema so it is the most recent.
+                for i in 0 ..< limit {
+                    _ = try await caching.makeConstraint(modelID: id, source: Self.schema(i))
+                }
+                _ = try await caching.makeConstraint(modelID: id, source: Self.schema(0))
 
-            // Fill the cache, then touch the first schema so it is the most recent.
-            for i in 0 ..< limit {
-                _ = try await makeConstraint(modelID: id, source: Self.schema(i))
+                // One more schema evicts the least recently used one: schema(1).
+                _ = try await caching.makeConstraint(modelID: id, source: Self.schema(limit))
+                #expect(
+                    await MLXLanguageModel.cachedConstraintTemplateCount(modelID: id) == limit)
+
+                let before = await MLXLanguageModel.constraintCompilationCount()
+                _ = try await caching.makeConstraint(modelID: id, source: Self.schema(0))
+                _ = try await caching.makeConstraint(modelID: id, source: Self.schema(limit))
+                #expect(await MLXLanguageModel.constraintCompilationCount() == before)
+
+                _ = try await caching.makeConstraint(modelID: id, source: Self.schema(1))
+                #expect(await MLXLanguageModel.constraintCompilationCount() == before + 1)
             }
-            _ = try await makeConstraint(modelID: id, source: Self.schema(0))
-
-            // One more schema evicts the least recently used one: schema(1).
-            _ = try await makeConstraint(modelID: id, source: Self.schema(limit))
-            #expect(await MLXLanguageModel.cachedConstraintTemplateCount(modelID: id) == limit)
-
-            let before = await MLXLanguageModel.constraintCompilationCount()
-            _ = try await makeConstraint(modelID: id, source: Self.schema(0))
-            _ = try await makeConstraint(modelID: id, source: Self.schema(limit))
-            #expect(await MLXLanguageModel.constraintCompilationCount() == before)
-
-            _ = try await makeConstraint(modelID: id, source: Self.schema(1))
-            #expect(await MLXLanguageModel.constraintCompilationCount() == before + 1)
         }
+        #endif
 
         @Test("evict() drops only this model's templates")
         func evictIsPerModel() async throws {
@@ -149,20 +157,26 @@ extension FoundationModelsCacheTests {
             #expect(await MLXLanguageModel.constraintCompilationCount() == before)
         }
 
+        #if os(macOS)
+        /// The body runs in a process of its own: `evictAll()` drops the state of every
+        /// test that runs beside it. See ``FoundationModelsCacheTests``.
+        @available(macOS 27.0, *)
         @Test("evictAll() forces a recompile on the next request")
-        func evictAllClearsTemplates() async throws {
-            guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        func evictAllClearsTemplates() async {
+            await #expect(processExitsWith: .success) {
+                let caching = ConstraintTemplateCaching()
+                let id = "org/template-evictall-\(UUID().uuidString)"
+                _ = try await caching.makeConstraint(modelID: id)
 
-            let id = "org/template-evictall-\(UUID().uuidString)"
-            _ = try await makeConstraint(modelID: id)
+                await MLXLanguageModel.evictAll()
+                #expect(await MLXLanguageModel.cachedConstraintTemplateCount(modelID: id) == 0)
 
-            await MLXLanguageModel.evictAll()
-            #expect(await MLXLanguageModel.cachedConstraintTemplateCount(modelID: id) == 0)
-
-            let before = await MLXLanguageModel.constraintCompilationCount()
-            _ = try await makeConstraint(modelID: id)
-            #expect(await MLXLanguageModel.constraintCompilationCount() == before + 1)
+                let before = await MLXLanguageModel.constraintCompilationCount()
+                _ = try await caching.makeConstraint(modelID: id)
+                #expect(await MLXLanguageModel.constraintCompilationCount() == before + 1)
+            }
         }
+        #endif
 
         /// A distinct JSON schema per index: an integer with a different lower bound.
         private static func schema(_ index: Int) -> String {
