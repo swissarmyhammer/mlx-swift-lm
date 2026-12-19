@@ -660,7 +660,9 @@ final class MistralLarge5Indexer: Module {
 
         let offset = keyCount - length
         let keysT = k.swappedAxes(-1, -2)
-        let keyPositions = MLXArray(Int32(0) ..< Int32(keyCount))[.newAxis, .newAxis, 0...]
+        // `arange` makes the positions on the GPU. An `MLXArray` of a Swift range fills them on
+        // the CPU one at a time, approximately 4 ms for 80k keys in each layer and token.
+        let keyPositions = MLXArray.arange(0, keyCount, dtype: .int32)[.newAxis, .newAxis, 0...]
         var picks: [MLXArray] = []
         var start = 0
         while start < length {
@@ -669,10 +671,13 @@ final class MistralLarge5Indexer: Module {
             let dots = matmul(qChunk, keysT).asType(.float32)
             let wChunk = weights[0..., start ..< end].transposed(0, 2, 1)[.ellipsis, .newAxis]
             var scores = (maximum(dots, 0) * wChunk).sum(axis: 1)
-            let queryPositions = MLXArray(
-                Int32(offset + start) ..< Int32(offset + end))[.newAxis, 0..., .newAxis]
-            scores = MLX.where(
-                keyPositions .<= queryPositions, scores, MLXArray(-Float.infinity))
+            // A chunk whose first query sees every key (a decode step) needs no causal mask.
+            if offset + start < keyCount - 1 {
+                let queryPositions = MLXArray.arange(
+                    offset + start, offset + end, dtype: .int32)[.newAxis, 0..., .newAxis]
+                scores = MLX.where(
+                    keyPositions .<= queryPositions, scores, MLXArray(-Float.infinity))
+            }
             picks.append(
                 argPartition(-scores, kth: topK - 1, axis: -1)[.ellipsis, ..<topK]
                     .asType(.int32))
@@ -783,7 +788,8 @@ final class MistralLarge5Attention: Module {
         let keyCount = keys.dim(2)
         let topK = selected.dim(-1)
         let offset = keyCount - length
-        let queryPositions = MLXArray(Int32(offset) ..< Int32(keyCount))[.newAxis, 0..., .newAxis]
+        let queryPositions = MLXArray.arange(offset, keyCount, dtype: .int32)[
+            .newAxis, 0..., .newAxis]
         let valid = selected .<= queryPositions
 
         var batchOutputs: [MLXArray] = []
