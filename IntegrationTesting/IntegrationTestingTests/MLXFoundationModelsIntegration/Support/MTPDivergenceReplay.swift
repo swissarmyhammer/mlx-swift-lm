@@ -147,11 +147,24 @@ struct MTPReplayedDivergence {
 /// The unified log a measurement suite writes its lines to, each line under the suite's prefix.
 struct MTPMeasurementLog {
 
+    /// The level a suite writes its measurement lines at, which decides what the unified log keeps.
+    enum Level {
+
+        /// Info level: `log show --info` shows the lines, and the log keeps them in memory only.
+        case info
+
+        /// Notice level: `log show` shows the lines, and the log persists them.
+        case notice
+    }
+
     /// The subsystem of every measurement log.
     private static let subsystem = "com.apple.FoundationModels-MLX"
 
     /// Prefix that makes each measurement line greppable in the log.
     let prefix: String
+
+    /// The level every measurement line is written at.
+    let level: Level
 
     /// The log the measurement lines go to.
     private let logger: Logger
@@ -161,16 +174,23 @@ struct MTPMeasurementLog {
     /// - Parameters:
     ///   - prefix: Prefix that makes each measurement line greppable in the log.
     ///   - category: The category of the log, which `log show` filters on.
-    init(prefix: String, category: String) {
+    ///   - level: The level every measurement line is written at.
+    init(prefix: String, category: String, level: Level) {
         self.prefix = prefix
+        self.level = level
         logger = Logger(subsystem: Self.subsystem, category: category)
     }
 
-    /// Writes `measurement` under the prefix.
+    /// Writes `measurement` under the prefix, at the log's level.
     ///
     /// - Parameter measurement: The measurement line.
     func write(_ measurement: String) {
-        logger.notice("\(prefix, privacy: .public) \(measurement, privacy: .public)")
+        switch level {
+        case .info:
+            logger.info("\(prefix, privacy: .public) \(measurement, privacy: .public)")
+        case .notice:
+            logger.notice("\(prefix, privacy: .public) \(measurement, privacy: .public)")
+        }
     }
 }
 

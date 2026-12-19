@@ -75,7 +75,7 @@ struct Qwen4MoEGuidedMTPParityTests {
 
     /// The log the measurement lines go to, each under the `QWEN4 GUIDED MTP:` prefix.
     private static let measurementLog = MTPMeasurementLog(
-        prefix: "QWEN4 GUIDED MTP:", category: "Qwen4GuidedMTP")
+        prefix: "QWEN4 GUIDED MTP:", category: "Qwen4GuidedMTP", level: .notice)
 
     /// What one judge turn recorded, and the cache it checked in.
     private struct Turn {

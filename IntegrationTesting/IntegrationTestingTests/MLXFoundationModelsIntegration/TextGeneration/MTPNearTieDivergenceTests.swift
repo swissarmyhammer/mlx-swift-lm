@@ -52,7 +52,7 @@ struct MTPNearTieDivergenceTests {
     /// The log every measurement line of this suite goes to, each under the `MTP NEAR TIE:`
     /// prefix.
     private static let measurementLog = MTPMeasurementLog(
-        prefix: "MTP NEAR TIE:", category: "MTPNearTie")
+        prefix: "MTP NEAR TIE:", category: "MTPNearTie", level: .info)
 
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     @Test(
