@@ -1479,8 +1479,9 @@ extension MLXLanguageModel.Executor {
     }
 
     /// The thinking-off render of a schema pass, and the reasoning protocol it renders, or nil
-    /// for a model whose protocol declares no ``ReasoningConfig/answerOpening``, which keeps
-    /// the prompt of its template.
+    /// for a model that keeps the prompt of its template: one with no reasoning protocol, or
+    /// whose protocol neither declares an ``ReasoningConfig/answerOpening`` nor toggles thinking
+    /// through its template.
     ///
     /// - Parameter resolved: The resolver-patched configuration of the call
     /// - Returns: The render and its protocol, or nil.
@@ -1488,13 +1489,28 @@ extension MLXLanguageModel.Executor {
     private static func schemaRender(resolved: ModelConfiguration) throws -> (
         render: ThinkingRender, config: ReasoningConfig
     )? {
-        guard let config = resolved.reasoningConfig, config.answerOpening != nil else {
+        guard let config = resolved.reasoningConfig, rendersSchemaThinkingOff(config) else {
             return nil
         }
         let render = try thinkingRender(
             config: config, thinkingEnabled: false,
             cannotDisableMessage: answerOpeningNeedsThinkingOffMessage)
         return (render, config)
+    }
+
+    /// Whether a schema pass of a model under `config` renders its prompt with thinking off.
+    ///
+    /// A template flag (Qwen) opens a think block at the end of the generation prompt when
+    /// thinking is on, and the grammar would start inside it. An answer opening (Inkling 2) needs
+    /// thinking off before its header. A model that always reasons, or has no thinking control,
+    /// keeps the prompt of its template, unless it declares an answer opening.
+    ///
+    /// - Parameter config: The reasoning protocol of the model
+    /// - Returns: Whether the schema pass renders thinking off.
+    private static func rendersSchemaThinkingOff(_ config: ReasoningConfig) -> Bool {
+        guard config.answerOpening == nil else { return true }
+        guard case .templateFlag = config.promptStrategy else { return false }
+        return true
     }
 
     /// The render of `config` with thinking on, off, or unspecified, with the package-internal
@@ -1532,11 +1548,15 @@ extension MLXLanguageModel.Executor {
 
     /// The prompt of a schema pass, and the indexes of it where the pass takes its checkpoints.
     ///
-    /// A model whose reasoning protocol declares an ``ReasoningConfig/answerOpening`` (Inkling 2)
-    /// renders no generation prompt: the model writes the header of its answer after the
-    /// prompt. The pass renders `messages` with thinking off, as no thinking frame comes before
-    /// that header then, and appends the header, thus the grammar starts where the answer
-    /// starts. Every other model keeps `input`.
+    /// The grammar starts at the end of the prompt, thus the prompt must end where the answer
+    /// starts. A model whose reasoning protocol declares an ``ReasoningConfig/answerOpening``
+    /// (Inkling 2) renders no generation prompt: the model writes the header of its answer after
+    /// the prompt. The pass renders `messages` with thinking off, as no thinking frame comes
+    /// before that header then, and appends the header. A model whose template toggles thinking
+    /// with a flag (Qwen) opens a think block after its generation prompt when thinking is on.
+    /// The pass renders `messages` with thinking off, as the tool path does when the caller
+    /// declares no reasoning, thus the prompt ends after a closed, empty think block. Every other
+    /// model keeps `input`.
     ///
     /// The checkpoints go at the end of the instructions and at the end of the last message of
     /// the render the pass feeds, before the header or the generation prompt, as the checkpoints

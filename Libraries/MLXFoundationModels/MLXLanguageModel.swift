@@ -1625,9 +1625,11 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                         context: context)
 
                     // A schema pass of a model that writes the header of its answer itself
-                    // starts after that header. That prompt is a second render, thus it is
-                    // made only where a schema pass runs (required tool mode runs none); the
-                    // thinking-off gate of that render throws here, before any generation.
+                    // starts after that header, and one of a model whose template opens a
+                    // think block starts after a closed one. That prompt is a second render,
+                    // thus it is made only where a schema pass runs (required tool mode runs
+                    // none); the thinking-off gate of that render throws here, before any
+                    // generation.
                     if schemaJSON != nil {
                         try Self.checkSchemaInput(resolved: resolved)
                     }
