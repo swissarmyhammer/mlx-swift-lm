@@ -138,13 +138,14 @@ public enum GuidedGenerationLoop {
     /// drafter continuation at the end of the prompt, and then the tokens it counted with the
     /// caches of its target, which hold the prompt and every token a forward fed, and the drafter
     /// continuation a drafter of this process finalized where those caches end. The output is
-    /// the output of plain guided
-    /// decoding: see ``GuidedSpeculation`` and ``GuidedClusterSpeculation``. A drafter that cannot draft for the
+    /// the output of plain guided decoding up to a near tie, where a batched verify and a
+    /// one-token forward order the two best logits of a decision apart: see
+    /// ``GuidedSpeculation`` and ``GuidedClusterSpeculation``. A drafter that cannot draft for the
     /// target, or a target that cannot verify in place, leaves the generation to plain decoding,
     /// and the generation records why on its diagnostic sink, which the response metadata reads.
     ///
     /// A caller's processor or sampler decodes plainly: the MTP round verifies its drafts
-    /// greedily, and its output is the output of plain greedy decoding only.
+    /// greedily, and its output is the output of plain greedy decoding only, up to a near tie.
     ///
     /// - Parameters:
     ///   - speculation: The MTP drafter of the generation, or `nil` for plain decoding.
