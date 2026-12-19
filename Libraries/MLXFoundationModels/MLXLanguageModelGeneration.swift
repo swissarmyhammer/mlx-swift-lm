@@ -1203,7 +1203,8 @@ extension MLXLanguageModel.Executor {
     ///
     /// Schema output and required tool calls build the same setup; they
     /// differ only in the constraint kind, its source, and the JSON the
-    /// structural reserve is estimated from.
+    /// structural reserve is estimated from. The time of the setup goes into
+    /// the step times of the call (``RespondStepTimes``).
     ///
     /// - Parameters:
     ///   - kind: The kind of the constraint
@@ -1222,6 +1223,8 @@ extension MLXLanguageModel.Executor {
         modelID: String,
         context: ModelContext
     ) async throws -> GuidedGrammar {
+        let setupStart = ContinuousClock.now
+        defer { RespondStepTimes.current?.recordGrammarSetup(since: setupStart) }
         let grammarTokenizer = try await MLXLanguageModel.makeGrammarTokenizer(
             modelID: modelID,
             tokenizer: context.tokenizer)
@@ -1361,7 +1364,7 @@ extension MLXLanguageModel.Executor {
                 return try runGuidedGeneration(
                     input: plan?.input ?? input, carried: plan?.guidedCarriedCache,
                     grammar: grammar, maxTokens: maxTokens, speculation: speculation,
-                    sampling: sampling, handOff: handOff.cacheHandOff, context: context,
+                    sampling: sampling, handOff: handOff.makeCacheHandOff(), context: context,
                     onText: onText)
             }
         } catch GuidedGenerationError.incompleteOutput {

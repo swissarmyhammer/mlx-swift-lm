@@ -80,21 +80,31 @@ package struct GuidedCacheHandOff {
     /// budget hands them over too.
     package let generationDidEnd: (GuidedGeneratedCache) -> Void
 
-    /// Creates a hand-off that gives the end of the prefill to `prefillDidEnd`, and the end of
-    /// the decoding to `generationDidEnd`.
+    /// Receives the end of the first decision of a generation that has budget for one. The
+    /// prefill leaves the logits of its last chunk unevaluated, and the first decision evaluates
+    /// them, thus the prompt of the generation took its whole time by then.
+    package let firstDecisionDidEnd: () -> Void
+
+    /// Creates a hand-off that gives the end of the prefill to `prefillDidEnd`, the end of the
+    /// first decision to `firstDecisionDidEnd`, and the end of the decoding to
+    /// `generationDidEnd`.
     ///
     /// - Parameters:
     ///   - prefillDidEnd: Receives the model state of the prefill and the reader of the drafter
     ///     continuation at the end of the prompt; the default drops both.
     ///   - generationDidEnd: Receives the counted tokens, the caches and the drafter
     ///     continuation; the default drops them.
+    ///   - firstDecisionDidEnd: Receives the end of the first decision; the default does
+    ///     nothing.
     package init(
         prefillDidEnd: @escaping (LMOutput.State?, () -> MTPDrafterContinuation?) -> Void = {
             _, _ in
         },
-        generationDidEnd: @escaping (GuidedGeneratedCache) -> Void = { _ in }
+        generationDidEnd: @escaping (GuidedGeneratedCache) -> Void = { _ in },
+        firstDecisionDidEnd: @escaping () -> Void = {}
     ) {
         self.prefillDidEnd = prefillDidEnd
         self.generationDidEnd = generationDidEnd
+        self.firstDecisionDidEnd = firstDecisionDidEnd
     }
 }

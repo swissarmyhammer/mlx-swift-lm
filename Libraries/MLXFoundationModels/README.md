@@ -154,6 +154,17 @@ Each call of a model with `speculativeDecoding:` set writes its MTP outcome into
 
 One call can run several passes: think-then-call runs a reasoning phase and a grammar phase, and an allowed-tool turn with a schema can run a schema pass after its tool pass. The two counts are the sums over every pass of the call, and the fallback reason is the first fallback a pass of the call reported, in the order the passes ran. Text, reasoning and allowed-tool passes report their counts in the speculative telemetry of their completion info; schema and required-tool grammar passes report them through the guided-generation diagnostic sink, which the call binds without recording any decoding detail. A streamed call and a call that returns its whole response report the same metadata. A call that is cancelled or throws after it opened its response entry still writes the four keys into that entry: the counts then cover the passes that reported before the call stopped, which are the passes that completed and the rounds a grammar pass ran before the throw. A generation-loop pass that stops before its completion info reports nothing of its own. A call of a model without `speculativeDecoding:` writes none of these keys.
 
+### The step times of each response
+
+Each call writes its step times into the metadata of its response entry, in seconds, under the keys and the unit that FoundationModelsLlamaCpp uses:
+
+| Key | Type | Value |
+| --- | --- | --- |
+| `"prefillDuration"` | `Double` | The prompt time of the passes of the call, summed. A text, reasoning or allowed-tool pass gives the `promptTime` of its completion info, to its first token; a schema or required-tool grammar pass gives the time from the start of its guided loop to the end of its first decision. The tokens a pass feeds to take a checkpoint before its generation are not in it. |
+| `"grammarSetupDuration"` | `Double` | The grammar setup of the grammar passes of the call, summed: the grammar tokenizer, the compile of the grammar or a fresh matcher over the cached compile, the tokenizer biases and the closing reserves. Absent from a call with no grammar pass. |
+
+The MTP outcome and the step times go to the response entry in one metadata event at the end of the call, also when the call is cancelled or throws. The SDK replaces the metadata of an entry with each metadata event, so each metadata event of a call carries every key the call sent before it: `"modelID"`, `"requestID"`, `"incompleteOutput"`, the MTP outcome and the step times all stay on the entry.
+
 ### What the prompt cache keeps
 
 The executor prompt cache keeps the MTP drafter state with each session's entry, so a follow-up turn resumes the drafter instead of feeding it the whole conversation again:

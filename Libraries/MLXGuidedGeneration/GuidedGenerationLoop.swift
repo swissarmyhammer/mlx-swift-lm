@@ -223,10 +223,14 @@ public enum GuidedGenerationLoop {
                 logitSampler: logitSampler, prompt: input.text.tokens, emit: emit)
             defer { decoder.finalizeProcessor() }
             var drafterContinuation: MTPDrafterContinuation?
-            if decoder.hasBudget, let first = try decoder.decide(from: prefilled.logits) {
-                drafterContinuation = try decode(
-                    from: first, drafter: drafter, speculation: speculation, feed: feed,
-                    prefilled: prefilled, decoder: &decoder, target: &target)
+            if decoder.hasBudget {
+                let first = try decoder.decide(from: prefilled.logits)
+                handOff.firstDecisionDidEnd()
+                if let first {
+                    drafterContinuation = try decode(
+                        from: first, drafter: drafter, speculation: speculation, feed: feed,
+                        prefilled: prefilled, decoder: &decoder, target: &target)
+                }
             }
             handOff.generationDidEnd(
                 GuidedGeneratedCache(

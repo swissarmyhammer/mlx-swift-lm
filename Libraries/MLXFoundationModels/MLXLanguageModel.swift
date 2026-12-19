@@ -877,26 +877,32 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
         @TaskLocal static var generationObserver: (@Sendable (GenerationEvent) -> Void)?
 
         /// Takes what one generation pass reported when it ended: into the MTP
-        /// outcome of the call, when the model speculates, and to the test
-        /// observer.
+        /// outcome of the call, when the model speculates, into the step times
+        /// of the call, and to the test observer.
         ///
         /// - Parameter info: the completion report of the pass.
         static func observeCompletion(_ info: GenerateCompletionInfo) {
             SpeculativeDecodingOutcome.current?.record(info)
+            RespondStepTimes.current?.record(info)
             generationObserver?(.completion(info))
         }
 
-        /// Sends the MTP outcome of the call to its response entry, when the
-        /// model speculates. A call of a model with no drafter sends nothing.
+        /// Sends what the passes of the call recorded to its response entry, in one metadata
+        /// event: the MTP outcome of the call when the model speculates, and its step times
+        /// (``RespondStepTimes``) -- its prefill time, and its grammar setup time when it has a
+        /// grammar. A call that recorded neither sends nothing.
         ///
         /// - Parameters:
         ///   - entryID: the response entry of the call.
         ///   - channel: the channel to send the metadata into.
-        static func emitSpeculativeDecodingOutcome(
+        static func emitCallOutcome(
             entryID: ResponseEntryID, into channel: LanguageModelExecutorGenerationChannel
         ) async {
-            guard let outcome = SpeculativeDecodingOutcome.current else { return }
-            await emitMetadata(outcome.metadata, entryID: entryID.rawValue, into: channel)
+            let speculation = SpeculativeDecodingOutcome.current?.metadata ?? [:]
+            let stepTimes = RespondStepTimes.current?.metadata ?? [:]
+            let outcome = speculation.merging(stepTimes) { _, stepTime in stepTime }
+            guard !outcome.isEmpty else { return }
+            await emitMetadata(outcome, entryID: entryID.rawValue, into: channel)
         }
 
         static func emit(
@@ -914,11 +920,20 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             }
         }
 
+        /// Sends `values` to the metadata of the entry `entryID`, with every value the call
+        /// sent to that entry before: the SDK replaces the metadata of an entry with each event
+        /// (``RespondMetadata``).
+        ///
+        /// - Parameters:
+        ///   - values: the new values.
+        ///   - entryID: the entry of the metadata.
+        ///   - channel: the channel to send the metadata into.
         static func emitMetadata(
             _ values: [String: any ConvertibleToGeneratedContent & Sendable], entryID: String?,
             into channel: LanguageModelExecutorGenerationChannel
         ) async {
-            generationObserver?(.updateMetadata(values, entryID: entryID))
+            let sent = RespondMetadata.current?.merging(values, entryID: entryID) ?? values
+            generationObserver?(.updateMetadata(sent, entryID: entryID))
             // The channel takes the plain `ConvertibleToGeneratedContent`
             // existential. We add `Sendable` to it, because the observer event
             // crosses task boundaries, thus drop that part here.
@@ -926,7 +941,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                 .response(
                     entryID: entryID,
                     action: .updateMetadata(
-                        values.mapValues { $0 as any ConvertibleToGeneratedContent })))
+                        sent.mapValues { $0 as any ConvertibleToGeneratedContent })))
         }
 
         /// The input half of the usage of one generation pass.
@@ -1411,7 +1426,9 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
         ) async throws {
             let coordinator = GenerationDrainCoordinator()
             // Each pass of a call of a model that speculates reports its MTP
-            // outcome here, and the response entry reports the whole call.
+            // outcome here, and the response entry reports the whole call. Each
+            // pass of every call reports its step times the same way. Each
+            // metadata event of the call carries every key the call sent before.
             let speculationOutcome = model.speculativeDecoding.map { _ in
                 SpeculativeDecodingOutcome()
             }
@@ -1422,8 +1439,16 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                             try await SpeculativeDecodingOutcome.$current.withValue(
                                 speculationOutcome
                             ) {
-                                try await runRespond(
-                                    to: request, model: model, streamingInto: channel)
+                                try await RespondStepTimes.$current.withValue(
+                                    RespondStepTimes()
+                                ) {
+                                    try await RespondMetadata.$current.withValue(
+                                        RespondMetadata()
+                                    ) {
+                                        try await runRespond(
+                                            to: request, model: model, streamingInto: channel)
+                                    }
+                                }
                             }
                         }
                     }
@@ -1649,9 +1674,9 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                 await ExecutorPromptCacheStore.current.checkIn(promptCacheKey, promptCache.entry)
             }
             // The `do` block opened the response entry with its first metadata, thus the entry
-            // reports the MTP outcome of the call whatever the outcome: a call that was cancelled
-            // or threw reports what its passes recorded before they stopped.
-            await Self.emitSpeculativeDecodingOutcome(entryID: entryID, into: channel)
+            // reports the MTP outcome and the step times of the call whatever the outcome: a call
+            // that was cancelled or threw reports what its passes recorded before they stopped.
+            await Self.emitCallOutcome(entryID: entryID, into: channel)
             try outcome.get()
         }
 
