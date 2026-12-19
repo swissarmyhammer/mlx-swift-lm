@@ -3,6 +3,7 @@
 import Foundation
 import MLX
 import Testing
+import os
 
 @testable import MLXGuidedGeneration
 
@@ -25,15 +26,27 @@ import Testing
 ///    only); `fresh_delta` adds the build and its GPU expansion, which is the
 ///    whole per-step cost of the mask.
 ///
-/// Opt-in (prints timings, asserts nothing):
-///   GUIDED_GEN_BENCH=1 xcodebuild test -scheme mlx-swift-lm-Package \
+/// It asserts nothing, and writes its timings to the unified log, as the
+/// package's other benchmarks do (`BenchmarkLog` in BenchmarkHelpers):
+///   xcodebuild test -scheme mlx-swift-lm-Package \
 ///     -destination 'platform=macOS' \
 ///     -only-testing:MLXGuidedGenerationTests/MaskBuildBenchmark
+/// Read the lines with
+/// `/usr/bin/log stream --level info --predicate 'subsystem == "com.apple.FoundationModels-MLX" AND category == "MaskBuildBenchmark"'`.
 @Suite(.serialized)
 struct MaskBuildBenchmark {
 
     /// Representative model logit dimensions: Qwen-small, Llama-3, Qwen-2.5, Qwen4, Gemma.
     static let vocabSizes = [32_000, 128_256, 151_936, 248_320, 256_000]
+
+    /// The log every result line of the benchmark goes to.
+    private static let logger = Logger(
+        subsystem: "com.apple.FoundationModels-MLX", category: "MaskBuildBenchmark")
+
+    /// Writes one result line to the unified log.
+    private static func log(_ text: String) {
+        logger.notice("\(text, privacy: .public)")
+    }
 
     private static func makeMaskWords(vocab: Int, allowed: Int) -> [UInt32] {
         var words = [UInt32](repeating: 0, count: (vocab + 31) / 32)
@@ -80,8 +93,8 @@ struct MaskBuildBenchmark {
         let warmup = 50
         let iters = 500
 
-        print("[MASKBENCH] === bitmaskToMLXArray build cost (calling-thread work) ===")
-        print("[MASKBENCH] vocab | build_us/call | us/200tok | us/500tok")
+        Self.log("[MASKBENCH] === bitmaskToMLXArray build cost (calling-thread work) ===")
+        Self.log("[MASKBENCH] vocab | build_us/call | us/200tok | us/500tok")
         for vocab in Self.vocabSizes {
             let words = Self.makeMaskWords(vocab: vocab, allowed: 256)
             var sink: MLXArray?
@@ -98,7 +111,7 @@ struct MaskBuildBenchmark {
                 }
                 let per = Self.microsPerCall(clock.now - start, iters: iters)
                 _ = sink?.shape
-                print(
+                Self.log(
                     "[MASKBENCH][build] \(vocab) | \(Self.f(per)) | \(Self.f(per * 200)) | \(Self.f(per * 500))"
                 )
             }
@@ -111,8 +124,8 @@ struct MaskBuildBenchmark {
         let warmup = 50
         let iters = 500
 
-        print("[MASKBENCH] === bitmaskToMLXArray with a reused [Float] buffer ===")
-        print("[MASKBENCH] vocab | reuse_us/call | us/200tok")
+        Self.log("[MASKBENCH] === bitmaskToMLXArray with a reused [Float] buffer ===")
+        Self.log("[MASKBENCH] vocab | reuse_us/call | us/200tok")
         for vocab in Self.vocabSizes {
             let words = Self.makeMaskWords(vocab: vocab, allowed: 256)
             var buffer = [Float](repeating: -.infinity, count: vocab)
@@ -128,7 +141,7 @@ struct MaskBuildBenchmark {
                 }
                 let per = Self.microsPerCall(clock.now - start, iters: iters)
                 _ = sink?.shape
-                print("[MASKBENCH][reuse] \(vocab) | \(Self.f(per)) | \(Self.f(per * 200))")
+                Self.log("[MASKBENCH][reuse] \(vocab) | \(Self.f(per)) | \(Self.f(per * 200))")
             }
         }
     }
@@ -148,8 +161,8 @@ struct MaskBuildBenchmark {
         let warmup = 20
         let iters = 200
 
-        print("[MASKBENCH] === applyMaskAndSample per-call (add + argmax/item) ===")
-        print(
+        Self.log("[MASKBENCH] === applyMaskAndSample per-call (add + argmax/item) ===")
+        Self.log(
             "[MASKBENCH] vocab | withMask_us | freshMask_us | nilMask_us | delta_us | fresh_delta_us"
         )
         for vocab in Self.vocabSizes {
@@ -190,7 +203,7 @@ struct MaskBuildBenchmark {
             }
             let nilMask = Self.microsPerCall(clock.now - start, iters: iters)
             _ = tok
-            print(
+            Self.log(
                 "[MASKBENCH][sample] \(vocab) | \(Self.f(withMask)) | \(Self.f(freshMask)) | \(Self.f(nilMask)) | \(Self.f(withMask - nilMask)) | \(Self.f(freshMask - nilMask))"
             )
         }
