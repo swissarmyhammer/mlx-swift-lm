@@ -607,6 +607,179 @@ final class MistralLarge5GDPAttention: Module {
 
 // MARK: - Sparse multi-query attention
 
+/// The cached keys or values of an attention or indexer cache, in float or packed by a
+/// quantized cache (`kvBits`).
+///
+/// A quantized cache refuses `update(keys:values:)`, and the sparse attention and the indexer
+/// read the keys themselves, so neither can hand the cache to the shared attention. Each read
+/// here works on the packed rows: the indexer scores through a quantized matmul, and the sparse
+/// attention dequantizes only the `topK` rows it gathers.
+struct MistralLarge5CachedRows {
+    /// The packing of a quantized cache.
+    struct Packing {
+        let groupSize: Int
+        let bits: Int
+        let mode: QuantizationMode
+    }
+
+    enum Storage {
+        /// `[B, heads, rows, D]`.
+        case dense(MLXArray)
+        /// The packed weights, the scales and the biases of `[B, heads, rows, D]`.
+        case quantized((MLXArray, MLXArray, MLXArray?), Packing)
+        /// The first rows, `[B, heads, M, D]`, then the first `tailCount` rows of a tail buffer,
+        /// `[B, heads, capacity, D]`, of a ``MistralLarge5KVCache``.
+        case split(main: MLXArray, tail: MLXArray, tailCount: Int)
+    }
+
+    let storage: Storage
+
+    /// The cached keys and values of one update.
+    struct Pair {
+        let keys: MistralLarge5CachedRows
+        let values: MistralLarge5CachedRows
+
+        /// Dense attention of `queries` over every cached row, through the quantized path
+        /// for a quantized cache.
+        ///
+        /// - Parameters:
+        ///   - queries: `[B, heads, L, D]`.
+        ///   - scale: The query scale.
+        ///   - mask: The attention mask.
+        /// - Returns: `[B, heads, L, Dv]`.
+        func attention(
+            queries: MLXArray, scale: Float, mask: MLXFast.ScaledDotProductAttentionMaskMode
+        ) -> MLXArray {
+            switch (keys.storage, values.storage) {
+            case (.quantized(let k, let packing), .quantized(let v, _)):
+                return quantizedCacheAttention(
+                    queries: queries, quantizedKeys: k, quantizedValues: v, scale: scale,
+                    mask: mask, groupSize: packing.groupSize, bits: packing.bits,
+                    mode: packing.mode)
+            default:
+                return MLXFast.scaledDotProductAttention(
+                    queries: queries, keys: keys.dense(dtype: queries.dtype),
+                    values: values.dense(dtype: queries.dtype), scale: scale, mask: mask)
+            }
+        }
+    }
+
+    /// Appends `keys` and `values` to `cache` and returns every cached row; with no cache, the
+    /// new rows alone.
+    ///
+    /// A cache the `kvBits` plan has not quantized yet (before `quantizedKVStart`) keeps its
+    /// rows in float, so each call checks the kind of the cache again.
+    static func update(_ cache: KVCache?, keys: MLXArray, values: MLXArray) -> Pair {
+        switch cache {
+        case let split as MistralLarge5KVCache:
+            let parts = split.append(keys: keys, values: values)
+            guard parts.tailCount > 0, let tailKeys = parts.tailKeys,
+                let tailValues = parts.tailValues
+            else {
+                return Pair(
+                    keys: .init(storage: .dense(parts.keys)),
+                    values: .init(storage: .dense(parts.values)))
+            }
+            return Pair(
+                keys: .init(
+                    storage: .split(main: parts.keys, tail: tailKeys, tailCount: parts.tailCount)),
+                values: .init(
+                    storage: .split(
+                        main: parts.values, tail: tailValues, tailCount: parts.tailCount)))
+        case let quantized as QuantizedKVCacheProtocol:
+            let (k, v) = quantized.updateQuantized(keys: keys, values: values)
+            let packing = Packing(
+                groupSize: quantized.groupSize, bits: quantized.bits, mode: quantized.mode)
+            return Pair(
+                keys: .init(storage: .quantized(k, packing)),
+                values: .init(storage: .quantized(v, packing)))
+        case let cache?:
+            let (k, v) = cache.update(keys: keys, values: values)
+            return Pair(keys: .init(storage: .dense(k)), values: .init(storage: .dense(v)))
+        case nil:
+            return Pair(keys: .init(storage: .dense(keys)), values: .init(storage: .dense(values)))
+        }
+    }
+
+    /// The count of cached rows.
+    var count: Int {
+        switch storage {
+        case .dense(let rows): rows.dim(2)
+        case .quantized(let packed, _): packed.0.dim(2)
+        case .split(let main, _, let tailCount): main.dim(2) + tailCount
+        }
+    }
+
+    /// The float rows as the sparse kernels read them: the first rows, and a buffer whose
+    /// first rows follow them, or `nil` for a quantized cache.
+    var kernelParts: (main: MLXArray, tail: MLXArray?)? {
+        switch storage {
+        case .dense(let rows): (rows, nil)
+        case .quantized: nil
+        case .split(let main, let tail, _): (main, tail)
+        }
+    }
+
+    /// The float rows of a dense or a split storage as one array; joining a split storage
+    /// copies every row.
+    private var joinedFloatRows: MLXArray? {
+        switch storage {
+        case .dense(let rows): rows
+        case .quantized: nil
+        case .split(let main, let tail, let tailCount):
+            concatenated([main, tail[.ellipsis, ..<tailCount, 0...]], axis: 2)
+        }
+    }
+
+    /// The rows in float.
+    func dense(dtype: DType) -> MLXArray {
+        switch storage {
+        case .dense, .split:
+            return joinedFloatRows!
+        case .quantized(let packed, let packing):
+            return dequantized(
+                packed.0, scales: packed.1, biases: packed.2, groupSize: packing.groupSize,
+                bits: packing.bits, mode: packing.mode, dtype: dtype)
+        }
+    }
+
+    /// The dot product of each query with each cached row.
+    ///
+    /// - Parameter queries: `[B, heads, L, D]`; the cache has one head, which broadcasts.
+    /// - Returns: `[B, heads, L, rows]`.
+    func dotProducts(_ queries: MLXArray) -> MLXArray {
+        switch storage {
+        case .dense, .split:
+            return matmul(queries, joinedFloatRows!.swappedAxes(-1, -2))
+        case .quantized(let packed, let packing):
+            return quantizedMM(
+                queries, packed.0, scales: packed.1, biases: packed.2, transpose: true,
+                groupSize: packing.groupSize, bits: packing.bits, mode: packing.mode)
+        }
+    }
+
+    /// The rows at `positions` of the first head of batch `batch`, in float.
+    ///
+    /// - Parameters:
+    ///   - positions: The row positions, any shape.
+    ///   - batch: The batch index.
+    ///   - dtype: The float type of a dequantized row.
+    /// - Returns: `positions.shape + [D]`.
+    func rows(_ positions: MLXArray, batch: Int, dtype: DType) -> MLXArray {
+        switch storage {
+        case .dense, .split:
+            return take(joinedFloatRows![batch, 0], positions, axis: 0)
+        case .quantized(let packed, let packing):
+            return dequantized(
+                take(packed.0[batch, 0], positions, axis: 0),
+                scales: take(packed.1[batch, 0], positions, axis: 0),
+                biases: packed.2.map { take($0[batch, 0], positions, axis: 0) },
+                groupSize: packing.groupSize, bits: packing.bits, mode: packing.mode,
+                dtype: dtype)
+        }
+    }
+}
+
 /// The NoPE DSA lightning indexer: it selects the keys each query of a sparse attention layer
 /// attends to.
 final class MistralLarge5Indexer: Module {
@@ -655,21 +828,20 @@ final class MistralLarge5Indexer: Module {
         let newKeys = kNorm(wk(x)).reshaped(batch, 1, length, headDim)
         let weights = weightsProj(x).asType(.float32) * weightsScale
         // The cache keeps no values: it stores the keys twice, a few hundred bytes a token.
-        let parts = MistralLarge5KVParts.appending(to: cache, keys: newKeys, values: newKeys)
-        let keyCount = parts.count
+        let keys = MistralLarge5CachedRows.update(cache, keys: newKeys, values: newKeys).keys
+        let keyCount = keys.count
         guard topK < keyCount else { return nil }
 
         let offset = keyCount - length
         if usesKernels, length <= MistralLarge5SparseKernel.mostRows,
-            MistralLarge5SparseKernel.canScore(q: q, keys: parts.keys)
+            let parts = keys.kernelParts,
+            MistralLarge5SparseKernel.canScore(q: q, keys: parts.main)
         {
             let scores = MistralLarge5SparseKernel.scores(
-                q: q, weights: weights, keys: parts.keys, tailKeys: parts.tailKeys,
-                offset: offset)
+                q: q, weights: weights, keys: parts.main, tailKeys: parts.tail, offset: offset)
             return argPartition(-scores, kth: topK - 1, axis: -1)[.ellipsis, ..<topK]
                 .asType(.int32)
         }
-        let keysT = parts.joined().keys.swappedAxes(-1, -2)
         // `arange` makes the positions on the GPU. An `MLXArray` of a Swift range fills them on
         // the CPU one at a time, approximately 4 ms for 80k keys in each layer and token.
         let keyPositions = MLXArray.arange(0, keyCount, dtype: .int32)[.newAxis, .newAxis, 0...]
@@ -678,7 +850,7 @@ final class MistralLarge5Indexer: Module {
         while start < length {
             let end = min(length, start + Self.scoredRowsPerChunk)
             let qChunk = q[0..., start ..< end].transposed(0, 2, 1, 3)
-            let dots = matmul(qChunk, keysT).asType(.float32)
+            let dots = keys.dotProducts(qChunk).asType(.float32)
             let wChunk = weights[0..., start ..< end].transposed(0, 2, 1)[.ellipsis, .newAxis]
             var scores = (maximum(dots, 0) * wChunk).sum(axis: 1)
             // A chunk whose first query sees every key (a decode step) needs no causal mask.
@@ -745,10 +917,15 @@ final class MistralLarge5Attention: Module {
     ///
     /// A sparse layer keeps its keys in ``MistralLarge5KVCache``s, whose short writes do not copy
     /// the full cache. A dense layer reads its keys as one array at each step, thus it keeps a
-    /// `KVCacheSimple`.
-    func makeCache() -> KVCache {
-        indexer == nil
-            ? KVCacheSimple() : CacheList(MistralLarge5KVCache(), MistralLarge5KVCache())
+    /// `KVCacheSimple`. So does a sparse layer under a KV cache plan (`kvBits`, a KV scheme or a
+    /// capacity): the plan converts only `KVCacheSimple`s.
+    ///
+    /// - Parameter usesPlan: Whether a KV cache plan converts the cache.
+    func makeCache(usesPlan: Bool = false) -> KVCache {
+        if indexer == nil || usesPlan {
+            return indexer == nil ? KVCacheSimple() : CacheList(KVCacheSimple(), KVCacheSimple())
+        }
+        return CacheList(MistralLarge5KVCache(), MistralLarge5KVCache())
     }
 
     /// - Parameters:
@@ -764,39 +941,39 @@ final class MistralLarge5Attention: Module {
         let qkv = qkvProj(x)
         let queries = qkv[.ellipsis, ..<querySize].reshaped(batch, length, heads, headDim)
             .transposed(0, 2, 1, 3)
-        let newKeys = qkv[.ellipsis, querySize ..< (querySize + keySize)].reshaped(
+        let keys = qkv[.ellipsis, querySize ..< (querySize + keySize)].reshaped(
             batch, length, kvHeads, headDim
         ).transposed(0, 2, 1, 3)
-        let newValues = qkv[.ellipsis, (querySize + keySize)...].reshaped(
+        let values = qkv[.ellipsis, (querySize + keySize)...].reshaped(
             batch, length, kvHeads, valueHeadDim
         ).transposed(0, 2, 1, 3)
 
         let list = indexer == nil ? nil : cache as? CacheList
-        let parts = MistralLarge5KVParts.appending(
-            to: indexer == nil ? cache : list?[0], keys: newKeys, values: newValues)
+        let kvCache = indexer == nil ? cache : list?[0]
+        let cached = MistralLarge5CachedRows.update(kvCache, keys: keys, values: values)
         let selected = indexer?(x, cache: list?[1])
 
         if let selected, usesKernels, length <= MistralLarge5SparseKernel.mostRows {
             let rowQueries = qkv[.ellipsis, ..<querySize].reshaped(batch, length, heads, headDim)
-            if MistralLarge5SparseKernel.canAttend(
-                queries: rowQueries, keys: parts.keys, values: parts.values, selected: selected)
+            if let keyParts = cached.keys.kernelParts, let valueParts = cached.values.kernelParts,
+                MistralLarge5SparseKernel.canAttend(
+                    queries: rowQueries, keys: keyParts.main, values: valueParts.main,
+                    selected: selected)
             {
                 let output = MistralLarge5SparseKernel.attend(
-                    queries: rowQueries, keys: parts.keys, values: parts.values,
-                    tailKeys: parts.tailKeys, tailValues: parts.tailValues, selected: selected,
-                    offset: parts.count - length, scale: scale)
+                    queries: rowQueries, keys: keyParts.main, values: valueParts.main,
+                    tailKeys: keyParts.tail, tailValues: valueParts.tail, selected: selected,
+                    offset: cached.keys.count - length, scale: scale)
                 return oProj(output.reshaped(batch, length, heads * valueHeadDim))
             }
         }
 
-        let (keys, values) = parts.joined()
         let output: MLXArray
         if let selected {
             output = sparseAttention(
-                queries: queries, keys: keys, values: values, selected: selected)
+                queries: queries, keys: cached.keys, values: cached.values, selected: selected)
         } else {
-            output = MLXFast.scaledDotProductAttention(
-                queries: queries, keys: keys, values: values, scale: scale, mask: mask)
+            output = cached.attention(queries: queries, scale: scale, mask: mask)
         }
         return oProj(
             output.transposed(0, 2, 1, 3).reshaped(batch, length, heads * valueHeadDim))
@@ -806,16 +983,17 @@ final class MistralLarge5Attention: Module {
     ///
     /// - Parameters:
     ///   - queries: `[B, heads, L, D]`.
-    ///   - keys: `[B, 1, keys, D]`.
-    ///   - values: `[B, 1, keys, Dv]`.
+    ///   - keys: The cached keys, `[B, 1, keys, D]`.
+    ///   - values: The cached values, `[B, 1, keys, Dv]`.
     ///   - selected: The selected key positions, `[B, L, topK]`.
     /// - Returns: `[B, heads, L, Dv]`.
     private func sparseAttention(
-        queries: MLXArray, keys: MLXArray, values: MLXArray, selected: MLXArray
+        queries: MLXArray, keys: MistralLarge5CachedRows, values: MistralLarge5CachedRows,
+        selected: MLXArray
     ) -> MLXArray {
         let batch = queries.dim(0)
         let length = queries.dim(2)
-        let keyCount = keys.dim(2)
+        let keyCount = keys.count
         let topK = selected.dim(-1)
         let offset = keyCount - length
         let queryPositions = MLXArray.arange(offset, keyCount, dtype: .int32)[
@@ -824,17 +1002,16 @@ final class MistralLarge5Attention: Module {
 
         var batchOutputs: [MLXArray] = []
         for b in 0 ..< batch {
-            let flatKeys = keys[b, 0]
-            let flatValues = values[b, 0]
             var chunks: [MLXArray] = []
             var start = 0
             while start < length {
                 let end = min(length, start + Self.sparseRowsPerChunk)
                 let rows = end - start
                 let idx = selected[b, start ..< end]
-                let keySel = take(flatKeys, idx, axis: 0).reshaped(rows, 1, topK, headDim)
-                let valueSel = take(flatValues, idx, axis: 0).reshaped(
-                    rows, 1, topK, valueHeadDim)
+                let keySel = keys.rows(idx, batch: b, dtype: queries.dtype)
+                    .reshaped(rows, 1, topK, headDim)
+                let valueSel = values.rows(idx, batch: b, dtype: queries.dtype)
+                    .reshaped(rows, 1, topK, valueHeadDim)
                 let q = queries[b, 0..., start ..< end].transposed(1, 0, 2).reshaped(
                     rows, heads, 1, headDim)
                 let mask = valid[b, start ..< end].reshaped(rows, 1, 1, topK)
@@ -897,9 +1074,11 @@ final class MistralLarge5DecoderLayer: Module {
     }
 
     /// The cache of the block: a `MambaCache` for a GDP mixer, the attention cache otherwise.
-    func makeCache() -> KVCache {
+    ///
+    /// - Parameter usesPlan: Whether a KV cache plan converts the attention caches.
+    func makeCache(usesPlan: Bool = false) -> KVCache {
         switch selfAttn {
-        case let attention as MistralLarge5Attention: attention.makeCache()
+        case let attention as MistralLarge5Attention: attention.makeCache(usesPlan: usesPlan)
         default: MambaCache()
         }
     }
@@ -1230,11 +1409,13 @@ public final class MistralLarge5Model: Module, LLMModel, KVCacheDimensionProvide
     }
 
     /// One cache per block: a `MambaCache` for a GDP block, a `KVCacheSimple` for an attention
-    /// block, and a `CacheList` of two ``MistralLarge5KVCache``s, the K/V cache and the indexer
-    /// key cache, for an attention
-    /// block with an indexer.
+    /// block, and a `CacheList` of the K/V cache and the indexer key cache for an attention
+    /// block with an indexer. These are two ``MistralLarge5KVCache``s, or two `KVCacheSimple`s
+    /// when `parameters` set a KV cache plan (`kvBits`, a KV scheme or a capacity), which
+    /// converts only `KVCacheSimple`s.
     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
-        model.layers.map { $0.makeCache() }
+        let usesPlan = (try? parameters?.resolvedKVCacheConfiguration()) != nil
+        return model.layers.map { $0.makeCache(usesPlan: usesPlan) }
     }
 
     /// The MTP head, the vision encoder and its projector, which this text model never reads.
@@ -1250,6 +1431,31 @@ public final class MistralLarge5Model: Module, LLMModel, KVCacheDimensionProvide
     public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
         try prepareCheckpoint(ModelCheckpoint(weights: weights)).weights
     }
+}
+
+extension MistralLarge5Model {
+    /// The `[THINK]` / `[/THINK]` reasoning of the `mistral_large5` chat template.
+    public var reasoningConfig: ReasoningConfig? { .mistralLarge5 }
+}
+
+extension ReasoningConfig {
+    /// The reasoning protocol of `mistral_large5` (NemoChonk): the model opens `[THINK]` itself
+    /// after `[/INST]` and closes it with `[/THINK]`. Neither marker is a special token, so both
+    /// reach the detokenized text.
+    ///
+    /// The template has no off switch: `enable_thinking: false`, and a `reasoning_effort` of
+    /// `none` or `minimal`, all render `reasoning_effort: low`, and at `low` the model still
+    /// writes a short `[THINK]` block. Thinking is thus `alwaysOn`; a caller lowers its effort
+    /// through the `reasoning_effort` template value.
+    ///
+    /// A tool call may open before `[/THINK]`, so `[TOOL_CALLS]` also ends a reasoning span.
+    /// The template writes the `reasoning_content` of a past turn back inside `[THINK]` and
+    /// `[/THINK]`, where the model wrote it, so the history replays the reasoning and a later
+    /// round extends the prompt cache.
+    public static let mistralLarge5 = ReasoningConfig(
+        startDelimiter: "[THINK]", endDelimiter: "[/THINK]", promptStrategy: .alwaysOn,
+        implicitEndDelimiters: ["[TOOL_CALLS]"], replaysReasoningIntoHistory: true,
+        replaysUnclosedReasoningIntoHistory: true)
 }
 
 extension MistralLarge5Model: SpeculativeCacheRewindModel {

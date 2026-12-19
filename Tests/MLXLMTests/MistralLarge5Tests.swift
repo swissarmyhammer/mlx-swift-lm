@@ -40,15 +40,15 @@ enum MistralLarge5TinyFixture {
         }
         """
 
-    static func configuration() throws -> MistralLarge5Configuration {
+    static func configuration(json: String = json) throws -> MistralLarge5Configuration {
         try JSONDecoder().decode(MistralLarge5Configuration.self, from: Data(json.utf8))
     }
 
     /// A model with seeded random weights; the router biases and the wide-residual logits are
     /// random too, so that no stream weight is the 0.5 of a zero logit.
-    static func model() throws -> MistralLarge5Model {
+    static func model(json: String = json) throws -> MistralLarge5Model {
         MLXRandom.seed(7)
-        let model = MistralLarge5Model(try configuration())
+        let model = MistralLarge5Model(try configuration(json: json))
         var updates: [(String, MLXArray)] = []
         for (key, value) in model.parameters().flattened()
         where key.hasSuffix("_logit") || key.hasSuffix("router_biases") {
