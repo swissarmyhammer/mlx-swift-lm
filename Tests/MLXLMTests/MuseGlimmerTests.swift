@@ -69,6 +69,18 @@ struct MuseGlimmerConfigurationTests {
         try JSONDecoder().decode(MuseGlimmerConfiguration.self, from: Data(json.utf8))
     }
 
+    /// Muse Glimmer 1.5 sets `use_ij_pos_encoding`. A 1.0 config does not have the
+    /// key, and must keep the 1.0 order.
+    @Test("use_ij_pos_encoding selects the order of the position table")
+    func ijPositionEncodingFlag() throws {
+        #expect(try !Self.decode(Self.derivedJSON).visionConfiguration.usesIJPositionEncoding)
+        let version15 = Self.derivedJSON.replacingOccurrences(
+            of: #""layer_norm_eps": 1e-05,"#,
+            with: #""layer_norm_eps": 1e-05, "use_ij_pos_encoding": true,"#)
+        #expect(version15 != Self.derivedJSON)
+        #expect(try Self.decode(version15).visionConfiguration.usesIJPositionEncoding)
+    }
+
     @Test("derives the 3:1 sliding/full text pattern with a full final layer")
     func derivedTextLayerTypes() throws {
         let config = try Self.decode(Self.derivedJSON).textConfiguration
@@ -573,7 +585,7 @@ struct MuseGlimmerVisionIndexTests {
                 (MLXArray(0 ..< Int32(4096)).asType(.float32)
                 / 1000.0).reshaped(side * side, 4)
             let value = museInterpolatedPositionEmbeddings(
-                grid: [THW(1, 2, 3)], side: side
+                grid: [THW(1, 2, 3)], side: side, ijOrder: true
             ) { table[$0] }
             let expected: [Float] = [
                 0.979333401, 0.980333328, 0.981333375, 0.982333362, 1.02200007, 1.023, 1.02400005,
@@ -585,6 +597,37 @@ struct MuseGlimmerVisionIndexTests {
             #expect(actual.count == expected.count)
             for (a, e) in zip(actual, expected) { #expect(abs(a - e) < 1e-5) }
         }
+    }
+
+    /// Muse Glimmer 1.0 samples the table with `meshgrid(indexing: "xy")`, thus the
+    /// height and the width change roles. The values are from mlx-vlm 0.8.5 with
+    /// `use_ij_pos_encoding` false.
+    @Test("1.0 position embeddings swap the height and the width as the reference does")
+    func positionEmbeddingsXYOrder() {
+        let side = 32
+        let table =
+            (MLXArray(0 ..< Int32(4096)).asType(.float32)
+            / 1000.0).reshaped(side * side, 4)
+        let value = museInterpolatedPositionEmbeddings(
+            grid: [THW(1, 2, 3)], side: side, ijOrder: false
+        ) { table[$0] }
+        let expected: [Float] = [
+            0.64866668, 0.64966667, 0.65066671, 0.6516667, 0.71266669, 0.71366668, 0.71466666,
+            0.71566665, 2.01399994, 2.0150001, 2.01600003, 2.01699996, 2.07800007, 2.079,
+            2.07999992, 2.08100009, 3.37933349, 3.38033342, 3.38133383, 3.38233328, 3.44333315,
+            3.44433355, 3.44533348, 3.44633341,
+        ]
+        let actual = value.reshaped(-1).asArray(Float.self)
+        #expect(actual.count == expected.count)
+        for (a, e) in zip(actual, expected) { #expect(abs(a - e) < 1e-5) }
+
+        // A square grid gives the same values in the two orders.
+        let square = { (ijOrder: Bool) in
+            museInterpolatedPositionEmbeddings(
+                grid: [THW(1, 4, 4)], side: side, ijOrder: ijOrder
+            ) { table[$0] }
+        }
+        #expect(allClose(square(true), square(false)).item(Bool.self))
     }
 }
 
@@ -881,6 +924,86 @@ struct MuseGlimmerForwardTests {
                 cache: try model.newCache(parameters: nil), state: nil,
                 prefill: PrefillParameters())
         }
+    }
+
+    /// A prefill of the whole prompt and a token-by-token decode must give the same
+    /// logits at each position, also past the sliding window of 8.
+    @Test("prefill and token-by-token decode give the same logits")
+    func prefillMatchesStepwiseDecode() throws {
+        MLXRandom.seed(11)
+        let model = try Self.model()
+        eval(model)
+        let ids = (0 ..< 20).map { Int32(($0 * 7 + 3) % 60) }
+
+        let prefillLogits = model(
+            MLXArray(ids).expandedDimensions(axis: 0),
+            cache: try model.newCache(parameters: nil)
+        ).asType(.float32)
+
+        let cache = try model.newCache(parameters: nil)
+        var steps: [MLXArray] = []
+        for id in ids {
+            steps.append(model(MLXArray([id]).expandedDimensions(axis: 0), cache: cache))
+        }
+        let stepLogits = concatenated(steps, axis: 1).asType(.float32)
+
+        #expect(prefillLogits.shape == [1, ids.count, 64])
+        #expect(stepLogits.shape == prefillLogits.shape)
+        let difference = abs(prefillLogits - stepLogits).max().item(Float.self)
+        #expect(difference < 1e-3, "largest difference \(difference)")
+    }
+
+    /// The flag must reach the patch embedder: with the same weights, a non-square
+    /// image gives different logits in the two orders, and a square image does not.
+    @Test("use_ij_pos_encoding changes the image features of a non-square image only")
+    func ijPositionEncodingReachesTheVisionTower() throws {
+        MLXRandom.seed(5)
+        let xyModel = try Self.model()
+        let ijJSON = Self.tinyJSON.replacingOccurrences(
+            of: #""pos_emb_width": 32"#,
+            with: #""pos_emb_width": 32, "use_ij_pos_encoding": true"#)
+        #expect(ijJSON != Self.tinyJSON)
+        let ijModel = MuseGlimmer(
+            try JSONDecoder().decode(MuseGlimmerConfiguration.self, from: Data(ijJSON.utf8)))
+        ijModel.update(parameters: xyModel.parameters())
+        // A position table with large values, so that the position order controls
+        // the output.
+        let table = MLXRandom.normal([32 * 32, 16]) * 10
+        for model in [xyModel, ijModel] {
+            model.update(
+                parameters: ModuleParameters.unflattened([
+                    "vision_tower.patch_embedder.position_embedding_table.weight": table
+                ]))
+        }
+
+        func logits(_ model: MuseGlimmer, grid: THW) throws -> MLXArray {
+            let merged = grid.product / 4
+            let ids = [Int32(1)] + Array(repeating: Int32(7), count: merged) + [Int32(3)]
+            let tokens = MLXArray(ids).expandedDimensions(axis: 0)
+            let pixels = MLXArray.zeros([grid.product, 2 * 3 * 14 * 14], dtype: .float32)
+            let result = try model.prepare(
+                LMInput(
+                    text: .init(tokens: tokens, mask: ones(like: tokens).asType(.int8)),
+                    image: .init(pixels: pixels, frames: [grid])),
+                cache: try model.newCache(parameters: nil), state: nil,
+                prefill: PrefillParameters())
+            guard case .logits(let output) = result else {
+                throw MuseGlimmerTestError.expectedLogits
+            }
+            return output.logits.asType(.float32)
+        }
+
+        let nonSquare = THW(1, 2, 4)
+        let nonSquareDifference = abs(
+            try logits(xyModel, grid: nonSquare) - logits(ijModel, grid: nonSquare)
+        ).max().item(Float.self)
+        #expect(nonSquareDifference > 1e-3)
+
+        let square = THW(1, 4, 4)
+        let squareDifference = abs(
+            try logits(xyModel, grid: square) - logits(ijModel, grid: square)
+        ).max().item(Float.self)
+        #expect(squareDifference < 1e-4)
     }
 
     @Test("cache mix follows layer types: rotating for sliding, standard for full")
@@ -1218,6 +1341,13 @@ struct MuseGlimmerAgenticProtocolTests {
         #expect(VLMRegistry.museGlimmer30B4bit.reasoningConfig == OnyxReasoningProtocol.glimmer)
         #expect(VLMRegistry.museGlimmer30B4bit.extraEOSTokens.contains("<|eot|>"))
         #expect(VLMRegistry.museGlimmer30B4bit.extraEOSTokens.contains("<|end_of_text|>"))
+
+        let version15 = VLMRegistry.museGlimmer1_5_30B4bit
+        #expect(version15.name == "mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit")
+        #expect(version15.toolCallFormat == .atem)
+        #expect(version15.reasoningConfig == OnyxReasoningProtocol.glimmer)
+        #expect(Set(version15.extraEOSTokens) == ["<|eot|>", "<|end_of_text|>"])
+        #expect(VLMRegistry.all().contains { $0.name == version15.name })
     }
 
     /// A budget cut must force the frame boundary and nothing else: the model
@@ -1387,6 +1517,53 @@ struct MuseGlimmerAgenticProtocolTests {
             }
         }
         #expect(answer == [.response("sunny")])
+    }
+
+    /// Muse Glimmer 1.5 adds the `commentary` recipient: a visible update before or
+    /// between tool calls. Its text is part of the answer, and it is not a tool call.
+    @Test("an Onyx commentary frame is visible text, not a tool call")
+    func commentaryFrameIsVisibleText() throws {
+        let tokenizer = OnyxTestTokenizer()
+        var decoder = try #require(
+            ToolCallFormat.atem.makeProtocolTokenStreamDecoder(
+                tokenizer: tokenizer, tools: Self.tools, stopStrings: []))
+        let payload =
+            #"<atem:function_calls><atem:invoke name="weather.get">"#
+            + #"<atem:parameter name="days">3</atem:parameter></atem:invoke></atem:function_calls>"#
+        let tokens = [
+            tokenizer.id(" to=self"), tokenizer.message, tokenizer.id("private plan"),
+            tokenizer.eom,
+            tokenizer.start, tokenizer.id("assistant to=commentary"), tokenizer.message,
+            tokenizer.id("I will check the weather."), tokenizer.eom,
+            tokenizer.start, tokenizer.id("assistant to=weather.get"), tokenizer.message,
+            tokenizer.id(payload), tokenizer.eot,
+        ]
+        var events: [TokenStreamEvent] = []
+        for token in tokens {
+            _ = decoder.push(token) {
+                events.append($0)
+                return true
+            }
+        }
+        _ = decoder.finish {
+            events.append($0)
+            return true
+        }
+
+        #expect(events.contains(.reasoning("private plan")))
+        #expect(events.contains(.response("I will check the weather.")))
+        let calls = events.compactMap { event -> ToolCall? in
+            if case .toolCall(let call) = event { return call }
+            return nil
+        }
+        #expect(calls.map(\.function.name) == ["weather.get"])
+        let problems = events.filter { event in
+            switch event {
+            case .rejectedToolCall, .protocolError: true
+            default: false
+            }
+        }
+        #expect(problems.isEmpty, "\(problems)")
     }
 
     @Test("the Onyx decoder can end for steering only after private or visible text")
@@ -1769,6 +1946,40 @@ struct MuseGlimmerOnyxCacheTests {
         #expect(represented == live + Array(prompt[10...]))
     }
 
+    /// The Muse Glimmer 1.5 template renders the text of a tool-call message as a
+    /// `commentary` frame before the call. That frame is not a committed call.
+    @Test("a commentary frame before the call is not counted as a tool frame")
+    func commentaryFrameIsNotACall() throws {
+        let tokenizer = OnyxTestTokenizer()
+        let rule = try #require(OnyxToolRestartRule(tokenizer: tokenizer))
+        let prompt = [
+            tokenizer.start, tokenizer.id("assistant to=commentary"), tokenizer.message,
+            tokenizer.id("I will check."), tokenizer.eom,
+            tokenizer.start, tokenizer.id("assistant to=weather.get"), tokenizer.message,
+            tokenizer.id("call"), tokenizer.eot,
+            tokenizer.start, tokenizer.id("tool weather.get"), tokenizer.message,
+            tokenizer.id("sunny"), tokenizer.eot,
+        ]
+        let live = [1, 2, tokenizer.id("private plan"), tokenizer.eot]
+        let turn = PromptCacheTurn(
+            promptTokens: prompt,
+            isToolResultContinuation: true,
+            structuredToolCallCount: 1)
+        let cache = PromptCacheState(
+            cachedTokens: live,
+            processedTokenCount: live.count,
+            mainCacheIsAligned: true,
+            maxTrimCount: live.count)
+
+        let decision = try #require(rule.reuse(turn: turn, cache: cache))
+        guard case .appendSuffix(let suffixStart, let represented, _) = decision else {
+            Issue.record("expected a suffix splice after the one tool frame")
+            return
+        }
+        #expect(suffixStart == 10)
+        #expect(represented == live + Array(prompt[10...]))
+    }
+
     @Test("refuses ambiguous or non-committed Onyx restarts")
     func failClosedCacheReuse() throws {
         let tokenizer = OnyxTestTokenizer()
@@ -1797,6 +2008,10 @@ struct MuseGlimmerOnyxCacheTests {
         uncommitted.previousGenerationUncommittedTokens = [tokenizer.id("not eot")]
         #expect(rule.reuse(turn: uncommitted, cache: cache) == nil)
     }
+}
+
+private enum MuseGlimmerTestError: Error {
+    case expectedLogits
 }
 
 private final class OnyxTestTokenizer: Tokenizer, @unchecked Sendable {

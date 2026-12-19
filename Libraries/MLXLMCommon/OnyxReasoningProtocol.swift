@@ -22,6 +22,8 @@ public enum OnyxReasoningProtocol {
     /// transition. Measured on `Muse-Glimmer-30B-4bit`: over 20 forced cuts the
     /// model always answered the user and never resumed reasoning, while also
     /// forcing an answer header pushed scratch work into the user-visible
-    /// answer.
+    /// answer. Measured on `Muse-Glimmer-1.5-30B-MLX-4bit` with
+    /// `reasoning_effort` high: over 20 forced cuts (4 prompts, after 4 to 96
+    /// reasoning tokens) the model always opened `assistant to=user` next.
     public static let glimmer = frames.declaringBudgetTransition(.immediate)
 }

@@ -3,6 +3,9 @@
 private enum OnyxRecipient: Equatable {
     case reasoning
     case user
+    /// A user-visible update between tool calls (Muse Glimmer 1.5 and later). The
+    /// turn continues after it, but its text is part of the answer.
+    case commentary
     case tool(String)
     case unknown
 }
@@ -136,6 +139,7 @@ private struct OnyxFrameParser {
         switch recipient {
         case .reasoning: "reasoning"
         case .user: "user"
+        case .commentary: "commentary"
         case .tool(let name): "tool \(name)"
         case .unknown: "unknown-recipient"
         }
@@ -153,6 +157,7 @@ private struct OnyxFrameParser {
         switch recipient {
         case "self": return OnyxHeader(recipient: .reasoning)
         case "user": return OnyxHeader(recipient: .user)
+        case "commentary": return OnyxHeader(recipient: .commentary)
         case "": return OnyxHeader(recipient: .unknown)
         default: return OnyxHeader(recipient: .tool(recipient))
         }
@@ -214,7 +219,7 @@ private struct OnyxProtocolDecoder {
                     endsInVisibleText = text.last?.isWhitespace == false
                     return .reasoning(text)
                 }
-            case .user:
+            case .user, .commentary:
                 isInsideReasoning = false
                 responseDetokenizer.append(token: token)
                 if let text = responseDetokenizer.next(), !text.isEmpty {
@@ -232,7 +237,7 @@ private struct OnyxProtocolDecoder {
                 let text = reasoningDetokenizer.finish()
                 reasoningDetokenizer = tokenizer.makeStreamingDetokenizer()
                 return text.map(TokenStreamEvent.reasoning)
-            case .user:
+            case .user, .commentary:
                 let text = responseDetokenizer.finish()
                 responseDetokenizer = tokenizer.makeStreamingDetokenizer()
                 return text.map(TokenStreamEvent.response)

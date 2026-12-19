@@ -151,6 +151,13 @@ public struct MuseGlimmerVisionConfiguration: Codable, Sendable {
     public let positionEmbeddingHeight: Int
     public let positionEmbeddingWidth: Int
     public let layerNormEps: Float
+
+    /// The axis order of the learned position table.
+    ///
+    /// When `true` (Muse Glimmer 1.5 and later), the table is sampled in row-major
+    /// `ij` order. When `false` (Muse Glimmer 1.0), the reference samples it with
+    /// `meshgrid(indexing: "xy")`, thus the height and the width change roles.
+    public let usesIJPositionEncoding: Bool
     public var ropeTheta: Float { ropeParameters?["rope_theta"]?.asFloat() ?? 10_000.0 }
 
     public let ropeParameters: [String: StringOrNumber]?
@@ -172,6 +179,7 @@ public struct MuseGlimmerVisionConfiguration: Codable, Sendable {
         case layerNormEps = "layer_norm_eps"
         case layerTypes = "layer_types"
         case ropeParameters = "rope_parameters"
+        case usesIJPositionEncoding = "use_ij_pos_encoding"
     }
 
     public init(from decoder: Decoder) throws {
@@ -195,6 +203,8 @@ public struct MuseGlimmerVisionConfiguration: Codable, Sendable {
             try container.decodeIfPresent(Int.self, forKey: .positionEmbeddingWidth) ?? 32
         self.layerNormEps =
             try container.decodeIfPresent(Float.self, forKey: .layerNormEps) ?? 1e-5
+        self.usesIJPositionEncoding =
+            try container.decodeIfPresent(Bool.self, forKey: .usesIJPositionEncoding) ?? false
 
         self.ropeParameters =
             try container.decodeIfPresent(
@@ -756,8 +766,13 @@ func museFusedSDPA(_ q: MLXArray, _ k: MLXArray, _ v: MLXArray, scale: Float) ->
 ///
 /// `lookup` performs the table gather, so the caller can hand in an `Embedding`
 /// module (the model) or index a raw array (the tests).
+///
+/// When `ijOrder` is `false` (Muse Glimmer 1.0), the height and the width of each
+/// frame change roles before the sampling, as in the reference. The output rows
+/// then go through the swapped grid in raster order. This is the order that the
+/// 1.0 checkpoints were trained with.
 func museInterpolatedPositionEmbeddings(
-    grid: [THW], side: Int, lookup: (MLXArray) -> MLXArray
+    grid: [THW], side: Int, ijOrder: Bool, lookup: (MLXArray) -> MLXArray
 ) -> MLXArray {
     let total = grid.reduce(0) { $0 + $1.product }
     var indices = [Int32](repeating: 0, count: 4 * total)
@@ -784,7 +799,7 @@ func museInterpolatedPositionEmbeddings(
 
     var cursor = 0
     for frame in grid {
-        let (t, h, w) = (frame.t, frame.h, frame.w)
+        let (t, h, w) = ijOrder ? (frame.t, frame.h, frame.w) : (frame.t, frame.w, frame.h)
         let (h0, h1, dh, validH0, validH1) = axis(h)
         let (w0, w1, dw, validW0, validW1) = axis(w)
         let frameCount = h * w
@@ -866,6 +881,7 @@ private class MuseGlimmerPatchEmbedder: Module {
     @ModuleInfo(key: "position_embedding_table") var positionEmbeddingTable: Embedding
 
     let side: Int
+    let ijOrder: Bool
 
     init(_ config: MuseGlimmerVisionConfiguration) {
         let patchDim = config.patchTemporal * 3 * config.patchSize * config.patchSize
@@ -874,12 +890,15 @@ private class MuseGlimmerPatchEmbedder: Module {
             embeddingCount: config.positionEmbeddingHeight * config.positionEmbeddingWidth,
             dimensions: config.hiddenSize)
         self.side = config.positionEmbeddingHeight
+        self.ijOrder = config.usesIJPositionEncoding
         super.init()
     }
 
     func callAsFunction(_ pixelValues: MLXArray, grid: [THW]) -> MLXArray {
         let embeddings = patchEmbedding(pixelValues)
-        let positions = museInterpolatedPositionEmbeddings(grid: grid, side: side) {
+        let positions = museInterpolatedPositionEmbeddings(
+            grid: grid, side: side, ijOrder: ijOrder
+        ) {
             positionEmbeddingTable($0)
         }.asType(embeddings.dtype)
         return embeddings + positions

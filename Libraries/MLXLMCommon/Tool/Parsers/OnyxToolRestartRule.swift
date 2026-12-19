@@ -84,7 +84,8 @@ struct OnyxToolRestartRule: PromptCacheReuseRule {
                 let to = fields.dropFirst().first(where: { $0.hasPrefix("to=") })
             {
                 let recipient = to.dropFirst(3)
-                if recipient != "self", recipient != "user", !recipient.isEmpty {
+                // A `commentary` frame is visible text before a call, not a call.
+                if !["self", "user", "commentary"].contains(recipient), !recipient.isEmpty {
                     commits.append(terminator)
                 }
             }

@@ -343,6 +343,18 @@ public class VLMRegistry: AbstractModelRegistry, @unchecked Sendable {
         reasoningConfig: OnyxReasoningProtocol.glimmer
     )
 
+    /// Muse Glimmer 1.5, 4-bit affine. The text model is the same as in 1.0. The
+    /// chat template selects the reasoning budget with `reasoning_effort`
+    /// (`low`, `medium`, `high` or `xhigh`, the default) and adds the
+    /// `commentary` recipient.
+    static public let museGlimmer1_5_30B4bit = ModelConfiguration(
+        id: "mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit",
+        defaultPrompt: "Describe the image in English",
+        extraEOSTokens: ["<|eot|>", "<|end_of_text|>"],
+        toolCallFormat: .atem,
+        reasoningConfig: OnyxReasoningProtocol.glimmer
+    )
+
     /// Model configuration for the MiniMax-M3-4bit quantized checkpoint
     /// (`mlx-community/MiniMax-M3-4bit`).
     static public let minimaxM34bit = ModelConfiguration(
@@ -384,6 +396,7 @@ public class VLMRegistry: AbstractModelRegistry, @unchecked Sendable {
             qwen3_8_27B_8bit,
             bonsai2_27B_ternary_2bit,
             museGlimmer30B4bit,
+            museGlimmer1_5_30B4bit,
             minimaxM34bit,
             graniteDoclingV2_500M,
             graniteDoclingV2_2B_8bit,
