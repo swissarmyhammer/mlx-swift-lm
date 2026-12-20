@@ -5,7 +5,9 @@ import Metal
 import XCTest
 
 /// ``MetalBufferCensus`` counts the buffers of the test that started it, whatever an earlier
-/// test of the process left to release.
+/// test of the process left to release: each operation of the census and its inverse. A start
+/// forgets the buffers an earlier start counted, and a buffer the latest start counted joins the
+/// count when it is made and leaves it when it is released.
 ///
 /// A buffer-growth test reads the count twice and compares, and the bundle runs other GPU tests
 /// before it. A buffer that an earlier test made, and that its teardown releases late, on a
@@ -42,5 +44,25 @@ final class MetalBufferCensusTests: XCTestCase {
 
         XCTAssertEqual(MetalBufferCensus.liveBufferCount, baseline + 1)
         withExtendedLifetime(buffer) {}
+    }
+
+    func testABufferMadeAfterTheLatestStartLeavesTheCountWhenItIsReleased() throws {
+        MetalBufferCensus.start()
+        let baseline = MetalBufferCensus.liveBufferCount
+        var buffers = [try Self.makeBuffer()]
+
+        autoreleasepool { buffers.removeAll() }
+
+        XCTAssertEqual(MetalBufferCensus.liveBufferCount, baseline)
+    }
+
+    func testTheLatestStartCountsNoBufferThatAnEarlierStartCounted() throws {
+        MetalBufferCensus.start()
+        let earlierTestBuffer = try Self.makeBuffer()
+
+        MetalBufferCensus.start()
+
+        XCTAssertEqual(MetalBufferCensus.liveBufferCount, 0)
+        withExtendedLifetime(earlierTestBuffer) {}
     }
 }
