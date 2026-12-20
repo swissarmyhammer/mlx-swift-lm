@@ -1223,7 +1223,8 @@ extension Qwen4ExpModel {
     /// The XML tool-call format of the Qwen 3.5 chat template, which Qwen3.8 keeps.
     public var toolCallFormat: ToolCallFormat? { .qwen35 }
 
-    /// The Qwen 3.5 reasoning protocol, which replays the reasoning of a past turn into the
-    /// history render, thus the prompt cache extends across tool rounds.
-    public var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.qwen35 }
+    /// The Qwen4 reasoning protocol, which replays the reasoning of a past turn into the
+    /// history render, thus the prompt cache extends across tool rounds, and ends a prompt with
+    /// thinking off with the closed think block of the Qwen4 template.
+    public var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.qwen4 }
 }

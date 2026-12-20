@@ -19,6 +19,20 @@ private let assistantHeader = "<|im_start|>assistant\n"
 private let conversation =
     "<|im_start|>system\nBe terse.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n"
 
+/// The conversation of a reference render of the Qwen4 chat template
+/// (`Qwen4MoECheckpointIntegrationTests`) with thinking on: the system block of the default
+/// effort, and one user turn.
+private let qwen4Conversation =
+    "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n"
+
+/// The think block that the Qwen4 chat template writes after its generation prompt with
+/// thinking on.
+private let qwen4OpenThinkBlock = "<think>"
+
+/// The think block that the Qwen4 chat template writes after its generation prompt with
+/// thinking off: the two tags, and no newline.
+private let qwen4ClosedThinkBlock = "<think></think>"
+
 /// A tokenizer with the two Qwen think tags as special tokens and one token for
 /// two newlines, like the byte-pair merge of the real Qwen vocabulary.
 ///
@@ -102,6 +116,31 @@ struct ClosedReasoningBlockTests {
                 == .templateFlag(
                     key: thinkingFlag, defaultOn: true,
                     thinkingOff: .closedBlock(qwenClosedThinkBlock)))
+    }
+
+    @Test func `the Qwen4 protocol is the Qwen 3.5 protocol with the closed block of Qwen4`() {
+        var qwen35WithTheQwen4Block = QwenReasoningProtocol.qwen35
+        qwen35WithTheQwen4Block.promptStrategy = .templateFlag(
+            key: thinkingFlag, defaultOn: true, thinkingOff: .closedBlock(qwen4ClosedThinkBlock))
+
+        #expect(QwenReasoningProtocol.qwen4 == qwen35WithTheQwen4Block)
+    }
+
+    @Test
+    func `the Qwen4 protocol ends a thinking off prompt as the Qwen4 template does`() throws {
+        let protocolBlock = try #require(
+            QwenReasoningProtocol.qwen4.promptStrategy.closedBlock(forThinkingEnabled: false))
+        let thinkingOn = tokenizer.encode(
+            text: qwen4Conversation + assistantHeader + qwen4OpenThinkBlock,
+            addSpecialTokens: false)
+        let thinkingOff = tokenizer.encode(
+            text: qwen4Conversation + assistantHeader + qwen4ClosedThinkBlock,
+            addSpecialTokens: false)
+
+        let closed = QwenReasoningProtocol.qwen4.closingReasoning(
+            in: thinkingOn, with: protocolBlock, tokenizer: tokenizer)
+
+        #expect(closed == thinkingOff)
     }
 
     @Test func `the other Qwen protocols pass the template flag as false`() {

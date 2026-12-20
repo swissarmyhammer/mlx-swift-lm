@@ -199,12 +199,7 @@ extension ModelLoadingSuite.Qwen4MoECheckpointIntegrationTests {
     /// the tokenizer of the 4-bit checkpoint. It reads no weights and runs nothing on the GPU.
     @Test("The Qwen4 template renders as the Python reference")
     func templateRendersAsTheReference() async throws {
-        let directory = try await downloader.download(
-            id: qwen4MoEFourBit.name, revision: qwen4MoEFourBitRevision,
-            matching: ["*.json", "*.jinja", "*.txt"], useLatest: false, progressHandler: { _ in })
-        let tokenizer = ChatTemplateOverrideTokenizer(
-            wrapping: try await tokenizerLoader.load(from: directory),
-            chatTemplate: Qwen4ChatTemplate.source)
+        let tokenizer = try await templateTokenizer()
 
         for (index, reference) in qwen4TemplateCases.enumerated() {
             let rendered = try #require(
@@ -216,6 +211,39 @@ extension ModelLoadingSuite.Qwen4MoECheckpointIntegrationTests {
                 rendered == tokenizer.encode(text: reference.expected, addSpecialTokens: false),
                 "case \(index): \(tokenizer.decode(tokenIds: rendered, skipSpecialTokens: false))")
         }
+    }
+
+    /// Renders the reference conversation with thinking off through the thinking render of
+    /// the Qwen4 protocol, the template of the 4-bit checkpoint and its tokenizer. It reads no
+    /// weights and runs nothing on the GPU.
+    ///
+    /// The render keeps the system block of the reference with thinking on, thus the prompt
+    /// cache of a turn with thinking on carries, and ends with the generation prompt of the
+    /// reference with thinking off, `<think></think>`.
+    @Test("A thinking off prompt of the Qwen4 protocol ends as the Python reference")
+    func thinkingOffPromptEndsAsTheReference() async throws {
+        let tokenizer = try await templateTokenizer()
+        let processor = LLMUserInputProcessor(
+            tokenizer: tokenizer, configuration: qwen4MoEFourBit,
+            messageGenerator: DefaultMessageGenerator())
+        let thinkingOn = try #require(Self.reference(enablingThinking: true))
+        let thinkingOff = try #require(Self.reference(enablingThinking: false))
+        let systemAndTurnEnd = try #require(Self.generationPromptStart(of: thinkingOn.expected))
+        let generationPromptStart = try #require(
+            Self.generationPromptStart(of: thinkingOff.expected))
+        let expected =
+            thinkingOn.expected[..<systemAndTurnEnd]
+            + thinkingOff.expected[generationPromptStart...]
+
+        let render = try ThinkingRender(config: QwenReasoningProtocol.qwen4, thinkingEnabled: false)
+        let prompt = try await render.prepare(
+            UserInput(chat: [.user("Hi")]), processor: processor, tokenizer: tokenizer)
+
+        #expect(
+            prompt.text.tokens.asArray(Int.self)
+                == tokenizer.encode(text: String(expected), addSpecialTokens: false),
+            "\(tokenizer.decode(tokenIds: prompt.text.tokens.asArray(Int.self), skipSpecialTokens: false))"
+        )
     }
 
     @Test("The 4-bit checkpoint loads as the qwen4_exp text model and answers greedily")
@@ -301,6 +329,27 @@ extension ModelLoadingSuite.Qwen4MoECheckpointIntegrationTests {
             "\(divergence.map(String.init) ?? "")")
         #expect((info.acceptedDraftTokens ?? 0) > 0)
         #expect(info.passthroughReason == nil)
+    }
+
+    /// The tokenizer of the 4-bit checkpoint with the Qwen4 chat template, without the weights.
+    private func templateTokenizer() async throws -> ChatTemplateOverrideTokenizer {
+        let directory = try await downloader.download(
+            id: qwen4MoEFourBit.name, revision: qwen4MoEFourBitRevision,
+            matching: ["*.json", "*.jinja", "*.txt"], useLatest: false, progressHandler: { _ in })
+        return ChatTemplateOverrideTokenizer(
+            wrapping: try await tokenizerLoader.load(from: directory),
+            chatTemplate: Qwen4ChatTemplate.source)
+    }
+
+    /// The reference render that states `enable_thinking` as `enabled`.
+    private static func reference(enablingThinking enabled: Bool) -> Qwen4TemplateCase? {
+        qwen4TemplateCases.first { $0.additionalContext["enable_thinking"] as? Bool == enabled }
+    }
+
+    /// Where the generation prompt of a reference render starts: its last assistant header, or
+    /// nil when the render holds none.
+    private static func generationPromptStart(of render: String) -> String.Index? {
+        render.range(of: "<|im_start|>assistant\n", options: .backwards)?.lowerBound
     }
 
     /// A one-word question with thinking off.
