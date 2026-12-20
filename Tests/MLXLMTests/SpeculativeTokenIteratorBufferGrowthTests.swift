@@ -30,7 +30,8 @@ private final class UnreadStateCache: KVCacheSimple {
 /// ``SpeculativeTokenIterator`` must evaluate the ``KVCache/evaluationState`` of the main and the
 /// draft cache each round, as ``TokenIterator`` does each step; else the unread state chains
 /// every step's arrays until MLX runs out of Metal buffers. The suite counts the live buffers with
-/// ``MetalBufferCensus``; it is an XCTest case, so it runs alone and no other test moves the count.
+/// ``MetalBufferCensus``, which each test starts anew, so a buffer an earlier test releases late
+/// does not move the count; it is an XCTest case, so it runs alone and no other test runs beside it.
 final class SpeculativeTokenIteratorBufferGrowthTests: XCTestCase {
 
     /// The prompt of the first call.

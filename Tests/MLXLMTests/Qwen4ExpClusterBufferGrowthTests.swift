@@ -17,8 +17,9 @@ import XCTest
 /// extends it call after call, and the MLX Metal allocator stops the process at the device's
 /// limit of live buffers (`[metal::malloc] Resource limit (499000) exceeded`). A cache that
 /// gains even one buffer every few tokens reaches the limit, whatever the bytes. The suite
-/// counts the live buffers with ``MetalBufferCensus``; it is an XCTest case, so it runs alone
-/// and no other test moves the count.
+/// counts the live buffers with ``MetalBufferCensus``, which each test starts anew, so a buffer
+/// an earlier test releases late does not move the count; it is an XCTest case, so it runs alone
+/// and no other test runs beside it.
 final class Qwen4ExpClusterBufferGrowthTests: XCTestCase {
 
     /// The prompt of the first call, past the indexer budget of the tiny model, so the indexer

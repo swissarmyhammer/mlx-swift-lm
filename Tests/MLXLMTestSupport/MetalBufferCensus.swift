@@ -16,16 +16,19 @@ import os
 /// alone.
 ///
 /// The count is global to the process, so a test that reads it runs alone: an XCTest case,
-/// which runs serially.
+/// which runs serially. Each ``start()`` begins a new census, so an earlier test of the process
+/// that releases its buffers late, on a Metal completion thread or the thread of a generation
+/// task, does not move the count of the test that runs after it.
 public enum MetalBufferCensus {
 
-    /// The buffers made since ``start()`` that are still alive.
+    /// The buffers made since the latest ``start()`` that are still alive.
     public static var liveBufferCount: Int { counter.value }
 
-    /// Starts the census. A buffer made before the first call is not counted. Later calls do
-    /// nothing.
+    /// Starts a census: from now on, counts each buffer made until it is deallocated. A buffer
+    /// made before the call is not counted, nor is its deallocation.
     public static func start() {
         _ = installation
+        counter.restart()
     }
 
     /// The count, guarded by a lock: Metal deallocates buffers on its completion threads.
@@ -79,9 +82,9 @@ public enum MetalBufferCensus {
     ///
     /// - Parameter buffer: A buffer a device or a heap made.
     private static func track(_ buffer: AnyObject) {
-        counter.add(1)
         objc_setAssociatedObject(
-            buffer, trackerKey, Tracker(counter), .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+            buffer, trackerKey, Tracker(counter, census: counter.add()),
+            .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
     }
 
     /// Takes a buffer off the count when its buffer deallocates it.
@@ -89,27 +92,60 @@ public enum MetalBufferCensus {
         /// The count the buffer is on.
         private let counter: LockedCounter
 
-        /// A tracker of one buffer on `counter`.
-        init(_ counter: LockedCounter) {
+        /// The census that counted the buffer.
+        private let census: Int
+
+        /// A tracker of one buffer that `census` of `counter` counted.
+        init(_ counter: LockedCounter, census: Int) {
             self.counter = counter
+            self.census = census
         }
 
         deinit {
-            counter.add(-1)
+            counter.remove(countedBy: census)
         }
     }
 
-    /// An integer under a lock.
+    /// The live buffers of the current census, under a lock.
     private final class LockedCounter: Sendable {
-        /// The integer, guarded by its lock.
-        private let count = OSAllocatedUnfairLock(initialState: 0)
+        /// The census in progress and its live buffers.
+        private struct State {
+            /// The number of the census in progress; each ``LockedCounter/restart()`` adds one.
+            var census = 0
 
-        /// The integer, read under the lock.
-        var value: Int { count.withLock { $0 } }
+            /// The buffers the census counted that are still alive.
+            var count = 0
+        }
 
-        /// Adds `delta` to the integer under the lock.
-        func add(_ delta: Int) {
-            count.withLock { $0 += delta }
+        /// The state, guarded by its lock.
+        private let state = OSAllocatedUnfairLock(initialState: State())
+
+        /// The live buffers of the current census, read under the lock.
+        var value: Int { state.withLock { $0.count } }
+
+        /// Begins a new census with no live buffer.
+        func restart() {
+            state.withLock { $0 = State(census: $0.census + 1) }
+        }
+
+        /// Counts one buffer in the current census.
+        ///
+        /// - Returns: The number of the census that counted it.
+        func add() -> Int {
+            state.withLock {
+                $0.count += 1
+                return $0.census
+            }
+        }
+
+        /// Takes one buffer off the count, if the current census counted it.
+        ///
+        /// - Parameter census: The number of the census that counted the buffer.
+        func remove(countedBy census: Int) {
+            state.withLock {
+                guard $0.census == census else { return }
+                $0.count -= 1
+            }
         }
     }
 }
