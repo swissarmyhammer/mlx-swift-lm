@@ -20,7 +20,6 @@ import IntegrationTestHelpers
 import MLX
 import MLXLMCommon
 import Testing
-import os
 
 @testable import MLXFoundationModels
 
@@ -50,27 +49,10 @@ struct MTPNearTieDivergenceTests {
     /// The token cap the router decoded under.
     private static let tokenBudget = 512
 
-    /// Prefix that makes every measurement line greppable in the log.
-    private static let measurementPrefix = "MTP NEAR TIE:"
-
-    /// The log every measurement line of this suite goes to.
-    private static let measurementLog = Logger(
-        subsystem: "com.apple.FoundationModels-MLX", category: "MTPNearTie")
-
-    /// The rows of the replay at the first divergence.
-    private struct DivergenceRows {
-
-        /// The two best tokens of plain decode's one-token row.
-        let plain: [GenerateTokenLogProbability]
-
-        /// The two best tokens of the verify pass's row: row 0 of a two-token forward.
-        let verify: [GenerateTokenLogProbability]
-
-        /// The gap of the two best logits of `candidates`.
-        static func gap(_ candidates: [GenerateTokenLogProbability]) -> Float {
-            candidates[0].logProbability - candidates[1].logProbability
-        }
-    }
+    /// The log every measurement line of this suite goes to, each under the `MTP NEAR TIE:`
+    /// prefix.
+    private static let measurementLog = MTPMeasurementLog(
+        prefix: "MTP NEAR TIE:", category: "MTPNearTie", level: .info)
 
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     @Test(
@@ -107,7 +89,7 @@ struct MTPNearTieDivergenceTests {
             return (plain, mtp)
         }
         for (name, pass) in [("plain", plain), ("MTP", mtp)] {
-            Self.log(
+            Self.measurementLog.write(
                 """
                 \(path) \(name): generated \(pass.completion.generationTokenCount) tokens \
                 (stop \(pass.completion.stopReason)), reasoning \(pass.events.reasoning.count) \
@@ -120,7 +102,7 @@ struct MTPNearTieDivergenceTests {
         #expect(mtp.completion.passthroughReason == nil, "\(path)")
 
         if plain.output == mtp.output {
-            Self.log("\(path): MTP wrote the tokens of plain decode")
+            Self.measurementLog.write("\(path): MTP wrote the tokens of plain decode")
         } else {
             try await expectNearTie(path: path, plain: plain, mtp: mtp, container: container)
         }
@@ -133,88 +115,28 @@ struct MTPNearTieDivergenceTests {
     private func expectNearTie(
         path: Qwen38FourBitMTPModel.LoadPath, plain: Pass, mtp: Pass, container: ModelContainer
     ) async throws {
-        let step = commonPrefixLength(plain.ledger, mtp.ledger)
-        let renderCount = plain.renderTokens.count
-        #expect(step >= renderCount, "\(path): the renders part at token \(step)")
-        let plainToken = try #require(
-            plain.ledger.indices.contains(step) ? plain.ledger[step] : nil,
-            "\(path): plain decode ended at the divergence, token \(step - renderCount)")
-        let mtpToken = try #require(
-            mtp.ledger.indices.contains(step) ? mtp.ledger[step] : nil,
-            "\(path): MTP ended at the divergence, token \(step - renderCount)")
-        let rows = try await Self.replayRows(
-            container, ledger: plain.ledger, renderCount: renderCount, step: step,
-            mtpToken: mtpToken)
+        let divergence = try await MTPReplayedDivergence.make(
+            container, plainLedger: plain.ledger, mtpLedger: mtp.ledger,
+            renderCount: plain.renderTokens.count, label: "\(path)")
         let tokens = { (ledger: [Int], candidates: [GenerateTokenLogProbability]) in
             ledger.enumerated().map { index, token in
-                MTPChatToken(token: token, candidates: index == step ? candidates : [])
+                MTPChatToken(
+                    token: token, candidates: index == divergence.step ? candidates : [])
             }
         }
         let match = MTPChatTokenMatch(
-            mtp: tokens(mtp.ledger, []), plain: tokens(plain.ledger, rows.plain))
+            mtp: tokens(mtp.ledger, []), plain: tokens(plain.ledger, divergence.rows.plain))
         let report = """
-            \(path): first divergence at generated token \(step - renderCount) (ledger \
-            \(step)): plain wrote \(plainToken), MTP wrote \(mtpToken); plain row top-2 \
-            \(rows.plain), gap \(DivergenceRows.gap(rows.plain)); verify row top-2 \
-            \(rows.verify), gap \(DivergenceRows.gap(rows.verify)); replay ranks plain's token \
-            first \(rows.plain[0].token == plainToken); \(match.summary)
+            \(path): \(divergence.summary); replay ranks plain's token first \
+            \(divergence.rows.plain[0].token == divergence.plainToken); \(match.summary)
             """
-        Self.log(report)
+        Self.measurementLog.write(report)
         #expect(
             match.holds,
             """
             Bug: plain's and MTP's tokens do not both lie within \
             \(MTPChatTokenMatch.nearTieLogitTolerance) of the best logit of plain's row: \(report)
             """)
-    }
-
-    /// Replays plain decode over `ledger` up to `step` and reads plain decode's row and the
-    /// verify row there.
-    ///
-    /// - Parameters:
-    ///   - container: The loaded target.
-    ///   - ledger: The tokens of plain decode: its render, then what it decoded.
-    ///   - renderCount: The tokens of the render.
-    ///   - step: The first position where MTP parts from plain decode.
-    ///   - mtpToken: The token MTP wrote at `step`.
-    /// - Returns: The two rows.
-    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    private static func replayRows(
-        _ container: ModelContainer, ledger: [Int], renderCount: Int, step: Int, mtpToken: Int
-    ) async throws -> DivergenceRows {
-        try await container.perform { modelContext in
-            let model = modelContext.model
-            let cache = try model.newCache(parameters: nil)
-            let forward = { (tokens: [Int], cache: [KVCache], state: LMOutput.State?) in
-                model(
-                    LMInput.Text(tokens: MLXArray(tokens.map(Int32.init))[.newAxis, 0...]),
-                    cache: cache, state: state)
-            }
-            // Plain decode prefills the render but its last token, then feeds one token at a
-            // time from there; the last shared token is fed apart, from a copy of the cache.
-            let lastShared = step - 1
-            let prefillEnd = min(renderCount - 1, lastShared)
-            try #require(prefillEnd > 0, "the render must hold more than one token")
-            let prefilled = forward(Array(ledger[0 ..< prefillEnd]), cache, nil)
-            eval(cache.flatMap(\.state))
-            let state = ledger[prefillEnd ..< lastShared].reduce(prefilled.state) { state, token in
-                let output = forward([token], cache, state)
-                eval(cache.flatMap(\.state))
-                return output.state
-            }
-            let plainRow = forward([ledger[lastShared]], cache.map { $0.copy() }, state)
-            let verifyRow = forward(
-                [ledger[lastShared], mtpToken], cache.map { $0.copy() }, state)
-            return DivergenceRows(
-                plain: Qwen38FourBitMTPModel.topCandidates(of: plainRow.logits[0, -1]),
-                verify: Qwen38FourBitMTPModel.topCandidates(of: verifyRow.logits[0, 0]))
-        }
-    }
-
-    /// Writes `measurement` under the measurement prefix.
-    private static func log(_ measurement: String) {
-        measurementLog.info(
-            "\(measurementPrefix, privacy: .public) \(measurement, privacy: .public)")
     }
 }
 

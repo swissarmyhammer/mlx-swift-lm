@@ -27,6 +27,17 @@ struct Qwen4ExpModelTests {
         model(LMInput.Text(tokens: ids), cache: caches, state: nil).logits
     }
 
+    /// The Qwen4 chat template writes `<think></think>` after its generation prompt with
+    /// thinking off, not the `<think>\n\n</think>\n\n` of the Qwen 3.5 template.
+    @Test("a thinking off prompt ends with the closed think block of the Qwen4 template")
+    func thinkingOffEndsWithTheQwen4ClosedBlock() throws {
+        let model = Qwen4ExpModel(try Qwen4ExpTinyFixture.configuration())
+
+        #expect(
+            model.reasoningConfig?.promptStrategy.closedBlock(forThinkingEnabled: false)
+                == "<think></think>")
+    }
+
     @Test("the one-shot logits match the reference")
     func oneShotLogitsMatchTheReference() async throws {
         let model = try await Qwen4ExpTinyFixture.loadModel()

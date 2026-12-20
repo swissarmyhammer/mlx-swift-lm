@@ -55,6 +55,14 @@ struct InklingExecutorSchemaPromptTests {
         return config
     }
 
+    /// A protocol that always reasons and declares no answer opening, thus no thinking-off
+    /// render applies to its schema pass.
+    private static var alwaysOnWithoutAnswerOpening: ReasoningConfig {
+        var config = QwenReasoningProtocol.tagged
+        config.promptStrategy = .alwaysOn
+        return config
+    }
+
     /// The frame of the question, in tokens.
     private static var questionFrame: [Int] {
         [
@@ -165,12 +173,17 @@ struct InklingExecutorSchemaPromptTests {
             pass.prompt.contains(Self.tokenizer.effortToken(InklingFrameTokenizer.defaultEffort)))
     }
 
-    @Test("a reasoning protocol without an answer opening keeps the prompt of the template")
+    @Test(
+        "a reasoning protocol that always reasons, without an answer opening, keeps the prompt of the template"
+    )
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    func aProtocolWithoutAnAnswerOpeningKeepsThePrompt() async throws {
-        #expect(QwenReasoningProtocol.qwen35.answerOpening == nil)
+    func anAlwaysOnProtocolWithoutAnAnswerOpeningKeepsThePrompt() async throws {
+        #expect(Self.alwaysOnWithoutAnswerOpening.answerOpening == nil)
         let template = try await Self.schemaPass(reasoningConfig: nil)
-        let pass = try await Self.schemaPass(reasoningConfig: QwenReasoningProtocol.qwen35)
+        let call = try await Self.schemaCall(
+            reasoningConfig: Self.alwaysOnWithoutAnswerOpening,
+            capabilities: [.guidedGeneration, .reasoning])
+        let pass = (prompt: try #require(call.prompts.last), response: call.response)
 
         #expect(pass.prompt == template.prompt)
         #expect(

@@ -59,6 +59,27 @@ public enum QwenReasoningProtocol {
         return config
     }()
 
+    /// The Qwen4 protocol: ``qwen35``, with the closed, empty think block of the Qwen4 chat
+    /// template.
+    ///
+    /// With `enable_thinking` false the Qwen4 template ends its generation prompt with
+    /// `<think></think>`, the two tags and no newline. It writes the same two tags before the
+    /// answer of a past turn that holds no reasoning, thus the render of the next turn extends
+    /// the tokens of a turn with thinking off.
+    ///
+    /// The same template also writes "Reasoning effort is set to off." in its system block
+    /// with the flag false, in place of the level of thinking on. A turn with thinking off thus
+    /// keeps the flag on, as ``qwen35`` does, so that the system block stays and a hybrid
+    /// model does not fill its caches again from the start at each switch. Card `^451h18v`
+    /// measured both renders on `mlx-community/Qwen4-35B-A3B-affine8-mtp`: the effort "off"
+    /// gave no better answer, and it cost a full prefill at each switch of thinking.
+    public static let qwen4: ReasoningConfig = {
+        var config = qwen35
+        config.promptStrategy = .templateFlag(
+            key: thinkingFlag, defaultOn: true, thinkingOff: .closedBlock(qwen4ClosedThinkBlock))
+        return config
+    }()
+
     /// The template variable that takes a named reasoning effort level.
     ///
     /// The Qwen3.8 template reads it, for example `low`, and writes "Reasoning effort is set
@@ -72,6 +93,10 @@ public enum QwenReasoningProtocol {
     /// The closed, empty think block that the Qwen 3.5 chat template writes
     /// after its generation prompt when `enable_thinking` is false.
     private static let closedThinkBlock = "<think>\n\n</think>\n\n"
+
+    /// The closed, empty think block that the Qwen4 chat template writes after its generation
+    /// prompt when `enable_thinking` is false.
+    private static let qwen4ClosedThinkBlock = "<think></think>"
 
     /// The original hybrid Qwen3 protocol and its published budget transition.
     ///

@@ -18,7 +18,8 @@ import MLXLMCommon
 /// of one token (``GuidedGenerationLoop/decodePlainly(from:decoder:target:)``). Each draft
 /// that equals the token there is kept, and the walk stops at the first draft that differs.
 /// Every decision thus reads logits conditioned on the tokens plain decoding fed, and guided
-/// output with MTP is the output of plain guided decoding. A draft the grammar would mask ends
+/// output with MTP is the output of plain guided decoding up to a near tie (see
+/// ``GuidedSpeculation``). A draft the grammar would mask ends
 /// its round at that row, and the target decides the token there.
 ///
 /// The drafts a round did not keep stay in the caches of the worker until the next round

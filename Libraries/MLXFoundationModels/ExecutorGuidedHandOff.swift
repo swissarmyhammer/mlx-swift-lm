@@ -34,19 +34,28 @@ final class ExecutorGuidedHandOff {
         self.prefill = ExecutorPrefillRecorder(promptCache: promptCache)
     }
 
-    /// The hand-off the guided loop gives what it leaves to.
+    /// Makes the hand-off the guided loop gives what it leaves to. The loop takes it as it
+    /// starts.
     ///
     /// The end of the prefill goes to the slot at once, which takes a checkpoint there when the
     /// plan of the pass asked for one at the end of the prompt. That checkpoint keeps the MTP
     /// drafter continuation the loop reads at the end of the prompt, when it speculates with a
-    /// drafter of this process.
-    var cacheHandOff: GuidedCacheHandOff {
-        GuidedCacheHandOff(
+    /// drafter of this process. The time from the making of the hand-off to the end of the first
+    /// decision is the prompt time of the pass, which goes into the step times of the call
+    /// (``RespondStepTimes``).
+    ///
+    /// - Returns: The hand-off.
+    func makeCacheHandOff() -> GuidedCacheHandOff {
+        let start = ContinuousClock.now
+        return GuidedCacheHandOff(
             prefillDidEnd: { [prefill] state, drafterState in
                 prefill.record(state: state, drafterState: drafterState)
             },
             generationDidEnd: { [self] generated in
                 self.generated = generated
+            },
+            firstDecisionDidEnd: {
+                RespondStepTimes.current?.recordPrefill(ContinuousClock.now - start)
             })
     }
 

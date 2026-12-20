@@ -30,7 +30,11 @@ enum GuidedDrafter {
 /// constrained argmax equals. After a rejection the matcher rolls back over the rejected drafts
 /// and their forced tokens, the target decides the token there as plain decoding does, and the
 /// main cache rewinds the rejected tail in place. Guided output with MTP is thus the output of
-/// plain guided decoding.
+/// plain guided decoding, up to a near tie: the verify forward scores several tokens at once,
+/// and its cache took the tokens of earlier rounds in such forwards too, so its logits round
+/// apart from plain decoding's one-token forwards by a fraction of a logit. Where plain's two
+/// best constrained logits lie that close, MTP can write the second, and the outputs part from
+/// there: a guided judge turn of Qwen4-35B-A3B-affine8-mtp parted where plain's margin was 0.25.
 ///
 /// The tokens a draft feeds the target are the tokens plain decoding feeds for it, the draft and
 /// then the tokens its commit forced: see

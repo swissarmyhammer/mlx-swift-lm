@@ -709,7 +709,8 @@ enum ScriptedExecutorPass {
         /// Adds the reused prompt tokens and the generated tokens of `event`
         /// when it is a usage event, its text when it is response text or
         /// reasoning text, its tool name and arguments when it is a tool call,
-        /// and the tokens its generation produced when it is a completion.
+        /// the tokens its generation produced when it is a completion, and its
+        /// values when it is metadata.
         ///
         /// - Parameter event: one event the executor streamed.
         func record(_ event: MLXLanguageModel.Executor.GenerationEvent) {
@@ -735,8 +736,8 @@ enum ScriptedExecutorPass {
                     $0.completedTokenCount += MLXLanguageModel.Executor.generatedTokenCount(
                         of: info)
                 }
-            case .updateMetadata:
-                break
+            case .updateMetadata(let values, _):
+                collected.withLock { $0.metadata.merge(values.mapValues { $0 }) { $1 } }
             }
         }
 
@@ -778,6 +779,10 @@ struct ScriptedPassResult: Sendable {
     /// Every token that the generations of the pass produced, as their
     /// completions report them, the stop token included.
     var completedTokenCount = 0
+
+    /// The response metadata the pass sent, merged in the order the pass sent
+    /// it: a later value of a key replaces an earlier one.
+    var metadata: [String: any Sendable] = [:]
 }
 
 #endif  // FoundationModelsIntegration && canImport(FoundationModels)
