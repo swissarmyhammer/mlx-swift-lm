@@ -953,6 +953,62 @@ struct MuseGlimmerForwardTests {
         #expect(difference < 1e-3, "largest difference \(difference)")
     }
 
+    /// A full-attention layer keeps a `TailBufferKVCache`, and past 1024 keys a decode step
+    /// reads it with `GroupedDecodeAttentionKernel`. In bfloat16, with 16 query heads for each
+    /// KV head, its logits stay as near to a float32 reference as those of a `KVCacheSimple`
+    /// read by the SDPA of MLX, also past the first move of the tail into the main buffer. The
+    /// two bfloat16 paths round in another order, thus the test measures each against the
+    /// float32 model and not against each other.
+    @Test("decode over the tail buffer cache stays as near to float32 as a standard cache")
+    func tailBufferDecodeMatchesStandardCache() throws {
+        MLXRandom.seed(17)
+        let json = Self.tinyJSON
+            .replacingOccurrences(of: "\"hidden_size\": 32", with: "\"hidden_size\": 64")
+            .replacingOccurrences(
+                of: "\"num_attention_heads\": 4", with: "\"num_attention_heads\": 32"
+            )
+            .replacingOccurrences(of: "\"head_dim\": 8", with: "\"head_dim\": 32")
+        let configuration = try JSONDecoder().decode(
+            MuseGlimmerConfiguration.self, from: Data(json.utf8))
+        let model = MuseGlimmer(configuration)
+        model.update(parameters: model.parameters().mapValues { $0.asType(.bfloat16) })
+        let reference = MuseGlimmer(configuration)
+        reference.update(parameters: model.parameters().mapValues { $0.asType(.float32) })
+        eval(model, reference)
+
+        let tailCache = try model.newCache(parameters: nil)
+        #expect(tailCache[0] is TailBufferKVCache)
+        func standard(_ caches: [KVCache]) -> [KVCache] {
+            caches.map { $0 is TailBufferKVCache ? KVCacheSimple() : $0.copy() }
+        }
+        let standardCache = standard(tailCache)
+        let referenceCache = standard(try reference.newCache(parameters: nil))
+        let prompt = MLXArray((0 ..< 1100).map { Int32(($0 * 7 + 3) % 60) })[.newAxis]
+        eval(
+            model(prompt, cache: tailCache), model(prompt, cache: standardCache),
+            reference(prompt, cache: referenceCache))
+
+        var tailError: Float = 0
+        var standardError: Float = 0
+        for step in 0 ..< 270 {
+            let token = MLXArray([Int32((step * 5 + 1) % 60)])[.newAxis]
+            let wanted = reference(token, cache: referenceCache)
+            tailError = max(
+                tailError,
+                abs(model(token, cache: tailCache).asType(.float32) - wanted).max()
+                    .item(Float.self))
+            standardError = max(
+                standardError,
+                abs(model(token, cache: standardCache).asType(.float32) - wanted).max()
+                    .item(Float.self))
+        }
+        #expect(tailCache[0].offset == 1370)
+        #expect(standardError > 0)
+        #expect(
+            tailError <= 2 * standardError,
+            "tail error \(tailError), standard error \(standardError)")
+    }
+
     /// The flag must reach the patch embedder: with the same weights, a non-square
     /// image gives different logits in the two orders, and a square image does not.
     @Test("use_ij_pos_encoding changes the image features of a non-square image only")
@@ -1006,17 +1062,25 @@ struct MuseGlimmerForwardTests {
         #expect(squareDifference < 1e-4)
     }
 
-    @Test("cache mix follows layer types: rotating for sliding, standard for full")
+    @Test(
+        "cache mix follows layer types: rotating for sliding, tail buffer for full, standard for full under kvBits"
+    )
     func cacheMix() throws {
         let model = try Self.model()
         let caches = try model.newCache(parameters: nil)
         // 5 layers, full attention every 4th counting back from the last: 0 and 4.
         #expect(caches.count == 5)
-        #expect(caches[0] is StandardKVCache)
+        #expect(caches[0] is TailBufferKVCache)
         #expect(caches[1] is RotatingKVCache)
         #expect(caches[2] is RotatingKVCache)
         #expect(caches[3] is RotatingKVCache)
-        #expect(caches[4] is StandardKVCache)
+        #expect(caches[4] is TailBufferKVCache)
+
+        // The kvBits plan converts only standard caches.
+        let planned = try model.newCache(parameters: GenerateParameters(kvBits: 8))
+        #expect(planned[0] is StandardKVCache)
+        #expect(planned[1] is RotatingKVCache)
+        #expect(planned[4] is StandardKVCache)
     }
 
     /// `newCache` once dropped `parameters`, so the unbounded full-attention

@@ -472,14 +472,35 @@ private class MuseGlimmerTextAttention: Module {
             keys = applyRotaryPosition(rope, to: keys, offset: offset)
         }
 
-        var output = attentionWithCacheUpdate(
-            queries: queries,
-            keys: keys,
-            values: values,
-            cache: cache,
-            scale: scale,
-            mask: mask
-        )
+        var output: MLXArray
+        if let tailCache = cache as? TailBufferKVCache {
+            // A full-attention layer: its cache grows with the context.
+            let parts = tailCache.append(keys: keys, values: values)
+            if case .none = mask,
+                GroupedDecodeAttentionKernel.canRun(
+                    queries: queries, keys: parts.keys, values: parts.values,
+                    keyCount: parts.count)
+            {
+                output = GroupedDecodeAttentionKernel.attention(
+                    queries: queries, keys: parts.keys, values: parts.values,
+                    tailKeys: parts.tailKeys, tailValues: parts.tailValues,
+                    keyCount: parts.count, scale: scale)
+            } else {
+                let all = parts.joined()
+                output = MLXFast.scaledDotProductAttention(
+                    queries: queries, keys: all.keys, values: all.values, scale: scale,
+                    mask: mask)
+            }
+        } else {
+            output = attentionWithCacheUpdate(
+                queries: queries,
+                keys: keys,
+                values: values,
+                cache: cache,
+                scale: scale,
+                mask: mask
+            )
+        }
         output = output.transposed(0, 2, 1, 3).reshaped(batch, length, -1)
 
         // Gate is computed from the layer input, not the attention output.
@@ -612,9 +633,18 @@ private class MuseGlimmerLanguageModel: Module, KVCacheDimensionProvider {
 
     /// Sliding layers get a rotating cache bounded by the architecture window;
     /// full layers honor the requested capacity and are otherwise unbounded.
+    ///
+    /// With no KV cache plan (`kvBits`, a KV scheme or a capacity), a full layer keeps a
+    /// ``TailBufferKVCache``: a decode step then writes its row into a small tail buffer and not
+    /// into a copy of the whole cache. A plan converts only `KVCacheSimple`s, thus with a plan a
+    /// full layer keeps the cache of the plan.
     func newCache(parameters: GenerateParameters?) throws -> [any KVCache] {
-        try config.layerTypes.map { layerType in
-            try makeHybridAttentionKVCache(
+        let usesPlan = try parameters?.resolvedKVCacheConfiguration() != nil
+        return try config.layerTypes.map { layerType in
+            if layerType != "sliding_attention", !usesPlan {
+                return TailBufferKVCache()
+            }
+            return try makeHybridAttentionKVCache(
                 parameters: parameters,
                 slidingWindow: config.slidingWindow,
                 usesSlidingWindow: layerType == "sliding_attention", start: .deferred)
