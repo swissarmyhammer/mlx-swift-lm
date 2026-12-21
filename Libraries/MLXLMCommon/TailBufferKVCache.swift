@@ -5,12 +5,15 @@ import MLX
 
 /// The keys and values of a ``TailBufferKVCache``: a main part and a tail part.
 ///
-/// The tail part is the full tail buffer. Only its first ``tailCount`` rows hold keys.
+/// Each part is a full buffer. Only the first ``mainCount`` rows of the main buffer and the
+/// first ``tailCount`` rows of the tail buffer hold keys.
 public struct TailBufferKVParts {
-    /// The keys of the main part, `[B, H, M, D]`.
+    /// The main buffer of the keys, `[B, H, capacity, D]`.
     public let keys: MLXArray
-    /// The values of the main part, `[B, H, M, Dv]`.
+    /// The main buffer of the values, `[B, H, capacity, Dv]`.
     public let values: MLXArray
+    /// The rows of the main buffers that hold keys.
+    public let mainCount: Int
     /// The tail buffer of the keys, `[B, H, capacity, D]`, or `nil` when there is no tail.
     public let tailKeys: MLXArray?
     /// The tail buffer of the values, `[B, H, capacity, Dv]`, or `nil` when there is no tail.
@@ -20,15 +23,18 @@ public struct TailBufferKVParts {
 
     /// One part that holds every key and value.
     public init(keys: MLXArray, values: MLXArray) {
-        self.init(keys: keys, values: values, tailKeys: nil, tailValues: nil, tailCount: 0)
+        self.init(
+            keys: keys, values: values, mainCount: keys.dim(TailBufferKVCache.rowAxis),
+            tailKeys: nil, tailValues: nil, tailCount: 0)
     }
 
     public init(
-        keys: MLXArray, values: MLXArray, tailKeys: MLXArray?, tailValues: MLXArray?,
-        tailCount: Int
+        keys: MLXArray, values: MLXArray, mainCount: Int, tailKeys: MLXArray?,
+        tailValues: MLXArray?, tailCount: Int
     ) {
         self.keys = keys
         self.values = values
+        self.mainCount = mainCount
         self.tailKeys = tailKeys
         self.tailValues = tailValues
         self.tailCount = tailCount
@@ -54,17 +60,24 @@ public struct TailBufferKVParts {
     }
 
     /// All the keys, the main part and then the tail part.
-    public var count: Int { keys.dim(TailBufferKVCache.rowAxis) + tailCount }
+    public var count: Int { mainCount + tailCount }
+
+    /// The rows of the main buffers that hold keys, as views that copy nothing.
+    public var mainRows: (keys: MLXArray, values: MLXArray) {
+        guard mainCount < keys.dim(TailBufferKVCache.rowAxis) else { return (keys, values) }
+        return (keys[.ellipsis, ..<mainCount, 0...], values[.ellipsis, ..<mainCount, 0...])
+    }
 
     /// The keys and values as one array each.
     ///
     /// When the tail holds rows, this joins the two parts and thus copies every row.
     public func joined() -> (keys: MLXArray, values: MLXArray) {
-        guard tailCount > 0, let tailKeys, let tailValues else { return (keys, values) }
+        let main = mainRows
+        guard tailCount > 0, let tailKeys, let tailValues else { return main }
         let axis = TailBufferKVCache.rowAxis
         return (
-            concatenated([keys, tailKeys[.ellipsis, ..<tailCount, 0...]], axis: axis),
-            concatenated([values, tailValues[.ellipsis, ..<tailCount, 0...]], axis: axis)
+            concatenated([main.keys, tailKeys[.ellipsis, ..<tailCount, 0...]], axis: axis),
+            concatenated([main.values, tailValues[.ellipsis, ..<tailCount, 0...]], axis: axis)
         )
     }
 }
@@ -82,6 +95,12 @@ public struct TailBufferKVParts {
 /// takes approximately 95 µs in each NemoChonk attention layer and token, and approximately
 /// 1 ms in each Muse Glimmer full-attention layer at 100k keys. A copy of the tail buffer takes
 /// a few µs.
+///
+/// A write of more rows (a verify pass of speculative decoding, or a prefill) goes into the main
+/// buffer. The main buffer keeps spare rows for it, thus the write is in place when no command
+/// buffer holds the main buffer: a speculative round waits for the GPU before it reads the
+/// accepted tokens. The main rows are then one view, which the SDPA of MLX reads with no copy.
+/// A trim of main rows changes only the row count.
 ///
 /// A reader that reads the two parts directly gets this gain: ``GroupedDecodeAttentionKernel``
 /// does. A reader that joins them (``TailBufferKVParts/joined()``) copies every row again. A long
@@ -114,15 +133,21 @@ public final class TailBufferKVCache: BaseKVCache, PromptCacheRestorable {
     public static let tailCapacity = 256
 
     /// The most rows of a write into the tail. A longer write goes into the main buffer.
-    public static let mostTailWriteRows = 8
+    public static let mostTailWriteRows = 1
+
+    /// The main buffer grows to a multiple of this count of rows, thus the writes of many steps
+    /// fit in place before it grows again.
+    public static let mainGrowthRows = 4096
 
     /// The arrays of a saved state: the keys and the values.
     private static let stateCount = 2
 
-    /// The keys of the main part, exactly the rows that it holds.
+    /// The main buffer of the keys. Its first ``mainCount`` rows hold keys.
     private var keys: MLXArray?
-    /// The values of the main part, exactly the rows that it holds.
+    /// The main buffer of the values, beside ``keys``.
     private var values: MLXArray?
+    /// The rows of the main buffers that hold keys.
+    private var mainCount = 0
     /// The tail buffer of the keys, ``tailCapacity`` rows.
     private var tailKeys: MLXArray?
     /// The tail buffer of the values, ``tailCapacity`` rows.
@@ -135,10 +160,11 @@ public final class TailBufferKVCache: BaseKVCache, PromptCacheRestorable {
         super.init()
     }
 
-    /// The rows of the main part.
-    private var mainCount: Int { keys?.dim(Self.rowAxis) ?? 0 }
-
     /// Appends the keys and values of one step.
+    ///
+    /// A write of at most ``mostTailWriteRows`` rows goes into the tail while the tail has
+    /// space. Any other write first moves the tail rows into the main buffer, and then writes
+    /// its rows there.
     ///
     /// - Parameters:
     ///   - keys: `[B, H, L, D]`.
@@ -157,27 +183,57 @@ public final class TailBufferKVCache: BaseKVCache, PromptCacheRestorable {
             tailValues?[.ellipsis, tailCount ..< (tailCount + rows), 0...] = newValues
             tailCount += rows
         } else {
-            keys = Self.joined(keys, tail: tailKeys, tailCount: tailCount, new: newKeys)
-            values = Self.joined(values, tail: tailValues, tailCount: tailCount, new: newValues)
-            tailCount = 0
+            writeMain(newKeys, newValues)
         }
         offset = mainCount + tailCount
         return parts
     }
 
+    /// Writes the tail rows and then `newKeys` and `newValues` into the main buffers: in place
+    /// when they have the space and the same shape, else into new buffers with spare rows.
+    private func writeMain(_ newKeys: MLXArray, _ newValues: MLXArray) {
+        let tail = tailKeys == nil ? 0 : tailCount
+        let rows = newKeys.dim(Self.rowAxis)
+        let needed = mainCount + tail + rows
+        if let keys, let values, needed <= keys.dim(Self.rowAxis),
+            Self.fits(newKeys, keys), Self.fits(newValues, values)
+        {
+            if tail > 0, let tailKeys, let tailValues {
+                self.keys?[.ellipsis, mainCount ..< (mainCount + tail), 0...] =
+                    tailKeys[.ellipsis, ..<tail, 0...]
+                self.values?[.ellipsis, mainCount ..< (mainCount + tail), 0...] =
+                    tailValues[.ellipsis, ..<tail, 0...]
+            }
+            self.keys?[.ellipsis, (mainCount + tail) ..< needed, 0...] = newKeys
+            self.values?[.ellipsis, (mainCount + tail) ..< needed, 0...] = newValues
+        } else {
+            let capacity =
+                (needed + Self.mainGrowthRows - 1) / Self.mainGrowthRows
+                * Self.mainGrowthRows
+            keys = Self.grown(
+                keys, mainCount: mainCount, tail: tailKeys, tailCount: tail, new: newKeys,
+                capacity: capacity)
+            values = Self.grown(
+                values, mainCount: mainCount, tail: tailValues, tailCount: tail, new: newValues,
+                capacity: capacity)
+        }
+        mainCount = needed
+        tailCount = 0
+    }
+
     /// The parts of the cache. With no main part, the tail rows become the main part.
     private var parts: TailBufferKVParts {
-        guard let keys, let values else {
+        guard let keys, let values, mainCount > 0 else {
             guard let tailKeys, let tailValues else {
                 preconditionFailure("the cache holds no keys")
             }
             return TailBufferKVParts(
-                keys: tailKeys[.ellipsis, ..<tailCount, 0...],
-                values: tailValues[.ellipsis, ..<tailCount, 0...], tailKeys: nil,
+                keys: tailKeys, values: tailValues, mainCount: tailCount, tailKeys: nil,
                 tailValues: nil, tailCount: 0)
         }
         return TailBufferKVParts(
-            keys: keys, values: values, tailKeys: tailCount > 0 ? tailKeys : nil,
+            keys: keys, values: values, mainCount: mainCount,
+            tailKeys: tailCount > 0 ? tailKeys : nil,
             tailValues: tailCount > 0 ? tailValues : nil, tailCount: tailCount)
     }
 
@@ -201,14 +257,22 @@ public final class TailBufferKVCache: BaseKVCache, PromptCacheRestorable {
         return MLXArray.zeros(shape, dtype: rows.dtype)
     }
 
-    /// The main part, then the rows of the tail, then `new`, as one array.
-    private static func joined(
-        _ main: MLXArray?, tail: MLXArray?, tailCount: Int, new: MLXArray
+    /// A new main buffer of `capacity` rows: the main rows, then the rows of the tail, then
+    /// `new`, then zero rows.
+    private static func grown(
+        _ main: MLXArray?, mainCount: Int, tail: MLXArray?, tailCount: Int, new: MLXArray,
+        capacity: Int
     ) -> MLXArray {
         var pieces: [MLXArray] = []
-        if let main { pieces.append(main) }
+        if let main, mainCount > 0 { pieces.append(main[.ellipsis, ..<mainCount, 0...]) }
         if tailCount > 0, let tail { pieces.append(tail[.ellipsis, ..<tailCount, 0...]) }
         pieces.append(new)
+        let used = mainCount + tailCount + new.dim(rowAxis)
+        if capacity > used {
+            var shape = new.shape
+            shape[rowAxis] = capacity - used
+            pieces.append(MLXArray.zeros(shape, dtype: new.dtype))
+        }
         return pieces.count == 1 ? new : concatenated(pieces, axis: rowAxis)
     }
 
@@ -250,6 +314,7 @@ public final class TailBufferKVCache: BaseKVCache, PromptCacheRestorable {
                 "a tail buffer KV cache state holds the keys and the values")
             keys = newValue.first
             values = newValue.last
+            mainCount = keys?.dim(Self.rowAxis) ?? 0
             tailKeys = nil
             tailValues = nil
             tailCount = 0
@@ -264,17 +329,9 @@ public final class TailBufferKVCache: BaseKVCache, PromptCacheRestorable {
         let trimmed = min(offset, max(0, n))
         let fromTail = min(trimmed, tailCount)
         tailCount -= fromTail
-        let fromMain = trimmed - fromTail
-        if fromMain > 0 {
-            let kept = mainCount - fromMain
-            if kept == 0 {
-                keys = nil
-                values = nil
-            } else {
-                keys = keys?[.ellipsis, ..<kept, 0...]
-                values = values?[.ellipsis, ..<kept, 0...]
-            }
-        }
+        // The trimmed main rows stay in the buffer as spare rows: a slice would be a view that
+        // each later write and each attention call copies whole.
+        mainCount -= trimmed - fromTail
         offset = mainCount + tailCount
         return trimmed
     }
@@ -287,6 +344,7 @@ public final class TailBufferKVCache: BaseKVCache, PromptCacheRestorable {
         copy.values = values?[.ellipsis]
         copy.tailKeys = tailKeys?[.ellipsis]
         copy.tailValues = tailValues?[.ellipsis]
+        copy.mainCount = mainCount
         copy.tailCount = tailCount
         copy.offset = offset
         return copy

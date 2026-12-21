@@ -48,7 +48,9 @@ struct KVCacheLeaf {
         case .simple, .affine, .turboQuant: .trim
         case .remote(let remote): remote.status.canLoseRewind ? .copy : .trim
         case .unsupported:
-            cache is any AuxiliaryKVCache && cache.isTrimmable ? .trim : .unsupported
+            // A tail-buffer cache trims exactly, from its tail first and then its main part.
+            cache is TailBufferKVCache || (cache is any AuxiliaryKVCache && cache.isTrimmable)
+                ? .trim : .unsupported
         }
     }
 

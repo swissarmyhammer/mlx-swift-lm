@@ -411,6 +411,9 @@ private class MuseGlimmerTextAttention: Module {
     let useRope: Bool
     let isSliding: Bool
 
+    /// The window of a sliding layer, or `nil` for a full-attention layer.
+    let slidingWindow: Int?
+
     init(_ config: MuseGlimmerTextConfiguration, layerIndex: Int) {
         self.heads = config.attentionHeads
         self.kvHeads = config.kvHeads
@@ -421,6 +424,7 @@ private class MuseGlimmerTextAttention: Module {
         let theta = config.layerRopeTheta[layerIndex]
         self.useRope = theta != 0
         self.isSliding = config.layerTypes[layerIndex] == "sliding_attention"
+        self.slidingWindow = isSliding ? config.slidingWindow : nil
 
         let dim = config.hiddenSize
         let queryDim = config.attentionHeads * config.headDimensions
@@ -476,20 +480,55 @@ private class MuseGlimmerTextAttention: Module {
         if let tailCache = cache as? TailBufferKVCache {
             // A full-attention layer: its cache grows with the context.
             let parts = tailCache.append(keys: keys, values: values)
-            if case .none = mask,
+            // The kernel reads a decode step (no mask) and a short causal verify pass.
+            let causal: Bool
+            switch mask {
+            case .none: causal = queries.dim(2) == 1
+            case .causal: causal = true
+            default: causal = false
+            }
+            if causal, (2 ... 8).contains(queries.dim(2)), parts.tailCount == 0 {
+                // A verify pass writes into the main buffer. For at most 8 query tokens the
+                // vector SDPA of MLX reads its rows as a view, with no copy; at 100k keys it
+                // reads 8 query tokens in about 0.5 ms and the kernel in about 1.8 ms. For more
+                // tokens the other SDPA kernel is slower than the kernel: with 16 tokens, a
+                // speculative round at 100k keys took about 196 ms, against about 133 ms.
+                let main = parts.mainRows
+                output = MLXFast.scaledDotProductAttention(
+                    queries: queries, keys: main.keys, values: main.values, scale: scale,
+                    mask: .causal)
+            } else if causal,
                 GroupedDecodeAttentionKernel.canRun(
                     queries: queries, keys: parts.keys, values: parts.values,
                     keyCount: parts.count)
             {
                 output = GroupedDecodeAttentionKernel.attention(
                     queries: queries, keys: parts.keys, values: parts.values,
-                    tailKeys: parts.tailKeys, tailValues: parts.tailValues,
-                    keyCount: parts.count, scale: scale)
+                    mainCount: parts.mainCount, tailKeys: parts.tailKeys,
+                    tailValues: parts.tailValues, keyCount: parts.count, scale: scale)
             } else {
                 let all = parts.joined()
                 output = MLXFast.scaledDotProductAttention(
                     queries: queries, keys: all.keys, values: all.values, scale: scale,
                     mask: mask)
+            }
+        } else if let ring = cache as? any TimeOrderedWindowKVCache, (2 ... 16).contains(length),
+            ring.writesTimeOrderedRows, let window = slidingWindow
+        {
+            // A sliding layer in a verify pass, on the live ring or on the staged ring of a
+            // speculative round. A write of several rows returns the newest rows in time order,
+            // the new rows last; with an array mask the SDPA of MLX reads 8 rows over the window
+            // about 6 times slower than the kernel.
+            let (allKeys, allValues) = ring.update(keys: keys, values: values)
+            if GroupedDecodeAttentionKernel.canRun(
+                queries: queries, keys: allKeys, values: allValues, keyCount: allKeys.dim(2))
+            {
+                output = GroupedDecodeAttentionKernel.attention(
+                    queries: queries, keys: allKeys, values: allValues,
+                    keyCount: allKeys.dim(2), scale: scale, window: window)
+            } else {
+                output = MLXFast.scaledDotProductAttention(
+                    queries: queries, keys: allKeys, values: allValues, scale: scale, mask: mask)
             }
         } else {
             output = attentionWithCacheUpdate(
@@ -588,6 +627,17 @@ private class MuseGlimmerTextModel: Module {
         cache: [KVCache?]? = nil,
         inputEmbedding: MLXArray? = nil
     ) -> MLXArray {
+        forward(inputs, cache: cache, inputEmbedding: inputEmbedding, taps: []).hidden
+    }
+
+    /// The normalized final hidden states, and the output of each layer in `taps`, in the order
+    /// of `taps`. A DFlash 2 draft reads such layer outputs.
+    func forward(
+        _ inputs: MLXArray?,
+        cache: [KVCache?]?,
+        inputEmbedding: MLXArray?,
+        taps: [Int]
+    ) -> (hidden: MLXArray, taps: [MLXArray]) {
         var h: MLXArray
         if let inputEmbedding {
             h = inputEmbedding
@@ -608,10 +658,12 @@ private class MuseGlimmerTextModel: Module {
                 windowSize: config.slidingWindow)
         }
 
+        var tapped = [Int: MLXArray]()
         for (i, layer) in layers.enumerated() {
             h = layer(h, mask: layer.isSliding ? slidingMask : fullMask, cache: layerCache[i])
+            if taps.contains(i) { tapped[i] = h }
         }
-        return norm(h)
+        return (norm(h), taps.map { tapped[$0]! })
     }
 }
 
@@ -658,13 +710,18 @@ private class MuseGlimmerLanguageModel: Module, KVCacheDimensionProvider {
     ) -> LMOutput {
         let optionalCache = cache?.map { $0 as KVCache? }
         let out = model(inputs, cache: optionalCache, inputEmbedding: inputEmbedding)
+        return LMOutput(logits: projectLogits(out))
+    }
 
-        var logits = lmHead(out) * config.outputMultiplier
+    /// The logits of normalized final hidden states: the head, the output multiplier and the
+    /// soft cap.
+    func projectLogits(_ hidden: MLXArray) -> MLXArray {
+        var logits = lmHead(hidden) * config.outputMultiplier
         let cap = config.finalLogitSoftcapping
         if cap > 0 {
             logits = tanh(logits / cap) * cap
         }
-        return LMOutput(logits: logits)
+        return logits
     }
 }
 
@@ -1282,17 +1339,86 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
         // No mask is passed — the text model derives both the sliding and the
         // full mask from the per-layer caches, which a single `.causal` mode
         // could not express.
+        //
+        // When `state` asks for MTP drafter state, each chunk but the last hands the drafter
+        // taps of its rows to the state's chunk handler, and the result carries the taps of the
+        // last chunk's rows.
+        let taps = drafterTaps(state)
+        let feed = taps == nil ? nil : state?.mtpPrefillChunkHandler
+        let optionalCache = convertedCache.map { $0 as KVCache? }
         let totalPositions = embeddings.dim(1)
         let processed = try prefill.forEachChunk(total: totalPositions) { range in
-            _ = languageModel(
-                nil, cache: convertedCache, inputEmbedding: embeddings[0..., range, 0...])
+            let chunk = embeddings[0..., range, 0...]
+            if let taps, let feed {
+                let rows = languageModel.model.forward(
+                    nil, cache: optionalCache, inputEmbedding: chunk, taps: taps)
+                feed(tokens[0..., range], Self.concatenatedTaps(rows.taps), nil)
+            } else {
+                _ = languageModel(nil, cache: convertedCache, inputEmbedding: chunk)
+            }
             asyncEval(cache)
         }
         if processed > 0 { eval(cache) }
-        let result = languageModel(
-            nil, cache: convertedCache, inputEmbedding: embeddings[0..., processed..., 0...])
-        prefill.progress?(totalPositions, totalPositions)
-        return .logits(result)
+        defer { prefill.progress?(totalPositions, totalPositions) }
+        let remaining = embeddings[0..., processed..., 0...]
+        guard let taps else {
+            return .logits(
+                languageModel(nil, cache: convertedCache, inputEmbedding: remaining))
+        }
+        let rows = languageModel.model.forward(
+            nil, cache: optionalCache, inputEmbedding: remaining, taps: taps)
+        return .logits(
+            LMOutput(
+                logits: languageModel.projectLogits(rows.hidden),
+                state: Self.drafterOutputState(state, taps: rows.taps)))
+    }
+
+    /// The logits of every position and, when `state` asks for MTP drafter state, the drafter
+    /// taps of every position in `MLXLMCommon.mtpLastHiddenStatesKey`: the outputs of the layers
+    /// in `MLXLMCommon.mtpTargetLayerIdsKey`, side by side in that order.
+    public func callAsFunction(
+        _ input: LMInput.Text, cache: [any KVCache]?, state: LMOutput.State?
+    ) -> LMOutput {
+        guard let taps = drafterTaps(state) else {
+            return LMOutput(logits: self(input.tokens, cache: cache))
+        }
+        var tokens = input.tokens
+        if tokens.ndim == 1 { tokens = tokens.expandedDimensions(axis: 0) }
+        let rows = languageModel.model.forward(
+            tokens, cache: cache?.map { $0 as KVCache? }, inputEmbedding: nil, taps: taps)
+        return LMOutput(
+            logits: languageModel.projectLogits(rows.hidden),
+            state: Self.drafterOutputState(state, taps: rows.taps))
+    }
+
+    /// The layers a forward pass taps for an MTP drafter, or `nil` when `state` does not ask
+    /// for drafter state. Without named layers this is the last layer.
+    private func drafterTaps(_ state: LMOutput.State?) -> [Int]? {
+        guard state?[mtpEmitFlagKey] == true else { return nil }
+        let layers = config.textConfiguration.hiddenLayers
+        let taps = state?[mtpTargetLayerIdsKey] ?? [layers - 1]
+        precondition(
+            Set(taps).count == taps.count && taps.allSatisfy { (0 ..< layers).contains($0) },
+            "Muse Glimmer drafter taps must be unique layers")
+        return taps
+    }
+
+    /// `state` with the drafter taps of a forward pass and the empty shared K/V of a drafter
+    /// that reads hidden states only.
+    private static func drafterOutputState(_ state: LMOutput.State?, taps rows: [MLXArray])
+        -> LMOutput.State
+    {
+        var result = state ?? LMOutput.State()
+        result[mtpLastHiddenStatesKey] = concatenatedTaps(rows)
+        result[mtpSharedKVStatesKey] = [:]
+        result[mtpSharedKVOffsetsKey] = [:]
+        result[mtpSharedKVSourceIndicesKey] = [:]
+        return result
+    }
+
+    /// The tapped layer outputs of one forward pass side by side, `[B, L, taps * D]`.
+    private static func concatenatedTaps(_ rows: [MLXArray]) -> MLXArray {
+        rows.count == 1 ? rows[0] : concatenated(rows, axis: -1)
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [any KVCache]?) -> MLXArray {
@@ -1634,5 +1760,35 @@ extension MuseGlimmer: PreparedInputSplitting {
             imageTokenId: config.imageTokenId,
             videoTokenId: config.videoTokenId,
             mergeSize: config.visionConfiguration.mergeSize)
+    }
+}
+
+// MARK: - DFlash 2 target
+
+extension MuseGlimmer: HiddenStateLanguageModel, DFlash2Target {
+
+    package func hiddenStates(_ inputs: MLXArray, cache: [any KVCache]?) -> MLXArray {
+        languageModel.model(inputs, cache: cache?.map { $0 as KVCache? })
+    }
+
+    package func projectLogits(_ hiddenStates: MLXArray) -> MLXArray {
+        languageModel.projectLogits(hiddenStates)
+    }
+
+    package var logicalLayerCount: Int { config.textConfiguration.hiddenLayers }
+
+    package var hiddenSize: Int { config.textConfiguration.hiddenSize }
+
+    /// The token embeddings a DFlash 2 draft reads: the embedding table without the
+    /// parameterless `embed_norm` of the first layer's input, as Meta's reference draft reads
+    /// `embed_tokens`.
+    package func embed(_ tokens: MLXArray) -> MLXArray {
+        languageModel.model.embedTokens(tokens)
+    }
+
+    /// The plain output head. The Muse Glimmer draft is trained without the output multiplier
+    /// and the soft cap of the target's logits.
+    package func draftLogits(_ hiddenStates: MLXArray) -> MLXArray {
+        languageModel.lmHead(hiddenStates)
     }
 }

@@ -130,3 +130,8 @@ final class RotatingStagedKVCache: KVCache {
 
     func finalize() { live.finalize() }
 }
+
+extension RotatingStagedKVCache: TimeOrderedWindowKVCache {
+    /// The presentation is the last rows of the live ring in time order, then the staged rows.
+    var writesTimeOrderedRows: Bool { live.keptPrefixRows == 0 }
+}

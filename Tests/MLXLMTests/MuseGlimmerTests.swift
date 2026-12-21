@@ -959,8 +959,13 @@ struct MuseGlimmerForwardTests {
     /// read by the SDPA of MLX, also past the first move of the tail into the main buffer. The
     /// two bfloat16 paths round in another order, thus the test measures each against the
     /// float32 model and not against each other.
-    @Test("decode over the tail buffer cache stays as near to float32 as a standard cache")
-    func tailBufferDecodeMatchesStandardCache() throws {
+    ///
+    /// Steps of 9 and 16 tokens are the verify passes of speculative decoding at blocks 8 and
+    /// 16: the kernel reads them with a causal mask.
+    @Test(
+        "decode over the tail buffer cache stays as near to float32 as a standard cache",
+        arguments: [1, 9, 16])
+    func tailBufferDecodeMatchesStandardCache(stepTokens: Int) throws {
         MLXRandom.seed(17)
         let json = Self.tinyJSON
             .replacingOccurrences(of: "\"hidden_size\": 32", with: "\"hidden_size\": 64")
@@ -990,8 +995,11 @@ struct MuseGlimmerForwardTests {
 
         var tailError: Float = 0
         var standardError: Float = 0
-        for step in 0 ..< 270 {
-            let token = MLXArray([Int32((step * 5 + 1) % 60)])[.newAxis]
+        let steps = (270 + stepTokens - 1) / stepTokens
+        for step in 0 ..< steps {
+            let token = MLXArray(
+                (0 ..< stepTokens).map { Int32(((step * stepTokens + $0) * 5 + 1) % 60) }
+            )[.newAxis]
             let wanted = reference(token, cache: referenceCache)
             tailError = max(
                 tailError,
@@ -1002,11 +1010,77 @@ struct MuseGlimmerForwardTests {
                 abs(model(token, cache: standardCache).asType(.float32) - wanted).max()
                     .item(Float.self))
         }
-        #expect(tailCache[0].offset == 1370)
+        #expect(tailCache[0].offset == 1100 + steps * stepTokens)
         #expect(standardError > 0)
         #expect(
             tailError <= 2 * standardError,
             "tail error \(tailError), standard error \(standardError)")
+    }
+
+    /// A verify pass of several tokens reads a wrapped sliding ring with
+    /// `GroupedDecodeAttentionKernel` and its window, on the live ring or, as in a speculative
+    /// round, on a staged ring. Its logits stay as near to a float32 reference as those of the
+    /// same tokens decoded one at a time, which take the path of plain decode.
+    @Test(
+        "a multi-token step over a wrapped sliding window stays as near to float32 as decode",
+        arguments: [8, 16], [false, true])
+    func slidingVerifyMatchesDecode(stepTokens: Int, staged: Bool) throws {
+        MLXRandom.seed(23)
+        let json = Self.tinyJSON
+            .replacingOccurrences(of: "\"hidden_size\": 32", with: "\"hidden_size\": 64")
+            .replacingOccurrences(
+                of: "\"num_attention_heads\": 4", with: "\"num_attention_heads\": 32"
+            )
+            .replacingOccurrences(of: "\"head_dim\": 8", with: "\"head_dim\": 32")
+            .replacingOccurrences(of: "\"sliding_window\": 8", with: "\"sliding_window\": 1100")
+        let configuration = try JSONDecoder().decode(
+            MuseGlimmerConfiguration.self, from: Data(json.utf8))
+        #expect(configuration.textConfiguration.slidingWindow == 1100)
+        let model = MuseGlimmer(configuration)
+        model.update(parameters: model.parameters().mapValues { $0.asType(.bfloat16) })
+        let reference = MuseGlimmer(configuration)
+        reference.update(parameters: model.parameters().mapValues { $0.asType(.float32) })
+        eval(model, reference)
+
+        let stepCache = try model.newCache(parameters: nil)
+        let decodeCache = try model.newCache(parameters: nil)
+        let referenceCache = try reference.newCache(parameters: nil)
+        #expect(stepCache.contains { $0 is RotatingKVCache })
+        let prompt = MLXArray((0 ..< 1300).map { Int32(($0 * 7 + 3) % 60) })[.newAxis]
+        eval(
+            model(prompt, cache: stepCache), model(prompt, cache: decodeCache),
+            reference(prompt, cache: referenceCache))
+
+        var stepError: Float = 0
+        var decodeError: Float = 0
+        for step in 0 ..< 4 {
+            let ids = (0 ..< stepTokens).map { Int32(((step * stepTokens + $0) * 5 + 1) % 60) }
+            let wanted = reference(MLXArray(ids)[.newAxis], cache: referenceCache)
+            let stagedRings = stepCache.map { entry -> KVCache in
+                guard staged, let ring = entry as? RotatingKVCache else { return entry }
+                return RotatingStagedKVCache(live: ring)
+            }
+            let stepped = model(MLXArray(ids)[.newAxis], cache: stagedRings).asType(.float32)
+            eval(stepped)
+            for case let ring as RotatingStagedKVCache in stagedRings {
+                ring.commit(retaining: stepTokens)
+            }
+            if staged {
+                #expect(stagedRings.contains { $0 is RotatingStagedKVCache })
+            }
+            stepError = max(stepError, abs(stepped - wanted).max().item(Float.self))
+            for (index, id) in ids.enumerated() {
+                let decoded = model(MLXArray([id])[.newAxis], cache: decodeCache)
+                    .asType(.float32)
+                decodeError = max(
+                    decodeError,
+                    abs(decoded[0..., 0] - wanted[0..., index]).max().item(Float.self))
+            }
+        }
+        #expect(decodeError > 0)
+        #expect(
+            stepError <= 2 * decodeError,
+            "step error \(stepError), decode error \(decodeError)")
     }
 
     /// The flag must reach the patch embedder: with the same weights, a non-square

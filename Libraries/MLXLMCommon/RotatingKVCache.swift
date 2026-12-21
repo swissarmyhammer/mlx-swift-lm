@@ -32,6 +32,13 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
     /// The attention window remains ``maxSize``. Zero preserves the usual memory bound.
     public private(set) var rewindCapacity: Int
 
+    /// The rows at the start of the cache that the ring never overwrites.
+    package var keptPrefixRows: Int { keep }
+
+    /// With no kept prefix and no rewind reserve, a write of several rows returns the newest
+    /// rows in time order, the new rows last.
+    package var writesTimeOrderedRows: Bool { keep == 0 && rewindCapacity == 0 }
+
     private var storageCapacity: Int { maxCacheSize + rewindCapacity }
 
     /// In ring layout all rows are live, with `idx...` preceding `keep ..< idx`.
@@ -770,3 +777,14 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
         )
     }
 }
+
+/// A sliding-window cache whose write of several rows can return the newest rows in time order,
+/// the new rows last: the query tokens are then the last rows of the keys, and a model can read
+/// them with a window bound and no mask array.
+package protocol TimeOrderedWindowKVCache: KVCache {
+    /// Whether a write of several rows now returns the newest rows in time order, the new rows
+    /// last.
+    var writesTimeOrderedRows: Bool { get }
+}
+
+extension RotatingKVCache: TimeOrderedWindowKVCache {}

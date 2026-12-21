@@ -1,34 +1,41 @@
 // Copyright © 2026 Apple Inc.
 //
-// Two Metal kernels for the attention of one query token over a long key
+// Two Metal kernels for the attention of a few query tokens over a long key
 // cache, for grouped-query attention with many query heads for each KV head,
-// as Muse Glimmer (32 query heads, 2 KV heads, head width 128).
+// as Muse Glimmer (32 query heads, 2 KV heads, head width 128). One query
+// token is a decode step; up to 16 query tokens with a causal mask are the
+// verify pass of speculative decoding.
 //
 // The SDPA of MLX and ``DecodeAttentionKernel`` add each key with one dot
 // product and one SIMD reduction for each query head. With 16 query heads for
 // each KV head, these reductions, and not the memory, set the speed: at 100k
 // keys both read the cache of Muse Glimmer at about 270 GB/s. These kernels
-// read the query heads of one KV head as the rows of 8x8 SIMD-group
-// matrices, thus one matrix product gives the scores of 8 heads and 8 keys.
+// read the query rows of one KV head (each query head at each query token) as
+// the rows of 8x8 SIMD-group matrices, thus one matrix product gives the
+// scores of 8 query rows and 8 keys.
+//
+// The query tokens are the last tokens of the keys. Query token `l` of `L`
+// sees the keys before position `count - L + l + 1`, thus only the last
+// `L - 1` keys can have a weight of zero for a query row. With a sliding
+// window `W`, it sees only the last `W` of these keys.
 //
 // The keys can be in two parts: a main buffer and the first rows of a tail
 // buffer, as ``TailBufferKVCache`` keeps them. The kernels read the two parts
 // directly, thus the attention does not join them.
 //
 //  1. The block pass. Each threadgroup reads one block of the keys of one KV
-//     head, in tiles of 8 keys. Each SIMD group takes 8 query heads and reads
+//     head, in tiles of 8 keys. Each SIMD group takes 8 query rows and reads
 //     each tile from the device memory directly. For each query
-//     head, it gives the largest score, the sum of the weights, and the
+//     row, it gives the largest score, the sum of the weights, and the
 //     weighted sum of the values of the block, in float32.
-//  2. The combine pass. One SIMD group reads the blocks of one query head and
+//  2. The combine pass. One SIMD group reads the blocks of one query row and
 //     gives its attention output.
 
 import Foundation
 import MLX
 
-/// The attention of one query token over a long key cache, for grouped-query
-/// attention with 8, 16, 24 or 32 query heads for each KV head, in two Metal
-/// kernels.
+/// The attention of a few query tokens over a long key cache, for grouped-query
+/// attention with many query heads for each KV head, in two Metal kernels.
 ///
 /// The kernel output is not bit-exact with the SDPA of MLX: the kernel adds
 /// the keys in blocks and tiles with an online softmax, in float32, in another
@@ -42,8 +49,12 @@ package enum GroupedDecodeAttentionKernel {
     /// The query heads of one SIMD-group matrix.
     private static let matrixSide = 8
 
-    /// The most query heads of one KV head: one SIMD group for each 8.
-    private static let mostGroupHeads = 32
+    /// The most query rows of one KV head (query heads times query tokens): one SIMD group for
+    /// each 8, and at most 32 SIMD groups, the 1024 threads of one threadgroup.
+    private static let mostQueryRows = 256
+
+    /// The most query tokens. More tokens are a prefill, where the SDPA of MLX is fast.
+    package static let mostQueryTokens = 16
 
     /// The widest head the registers of one lane hold.
     private static let widestHead = 128
@@ -70,8 +81,9 @@ package enum GroupedDecodeAttentionKernel {
     /// The dtypes the kernels read.
     private static let floatTypes: [DType] = [.float16, .bfloat16]
 
-    /// The block pass. The key count is the first value of `counts`, never a
-    /// template value: each template value compiles a new kernel.
+    /// The block pass. `GROUP` is the query rows of one KV head. The key count, the query
+    /// tokens, the window (0 for none) and the rows of the main buffer that hold keys are the
+    /// values of `counts`, never template values: each template value compiles a new kernel.
     private static let blockSource = """
             const uint lane = thread_index_in_simdgroup;
             const uint sg = simdgroup_index_in_threadgroup;
@@ -81,7 +93,10 @@ package enum GroupedDecodeAttentionKernel {
             const uint blocks = threadgroups_per_grid.x;
             const uint kv_heads = threadgroups_per_grid.y;
             const uint key_count = uint(counts[0]);
-            const uint main_count = keys_shape[2];
+            const uint query_tokens = uint(counts[1]);
+            const uint window = uint(counts[2]);
+            const uint main_count = uint(counts[3]);
+            const uint main_rows = keys_shape[2];
             const uint tail_rows = tail_keys_shape[2];
             const uint per_block = ((key_count + blocks - 1) / blocks + 7) / 8 * 8;
             const uint first_key = min(key_count, block * per_block);
@@ -93,8 +108,9 @@ package enum GroupedDecodeAttentionKernel {
             const short fm = (qid & 4) + ((lane / 2) % 4);
             const short fn = (qid & 2) * 2 + (lane % 2) * 2;
 
-            // The transposed queries of the 8 heads of this SIMD group: row = dimension,
-            // column = head.
+            // The transposed queries of the 8 query rows of this SIMD group: row = dimension,
+            // column = query row. Query row `r` is query token `r % query_tokens`, which sees
+            // the keys before `key_count - query_tokens + r % query_tokens + 1`.
             const device T* q_rows =
                 queries + ((size_t(b) * kv_heads + kv_head) * GROUP + sg * 8) * D;
             simdgroup_float8x8 q_t[D / 8];
@@ -104,12 +120,17 @@ package enum GroupedDecodeAttentionKernel {
                 q_t[d].thread_elements()[1] = float(q_rows[(fn + 1) * D + d * 8 + fm]) * scale[0];
                 out[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             }
+            const uint first_row = sg * 8 + fn;
+            const uint seen0 = key_count - query_tokens + first_row % query_tokens + 1;
+            const uint seen1 = key_count - query_tokens + (first_row + 1) % query_tokens + 1;
+            const uint low0 = window > 0 && seen0 > window ? seen0 - window : 0;
+            const uint low1 = window > 0 && seen1 > window ? seen1 - window : 0;
             float row_max = -INFINITY;
             float row_sum = 0.0f;
             threadgroup float p_all[(GROUP / 8) * 64];
             threadgroup float* p_tile = p_all + sg * 64;
 
-            const size_t main_base = (size_t(b) * kv_heads + kv_head) * main_count;
+            const size_t main_base = (size_t(b) * kv_heads + kv_head) * main_rows;
             const size_t tail_base = (size_t(b) * kv_heads + kv_head) * tail_rows;
             for (uint tile = first_key; tile < end_key; tile += 8) {
                 // The key row of this lane: row `fm` of the tile.
@@ -123,7 +144,7 @@ package enum GroupedDecodeAttentionKernel {
                     ? values + (main_base + read_key) * D
                     : tail_values + (tail_base + read_key - main_count) * D;
 
-                // The transposed scores: row = key, column = head.
+                // The transposed scores: row = key, column = query row.
                 simdgroup_float8x8 s_t = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
                 UNROLL_FULL for (uint d = 0; d < D / 8; d++) {
                     simdgroup_float8x8 k_frag;
@@ -131,33 +152,38 @@ package enum GroupedDecodeAttentionKernel {
                     k_frag.thread_elements()[1] = float(k_row[d * 8 + fn + 1]);
                     simdgroup_multiply_accumulate(s_t, k_frag, q_t[d], s_t);
                 }
-                // A key past the block has no weight.
-                if (!live) {
+                // A key past the block, after the query token, or before its window has no
+                // weight.
+                if (!live || key >= seen0 || key < low0) {
                     s_t.thread_elements()[0] = -INFINITY;
+                }
+                if (!live || key >= seen1 || key < low1) {
                     s_t.thread_elements()[1] = -INFINITY;
                 }
-                // Store the scores as row = head, column = key.
+                // Store the scores as row = query row, column = key.
                 simdgroup_store(s_t, p_tile, 8, ulong2(0, 0), true);
                 simdgroup_barrier(mem_flags::mem_threadgroup);
 
-                // The online softmax of head `fm`; the four lanes of a row read all eight
-                // scores and each writes its own two columns.
+                // The online softmax of query row `fm`; the four lanes of a row read all
+                // eight scores and each writes its own two columns. A row that has seen only
+                // masked keys keeps a largest score of -inf and no weight.
                 float tile_max = -INFINITY;
                 UNROLL_FULL for (uint j = 0; j < 8; j++) {
                     tile_max = max(tile_max, p_tile[fm * 8 + j]);
                 }
                 const float new_max = max(row_max, tile_max);
-                const float factor = fast::exp(row_max - new_max);
+                const bool seen = new_max > -INFINITY;
+                const float factor = seen ? fast::exp(row_max - new_max) : 1.0f;
                 float tile_sum = 0.0f;
                 UNROLL_FULL for (uint j = 0; j < 8; j++) {
-                    tile_sum += fast::exp(p_tile[fm * 8 + j] - new_max);
+                    tile_sum += seen ? fast::exp(p_tile[fm * 8 + j] - new_max) : 0.0f;
                 }
-                const float p0 = fast::exp(p_tile[fm * 8 + fn] - new_max);
-                const float p1 = fast::exp(p_tile[fm * 8 + fn + 1] - new_max);
+                const float p0 = seen ? fast::exp(p_tile[fm * 8 + fn] - new_max) : 0.0f;
+                const float p1 = seen ? fast::exp(p_tile[fm * 8 + fn + 1] - new_max) : 0.0f;
                 row_sum = row_sum * factor + tile_sum;
                 row_max = new_max;
 
-                // The weights: row = head, column = key.
+                // The weights: row = query row, column = key.
                 simdgroup_float8x8 p_frag;
                 p_frag.thread_elements()[0] = p0;
                 p_frag.thread_elements()[1] = p1;
@@ -186,7 +212,7 @@ package enum GroupedDecodeAttentionKernel {
             }
         """
 
-    /// The combine pass: one SIMD group for each query head.
+    /// The combine pass: one SIMD group for each query row.
     private static let combineSource = """
             const uint lane = thread_index_in_simdgroup;
             const uint head_slot =
@@ -196,7 +222,8 @@ package enum GroupedDecodeAttentionKernel {
             if (head_slot >= heads) {
                 return;
             }
-            // `head_slot` is (b, kv_head, g); the block results are (b, kv_head, block, g).
+            // `head_slot` is (b, kv_head, query row g); the block results are
+            // (b, kv_head, block, g).
             const uint g = head_slot % GROUP;
             const uint kv = head_slot / GROUP;
             float m = -INFINITY;
@@ -239,12 +266,13 @@ package enum GroupedDecodeAttentionKernel {
         inputNames: ["partials", "largest_scores", "weight_totals"], outputNames: ["out"],
         source: combineSource)
 
-    /// Tells if the kernels read this call: one query token, 8 to 32 query
-    /// heads (a multiple of 8) for each KV head, a head width of 32 to 128 (a
-    /// multiple of 32), float16 or bfloat16, and at least ``fewestKeys`` keys.
+    /// Tells if the kernels read this call: 1 to ``mostQueryTokens`` query tokens, query rows
+    /// (query heads of one KV head times query tokens) in a multiple of 8 and at most 256, a
+    /// head width of 32 to 128 (a multiple of 32), float16 or bfloat16, and at least
+    /// ``fewestKeys`` keys.
     ///
     /// - Parameters:
-    ///   - queries: `[B, heads, 1, D]`.
+    ///   - queries: `[B, heads, L, D]`, the last `L` tokens of the keys.
     ///   - keys: The first keys, `[B, kvHeads, M, D]`.
     ///   - values: The first values, of the shape of `keys`.
     ///   - keyCount: All the keys, the main part and the tail.
@@ -252,15 +280,16 @@ package enum GroupedDecodeAttentionKernel {
         -> Bool
     {
         guard Device.defaultDevice().deviceType == .gpu, queries.ndim == 4, keys.ndim == 4,
-            values.shape == keys.shape, queries.dim(2) == 1, keyCount >= fewestKeys,
+            values.shape == keys.shape, (1 ... mostQueryTokens).contains(queries.dim(2)),
+            keyCount >= fewestKeys,
             queries.dim(0) == keys.dim(0), queries.dim(3) == keys.dim(3),
             keys.dim(1) > 0, queries.dim(1) % keys.dim(1) == 0,
             floatTypes.contains(queries.dtype), keys.dtype == queries.dtype,
             values.dtype == queries.dtype
         else { return false }
-        let group = queries.dim(1) / keys.dim(1)
+        let rows = queries.dim(1) / keys.dim(1) * queries.dim(2)
         let width = queries.dim(3)
-        return group % matrixSide == 0 && group <= mostGroupHeads && width % 32 == 0
+        return rows % matrixSide == 0 && rows <= mostQueryRows && width % 32 == 0
             && width <= widestHead
     }
 
@@ -280,36 +309,50 @@ package enum GroupedDecodeAttentionKernel {
         return max(min(wanted, most), fewestBlocks)
     }
 
-    /// The attention of one query token over the keys and values of a cache.
+    /// The attention of the last `L` tokens over the keys and values of a cache, with a causal
+    /// mask: query token `l` sees the keys before position `keyCount - L + l + 1`, and with a
+    /// `window` only the last `window` of them.
     ///
     /// - Parameters:
-    ///   - queries: `[B, heads, 1, D]`, with the heads of each KV head side by side.
-    ///   - keys: The first keys, `[B, kvHeads, M, D]`.
-    ///   - values: The first values, `[B, kvHeads, M, D]`.
+    ///   - queries: `[B, heads, L, D]`, with the heads of each KV head side by side.
+    ///   - keys: A buffer whose first `mainCount` rows are the first keys, `[B, kvHeads, M, D]`.
+    ///   - values: The buffer of the values beside `keys`.
+    ///   - mainCount: The rows of `keys` that hold keys, or `nil` for all of them.
     ///   - tailKeys: A buffer whose first rows are the keys after `keys`,
     ///     `[B, kvHeads, C, D]`, or `nil` when `keys` holds every key.
     ///   - tailValues: The buffer of the values beside `tailKeys`.
     ///   - keyCount: All the keys: the rows of `keys` and the used rows of
     ///     the tail.
     ///   - scale: The factor of each score before the softmax.
-    /// - Returns: `[B, heads, 1, D]` in the dtype of `queries`.
+    ///   - window: The keys each query token sees, itself included, or `nil` for all.
+    /// - Returns: `[B, heads, L, D]` in the dtype of `queries`.
     package static func attention(
-        queries: MLXArray, keys: MLXArray, values: MLXArray, tailKeys: MLXArray? = nil,
-        tailValues: MLXArray? = nil, keyCount: Int, scale: Float
+        queries: MLXArray, keys: MLXArray, values: MLXArray, mainCount: Int? = nil,
+        tailKeys: MLXArray? = nil,
+        tailValues: MLXArray? = nil, keyCount: Int, scale: Float, window: Int? = nil
     ) -> MLXArray {
+        precondition((window ?? 1) > 0, "a window holds at least the query token")
+        let mainCount = mainCount ?? keys.dim(2)
+        precondition(mainCount <= keys.dim(2), "the main keys are in the main buffer")
         precondition(
-            keyCount <= keys.dim(2) + (tailKeys?.dim(2) ?? 0), "the keys are in the two parts")
+            keyCount <= mainCount + (tailKeys?.dim(2) ?? 0), "the keys are in the two parts")
         let batch = queries.dim(0)
         let heads = queries.dim(1)
+        let tokens = queries.dim(2)
         let width = queries.dim(3)
         let kvHeads = keys.dim(1)
-        let group = heads / kvHeads
+        // The query rows of one KV head, (query head, query token) in row-major order.
+        let group = heads / kvHeads * tokens
+        let rows = queries.reshaped(batch, kvHeads, group, width)
         let blocks = blockCount(keys: keyCount, kvHeads: kvHeads)
         let simdGroups = group / matrixSide
         let results = blockKernel(
             [
-                queries, keys, values, tailKeys ?? keys, tailValues ?? values,
-                MLXArray([Int32(keyCount)]), MLXArray([scale]),
+                rows, keys, values, tailKeys ?? keys, tailValues ?? values,
+                MLXArray([
+                    Int32(keyCount), Int32(tokens), Int32(window ?? 0), Int32(mainCount),
+                ]),
+                MLXArray([scale]),
             ],
             template: [("T", queries.dtype), ("D", width), ("GROUP", group)],
             grid: (blocks * simdGroups * 32, kvHeads, batch),
@@ -319,7 +362,7 @@ package enum GroupedDecodeAttentionKernel {
                 [batch, kvHeads, blocks, group],
             ],
             outputDTypes: [.float32, .float32, .float32])
-        let slots = batch * heads
+        let slots = batch * kvHeads * group
         return combineKernel(
             results,
             template: [
@@ -330,7 +373,7 @@ package enum GroupedDecodeAttentionKernel {
                 (slots + combineSimdGroups - 1) / combineSimdGroups * combineSimdGroups * 32, 1, 1
             ),
             threadGroup: (combineSimdGroups * 32, 1, 1),
-            outputShapes: [[batch, heads, 1, width]],
-            outputDTypes: [queries.dtype])[0]
+            outputShapes: [[batch, kvHeads, group, width]],
+            outputDTypes: [queries.dtype])[0].reshaped(batch, heads, tokens, width)
     }
 }
