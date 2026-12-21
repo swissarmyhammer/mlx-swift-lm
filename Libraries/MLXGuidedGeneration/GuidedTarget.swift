@@ -94,7 +94,7 @@ struct GuidedTarget {
         let segment: MLXArray?
         switch try model.prepare(
             input, cache: cache,
-            state: drafterFeed.map { emittingState(from: state).feeding($0.chunkHandler) } ?? state,
+            state: drafterFeed.map { emittingState(from: state).feeding($0) } ?? state,
             prefill: parameters)
         {
         case .tokens(let tokens):

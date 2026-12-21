@@ -122,6 +122,9 @@ package final class MTPDrafterPrefillFeed {
             cachePosition: cachePosition, continuation: alignedContinuation)
     }
 
+    /// The target layers whose outputs the drafter reads, or `nil` for the default of the target.
+    package var targetLayerIds: [Int]? { drafter.targetLayerIds }
+
     /// The handler a target's chunked prefill calls with each chunk.
     package var chunkHandler: MTPPrefillChunkHandler {
         { [self] tokens, hiddenStates, positionDeltas in

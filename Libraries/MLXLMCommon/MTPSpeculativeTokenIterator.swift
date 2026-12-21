@@ -787,6 +787,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProcessing {
             if !passthrough, missingRequiredDrafterState {
                 var primeState = mainState ?? prefillState
                 primeState[mtpEmitFlagKey] = true
+                primeState[mtpTargetLayerIdsKey] = drafter.targetLayerIds
                 // Resample bonus from this forward's logits so the chain stays
                 // coherent at this position (the cache offset moves by 1, so
                 // we must re-pick the bonus from the new step's logits).
@@ -1571,6 +1572,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProcessing {
         if maintainingDrafterState {
             stepState = stepState ?? LMOutput.State()
             stepState?[mtpEmitFlagKey] = true
+            stepState?[mtpTargetLayerIdsKey] = drafter.targetLayerIds
         }
         let (result, token) = forwardTarget(pendingInput, state: stepState)
         eval(token)

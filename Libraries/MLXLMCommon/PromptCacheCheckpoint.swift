@@ -323,7 +323,7 @@ package struct PromptCacheCheckpoint {
     package static func prefill(
         _ tokens: [Int], into caches: [KVCache], state: LMOutput.State?,
         model: any LanguageModel, prefill: PrefillParameters,
-        drafterFeed: MTPPrefillChunkHandler? = nil
+        drafterFeed: MTPDrafterPrefillFeed? = nil
     ) throws -> LMOutput.State? {
         var state = state
         let forward = { (range: Range<Int>) in
@@ -393,7 +393,7 @@ package struct PromptCacheCheckpoint {
         guard boundary > start, boundary < promptTokens.count else { return nil }
         let fedState = try Self.prefill(
             uncommittedTokens + promptTokens[start ..< boundary], into: caches, state: state,
-            model: model, prefill: prefill, drafterFeed: drafterFeed?.chunkHandler)
+            model: model, prefill: prefill, drafterFeed: drafterFeed)
         let drafterContinuation = drafterFeed?.continuation
         let checkpoint = PromptCacheCheckpoint(
             caches: try realize?() ?? caches,

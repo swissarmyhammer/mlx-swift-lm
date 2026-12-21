@@ -279,4 +279,62 @@ struct DFlash2GlimmerTests {
             #expect(difference < 1e-3)
         }
     }
+
+    /// A prefill to a prompt cache checkpoint feeds the draft too. The draft reads the outputs of
+    /// several target layers side by side, thus the forward passes of that prefill must ask the
+    /// target for these layers, and not only for its last layer.
+    @Test(
+        "A prefill to a prompt cache checkpoint gives the draft the taps of its target layers",
+        arguments: [4, 512])
+    func checkpointPrefillFeedsTheTargetLayers(stepSize: Int) throws {
+        MLXRandom.seed(29)
+        let target = try MuseGlimmerForwardTests.model()
+        let drafter = DFlash2DraftModel(try decodeDraftConfiguration(tinyDraftJSON))
+        drafter.update(
+            parameters: drafter.parameters().mapValues { MLXRandom.normal($0.shape) * 0.1 })
+        eval(target, drafter)
+        let prompt = (0 ..< 23).map { ($0 * 7 + 3) % 60 }
+        let boundary = 16
+        var parameters = GenerateParameters(maxTokens: 1, temperature: 0)
+        parameters.prefill.stepSize = stepSize
+
+        // The reference: the taps of the rows before the checkpoint, from one forward pass.
+        var request = LMOutput.State()
+        request[mtpEmitFlagKey] = true
+        request[mtpTargetLayerIdsKey] = drafter.targetLayerIds
+        let head = MLXArray(prompt[..<boundary].map { Int32($0) })[.newAxis]
+        let whole = target(
+            LMInput.Text(tokens: head), cache: try target.newCache(parameters: parameters),
+            state: request)
+        let rows = try #require(whole.state?[mtpLastHiddenStatesKey])
+        var expected = drafter.makeState(parameters: parameters)
+        #expect(
+            drafter.appendDrafterState(
+                target: target, tokens: head[0..., ..<(boundary - 1)], targetHidden: rows,
+                positionDeltas: nil, state: &expected, sampler: ArgMaxSampler()))
+
+        let feed = try #require(
+            MTPDrafterPrefillFeed.starting(
+                drafter: drafter, target: target, parameters: parameters, cachePosition: 0,
+                continuation: nil))
+        let prefilled = try #require(
+            try PromptCacheCheckpoint.prefillToCheckpoint(
+                at: boundary, of: prompt, representing: prompt, from: 0,
+                into: try target.newCache(parameters: parameters), state: nil, model: target,
+                prefill: parameters.prefill, drafterFeed: feed))
+        let continuation = try #require(prefilled.drafterContinuation)
+
+        #expect(continuation.targetBoundaryHidden.shape == [1, 1, rows.dim(2)])
+        #expect(
+            allClose(
+                continuation.targetBoundaryHidden, rows[0..., (boundary - 1)..., 0...], atol: 1e-3
+            ).item(Bool.self))
+        for (actualCache, expectedCache) in zip(continuation.state.cache, expected.cache) {
+            #expect(actualCache.offset == expectedCache.offset)
+            let actualKeys = try #require(actualCache.currentKeyValues()).keys
+            let expectedKeys = try #require(expectedCache.currentKeyValues()).keys
+            try #require(actualKeys.shape == expectedKeys.shape)
+            #expect(allClose(actualKeys, expectedKeys, atol: 1e-3).item(Bool.self))
+        }
+    }
 }

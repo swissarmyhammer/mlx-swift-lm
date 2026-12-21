@@ -883,13 +883,18 @@ extension LMOutput.State {
     /// This state, asking a target's forward for MTP drafter state and handing its hidden rows to
     /// `drafterFeed`, or this state unchanged when there is no feed.
     ///
-    /// - Parameter drafterFeed: The handler that takes the hidden rows of each forward, or nil.
+    /// The state asks for the outputs of the layers the drafter of the feed reads
+    /// (``MTPDrafterModel/targetLayerIds``), thus each row the feed takes has the width its
+    /// drafter projects.
+    ///
+    /// - Parameter drafterFeed: The feed that takes the hidden rows of each forward, or nil.
     /// - Returns: The state to pass to the forward.
-    package func feeding(_ drafterFeed: MTPPrefillChunkHandler?) -> LMOutput.State {
+    package func feeding(_ drafterFeed: MTPDrafterPrefillFeed?) -> LMOutput.State {
         guard let drafterFeed else { return self }
         var state = self
         state[mtpEmitFlagKey] = true
-        state[mtpPrefillChunkHandlerKey] = drafterFeed
+        state[mtpTargetLayerIdsKey] = drafterFeed.targetLayerIds
+        state[mtpPrefillChunkHandlerKey] = drafterFeed.chunkHandler
         return state
     }
 }
