@@ -97,6 +97,20 @@ struct DFlash2GlimmerTests {
         #expect(model.targetLayerIds == [1, 13, 25, 37, 49])
     }
 
+    @Test("The Muse Glimmer draft decodes in blocks of 8 when the caller sets no block")
+    func glimmerDraftPrefersBlockEight() throws {
+        let model = DFlash2DraftModel(try decodeDraftConfiguration(glimmerDraftJSON))
+        #expect(model.preferredBlockSize == 8)
+        #expect(SpeculativeDecodingConfig.mtpBlockSize(nil, for: model) == 8)
+        #expect(SpeculativeDecodingConfig.mtpBlockSize(4, for: model) == 4)
+    }
+
+    @Test("A draft trained on blocks smaller than 8 prefers its whole trained block")
+    func smallDraftPrefersItsTrainedBlock() throws {
+        let model = DFlash2DraftModel(try decodeDraftConfiguration(tinyDraftJSON))
+        #expect(model.preferredBlockSize == 4)
+    }
+
     @Test("A sliding-window draft without a window is refused")
     func slidingDraftNeedsWindow() throws {
         let json = tinyDraftJSON.replacingOccurrences(of: "\"sliding_window\": 8,", with: "")

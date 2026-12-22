@@ -377,6 +377,11 @@ final class DFlash2CandidateSelector: Module {
 public final class DFlash2DraftModel: Module, ResumableMTPDrafterModel {
     public let configuration: DFlash2Configuration
     public var maximumBlockSize: Int? { configuration.blockSize }
+    /// The block Muse Glimmer 1.5 oQ4e decodes fastest with on real agent turns (M5, 5k-28k
+    /// tokens): 1.26x the tok/s of block 4. Block 12 ties; 8 discards fewer drafts.
+    public var preferredBlockSize: Int? { min(Self.fastestBlockSize, configuration.blockSize) }
+    /// See ``preferredBlockSize``.
+    private static let fastestBlockSize = 8
     public let requiresSharedTargetKV = false
     public let requiresPromptPrefill = true
     public let requiresGreedySampling = false
