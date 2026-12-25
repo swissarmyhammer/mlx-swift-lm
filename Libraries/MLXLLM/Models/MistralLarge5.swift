@@ -196,16 +196,21 @@ final class MistralLarge5FeedForward: Module, UnaryLayer {
     @ModuleInfo(key: "w1") var w1: Linear
     @ModuleInfo(key: "w2") var w2: Linear
     let clampScale: Float
+    /// `clampScale` as a float32 `[1]` array for ``MistralLarge5MatvecKernel``.
+    let _clampScaleArray: MLXArray
 
     init(hiddenSize: Int, intermediateSize: Int, clampScale: Float) {
         self.clampScale = clampScale
+        _clampScaleArray = MLXArray([clampScale])
         _w1.wrappedValue = Linear(hiddenSize, intermediateSize, bias: false)
         _w2.wrappedValue = Linear(intermediateSize, hiddenSize, bias: false)
         super.init()
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        w2(mistralLarge5ClampedReLU2(w1(x), clampScale: clampScale))
+        w2(
+            MistralLarge5MatvecKernel.run(x, w1, clampScale: _clampScaleArray)
+                ?? mistralLarge5ClampedReLU2(w1(x), clampScale: clampScale))
     }
 }
 
@@ -371,13 +376,26 @@ final class MistralLarge5MoE: Module {
         return (indices, weights * routedScalingFactor)
     }
 
+    /// The output of the MoE: the sum of ``addends(_:shortcutInput:)``.
+    func callAsFunction(_ ffnInput: MLXArray, shortcutInput: MLXArray) -> MLXArray {
+        let (routed, shared) = addends(ffnInput, shortcutInput: shortcutInput)
+        return routed + shared
+    }
+
+    /// The two parts of the output of the MoE, which the stream kernel adds in its write.
+    ///
     /// - Parameters:
     ///   - ffnInput: The normalized FFN input, which the shared expert reads.
     ///   - shortcutInput: The normalized shortcut input, which the router and the routed
     ///     experts read.
-    func callAsFunction(_ ffnInput: MLXArray, shortcutInput: MLXArray) -> MLXArray {
+    /// - Returns: The output of the routed experts and the output of the shared expert.
+    func addends(
+        _ ffnInput: MLXArray, shortcutInput: MLXArray
+    ) -> (routed: MLXArray, shared: MLXArray) {
         let (indices, weights) = route(shortcutInput)
-        let latent = routedExpertDownProj(shortcutInput)
+        let latent =
+            MistralLarge5MatvecKernel.run(shortcutInput, routedExpertDownProj)
+            ?? routedExpertDownProj(shortcutInput)
         var routed: MLXArray
         if let (up, down) = switchMLP.expertKernelProjections,
             MistralLarge5ExpertKernel.canRun(
@@ -390,7 +408,7 @@ final class MistralLarge5MoE: Module {
             routed = MistralLarge5Fused.combineExperts(switchMLP(latent, indices), weights)
         }
         routed = routedExpertUpProj(routedExpertNorm(routed))
-        return routed + sharedExperts(ffnInput)
+        return (routed, sharedExperts(ffnInput))
     }
 }
 
@@ -444,8 +462,8 @@ final class MistralLarge5GDPAttention: Module {
     let convDim: Int
     let outputDim: Int
 
-    /// Run the prepare and norm kernels of ``MistralLarge5GDPKernel`` when the block has no
-    /// padding mask. Tests turn it off to compare the kernels with the op path.
+    /// Run ``MistralLarge5GDPKernel`` and the output norm in the pass of the recurrence when the
+    /// block has no padding mask. Tests turn it off to compare the kernels with the op path.
     var usesKernels = true
     /// `rmsNormEps` of the output norm as a float32 `[1]` array.
     let _normEps: MLXArray
@@ -501,19 +519,17 @@ final class MistralLarge5GDPAttention: Module {
         let v = mixed[.ellipsis, (queryDim + keyDim)...].reshaped(
             batch, steps, valueHeads, householderSteps, valueHeadDim)
 
-        let (output, states) = MistralLarge5GDPRecurrence.callAsFunction(
+        let (normed, states) = MistralLarge5GDPRecurrence.normalized(
             q: q, k: k, v: v, g: prepared.g, beta: prepared.beta,
-            state: cache?[Self.recurrentStateSlot], mask: nil, keepsAllStates: keepsSnapshots)
+            state: cache?[Self.recurrentStateSlot], qkvGate: qkvGate, normWeight: oNorm.weight,
+            normEps: _normEps, keepsAllStates: keepsSnapshots)
 
         if let cache {
             storeStates(
                 cache: cache, window: prepared.window, states: states, steps: steps,
                 keepsSnapshots: keepsSnapshots)
         }
-        let normed = MistralLarge5GDPKernel.norm(
-            y: output.reshaped(batch, steps, outputDim), qkvGate: qkvGate, weight: oNorm.weight,
-            groupSize: valueHeadDim, eps: _normEps)
-        return oProj(normed)
+        return oProj(normed.reshaped(batch, steps, outputDim))
     }
 
     /// Keeps the conv window and the recurrent state of a block in `cache`, with the
@@ -564,7 +580,8 @@ final class MistralLarge5GDPAttention: Module {
             ?? MLXArray.zeros([batch, convKernelSize - 1, convDim], dtype: x.dtype)
         if mask == nil, usesKernels,
             MistralLarge5GDPKernel.canRun(dtype: qkvGate.dtype, convWeight: conv1d.weight),
-            MistralLarge5GDPKernel.canNorm(groupSize: valueHeadDim), conv1d.bias == nil
+            MistralLarge5GDPRecurrence.canNormalize(keyDim: keyHeadDim, valueDim: valueHeadDim),
+            conv1d.bias == nil
         {
             return fused(
                 qkvGate: qkvGate, decayBeta: decayBeta, convState: convState, cache: cache,
@@ -1134,26 +1151,27 @@ final class MistralLarge5DecoderLayer: Module {
     ) -> (MLXArray, MistralLarge5PendingWrite) {
         let (beforeReads, ffnReads) = streamReads(streams.dtype)
         let (afterWrite, inputs) = MistralLarge5StreamKernel.run(
-            streams: streams, update: pending?.update, write: pending?.residual.writeFactors,
-            reads: beforeReads)
+            streams: streams, updates: pending?.updates ?? [],
+            write: pending?.residual.writeFactors, reads: beforeReads)
         let mixerOutput = mixer(
             inputs[0], attentionMask: attentionMask, ssmMask: ssmMask, cache: cache,
             keepsSnapshots: keepsSnapshots)
         guard let mlp, let ffnWideResidual, let ffnReads else {
-            return (afterWrite, .init(residual: attentionWideResidual, update: mixerOutput))
+            return (afterWrite, .init(residual: attentionWideResidual, updates: [mixerOutput]))
         }
         let (afterMixer, ffnInputs) = MistralLarge5StreamKernel.run(
-            streams: afterWrite, update: mixerOutput,
+            streams: afterWrite, updates: [mixerOutput],
             write: attentionWideResidual.writeFactors, reads: ffnReads)
-        let ffnOutput: MLXArray
+        let updates: [MLXArray]
         if let moe = mlp as? MistralLarge5MoE {
-            ffnOutput = moe(ffnInputs[0], shortcutInput: inputs[1])
+            let (routed, shared) = moe.addends(ffnInputs[0], shortcutInput: inputs[1])
+            updates = [routed, shared]
         } else if let dense = mlp as? MistralLarge5FeedForward {
-            ffnOutput = dense(ffnInputs[0])
+            updates = [dense(ffnInputs[0])]
         } else {
             fatalError("unexpected FFN \(type(of: mlp))")
         }
-        return (afterMixer, .init(residual: ffnWideResidual, update: ffnOutput))
+        return (afterMixer, .init(residual: ffnWideResidual, updates: updates))
     }
 
     /// The mixer output of `input`.
@@ -1213,8 +1231,8 @@ final class MistralLarge5DecoderLayer: Module {
 struct MistralLarge5PendingWrite {
     /// The writer, with the factors of the write.
     let residual: MistralLarge5WideResidual
-    /// The row block to write, `[B, L, hidden]`.
-    let update: MLXArray
+    /// The row blocks whose sum it writes, `[B, L, hidden]` each.
+    let updates: [MLXArray]
 }
 
 /// The trunk: the embedding, the blocks over three wide residual streams, and the readout.
@@ -1291,8 +1309,8 @@ public final class MistralLarge5ModelInner: Module {
             }
             let readout = readoutReads(streams.dtype)
             return MistralLarge5StreamKernel.run(
-                streams: streams, update: pending?.update, write: pending?.residual.writeFactors,
-                reads: readout
+                streams: streams, updates: pending?.updates ?? [],
+                write: pending?.residual.writeFactors, reads: readout
             ).1[0]
         }
         for (i, layer) in layers.enumerated() {

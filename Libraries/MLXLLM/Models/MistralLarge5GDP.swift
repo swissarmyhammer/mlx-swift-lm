@@ -34,17 +34,12 @@ enum MistralLarge5GDPRecurrence {
         q: MLXArray, k: MLXArray, v: MLXArray, g: MLXArray, beta: MLXArray,
         state: MLXArray?, mask: MLXArray?, keepsAllStates: Bool
     ) -> (MLXArray, MLXArray) {
-        let batch = q.dim(0)
-        let heads = q.dim(2)
-        let keyDim = q.dim(3)
-        let valueDim = v.dim(-1)
-        let state =
-            state?.asType(.float32)
-            ?? MLXArray.zeros([batch, heads, valueDim, keyDim], dtype: .float32)
-        if keyDim % 32 == 0, valueDim % 4 == 0, Device.defaultDevice().deviceType == .gpu {
-            return kernel(
-                q: q, k: k, v: v, g: g, beta: beta, state: state, mask: mask,
-                keepsAllStates: keepsAllStates)
+        let state = state ?? zeroState(q: q, v: v)
+        if canRun(keyDim: q.dim(3), valueDim: v.dim(-1)) {
+            return run(
+                Variant(hasMask: mask != nil, keepsAllStates: keepsAllStates),
+                q: q, k: k, v: v, g: g, beta: beta, state: state,
+                extraInputs: mask.map { [$0.asType(.bool)] } ?? [], extraTemplate: [])
         }
         return reference(
             q: q, k: k, v: v, g: g, beta: beta, state: state, mask: mask,
@@ -97,12 +92,13 @@ enum MistralLarge5GDPRecurrence {
     // MARK: - Metal kernel
 
     /// The body of the kernel: 8 lanes per value row, thus 4 rows per simdgroup of 32 lanes.
-    /// Grid `(32, Dv / 4, B * H)`, threadgroup `(32, 1, 1)`. The state is `[B, H, Dv, Dk]`.
+    /// One threadgroup takes the value rows of one head: grid `(32 * Dv / 4, 1, B * H)`,
+    /// threadgroup `(32 * Dv / 4, 1, 1)`. The state is `[B, H, Dv, Dk]`.
     private static let source = """
-            uint lane = thread_position_in_threadgroup.x;
+            uint lane = thread_index_in_simdgroup;
             uint row_in_sg = lane >> 3;
             uint rlane = lane & 7;
-            uint v_row = threadgroup_position_in_grid.y * 4 + row_in_sg;
+            uint v_row = simdgroup_index_in_threadgroup * 4 + row_in_sg;
             uint bh = threadgroup_position_in_grid.z;
 
             const uint T = q_shape[1];
@@ -198,9 +194,7 @@ enum MistralLarge5GDPRecurrence {
                 acc += simd_shuffle_xor(acc, 4);
                 acc += simd_shuffle_xor(acc, 2);
                 acc += simd_shuffle_xor(acc, 1);
-                if (rlane == 0) {
-                    y[bth * DV + v_row] = T_IO(acc);
-                }
+        __OUTPUT__
         __STEP_STORE__
             }
         __FINAL_STORE__
@@ -242,71 +236,153 @@ enum MistralLarge5GDPRecurrence {
                 }
         """
 
-    /// The kernel variant for a mask and a state output.
+    /// Writes the output of the token, `[B, T, H, Dv]`.
+    private static let plainOutput = """
+                if (rlane == 0) {
+                    y[bth * DV + v_row] = T_IO(acc);
+                }
+        """
+
+    /// Writes the normalized output of the token, `[B, T, H, Dv]`: the first SIMD group of the
+    /// head gates its values with `silu(gate)` in float32 and divides them by their RMS.
+    private static let normalizedOutput = """
+                if (rlane == 0) {
+                    head_values[v_row] = float(T_IO(acc));
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (simdgroup_index_in_threadgroup == 0) {
+                    const device T_IO* gate =
+                        qkv_gate + (b * T + t) * GATE_ROW + GATE_ROW - HV * DV + h * DV;
+                    float gated[DV / 32];
+                    float squares = 0.0f;
+                    for (uint n = 0; n < DV / 32; n++) {
+                        const uint i = lane + 32 * n;
+                        const float x = float(gate[i]);
+                        const float e = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
+                        const float silu = x * (x < 0.0f ? e : 1.0f - e);
+                        gated[n] = head_values[i] * silu;
+                        squares += gated[n] * gated[n];
+                    }
+                    squares = simd_sum(squares);
+                    const float inv = metal::precise::rsqrt(squares / DV + norm_eps[0]);
+                    for (uint n = 0; n < DV / 32; n++) {
+                        const uint i = lane + 32 * n;
+                        y[bth * DV + i] =
+                            T_IO(float(gated[n] * inv) * float(norm_weight[h * DV + i]));
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+        """
+
+    /// The kernel variant for a mask, an output norm and a state output.
     private struct Variant: Hashable {
-        let hasMask: Bool
+        var hasMask = false
+        var normalizes = false
         let keepsAllStates: Bool
+
+        var kernel: MLXFast.MLXFastKernel {
+            let step = keepsAllStates ? stepStore : ""
+            let mask =
+                hasMask ? maskCheck.replacingOccurrences(of: "__MASK_STEP_STORE__", with: step) : ""
+            let body =
+                (normalizes ? "    threadgroup float head_values[DV];\n" : "")
+                + source
+                .replacingOccurrences(of: "__MASK_CHECK__", with: mask)
+                .replacingOccurrences(
+                    of: "__OUTPUT__", with: normalizes ? normalizedOutput : plainOutput
+                )
+                .replacingOccurrences(of: "__STEP_STORE__", with: step)
+                .replacingOccurrences(of: "__FINAL_STORE__", with: keepsAllStates ? "" : finalStore)
+            let name =
+                "mistral_large5_gdp" + (hasMask ? "_masked" : "") + (normalizes ? "_norm" : "")
+                + (keepsAllStates ? "_states" : "")
+            return MLXFast.metalKernel(
+                name: name,
+                inputNames: ["q", "k", "v", "g", "beta", "state_in"] + (hasMask ? ["mask"] : [])
+                    + (normalizes ? ["qkv_gate", "norm_weight", "norm_eps"] : []),
+                outputNames: ["y", "state_out"], source: body)
+        }
     }
 
-    /// The four kernel variants, made at first use.
+    /// The kernel variants, made at first use.
     private static let kernels: [Variant: MLXFast.MLXFastKernel] = {
-        var kernels: [Variant: MLXFast.MLXFastKernel] = [:]
-        for hasMask in [false, true] {
-            for keepsAllStates in [false, true] {
-                let step = keepsAllStates ? stepStore : ""
-                let mask =
-                    hasMask
-                    ? maskCheck.replacingOccurrences(
-                        of: "__MASK_STEP_STORE__", with: step) : ""
-                let body =
-                    source
-                    .replacingOccurrences(of: "__MASK_CHECK__", with: mask)
-                    .replacingOccurrences(of: "__STEP_STORE__", with: step)
-                    .replacingOccurrences(
-                        of: "__FINAL_STORE__", with: keepsAllStates ? "" : finalStore)
-                var inputs = ["q", "k", "v", "g", "beta", "state_in"]
-                if hasMask { inputs.append("mask") }
-                kernels[Variant(hasMask: hasMask, keepsAllStates: keepsAllStates)] =
-                    MLXFast.metalKernel(
-                        name: "mistral_large5_gdp_m\(hasMask ? 1 : 0)_a\(keepsAllStates ? 1 : 0)",
-                        inputNames: inputs, outputNames: ["y", "state_out"], source: body)
-            }
+        let variants = [false, true].flatMap { keeps in
+            [
+                Variant(keepsAllStates: keeps), Variant(hasMask: true, keepsAllStates: keeps),
+                Variant(normalizes: true, keepsAllStates: keeps),
+            ]
         }
-        return kernels
+        return Dictionary(uniqueKeysWithValues: variants.map { ($0, $0.kernel) })
     }()
 
-    /// The recurrence in one Metal kernel run.
-    private static func kernel(
-        q: MLXArray, k: MLXArray, v: MLXArray, g: MLXArray, beta: MLXArray,
-        state: MLXArray, mask: MLXArray?, keepsAllStates: Bool
+    /// Tells if the kernels take keys of `keyDim` and values of `valueDim`: whole SIMD widths of
+    /// a key, and the value rows of one head in one threadgroup.
+    private static func canRun(keyDim: Int, valueDim: Int) -> Bool {
+        Device.defaultDevice().deviceType == .gpu && keyDim % 32 == 0 && valueDim % 4 == 0
+            && valueDim <= 128
+    }
+
+    /// Tells if ``normalized(q:k:v:g:beta:state:qkvGate:normWeight:normEps:keepsAllStates:)``
+    /// takes keys of `keyDim` and values of `valueDim`.
+    static func canNormalize(keyDim: Int, valueDim: Int) -> Bool {
+        canRun(keyDim: keyDim, valueDim: valueDim) && valueDim % 32 == 0
+    }
+
+    /// The recurrence without a padding mask, with the gated RMSNorm of its output in the same
+    /// pass: `y * silu(gate)` in float32, divided by its RMS over each head, times `normWeight`.
+    ///
+    /// - Parameters:
+    ///   - q, k, v, g, beta, state, keepsAllStates: See ``callAsFunction(q:k:v:g:beta:state:mask:keepsAllStates:)``.
+    ///   - qkvGate: The `wqkv_gate` output, `[B, T, width]`; the gate is its last `H * Dv` values.
+    ///   - normWeight: The norm weight, `[H * Dv]`.
+    ///   - normEps: The epsilon of the norm, float32 `[1]`.
+    /// - Returns: The normalized outputs, `[B, T, H, Dv]` in the dtype of `q`, and the state.
+    static func normalized(
+        q: MLXArray, k: MLXArray, v: MLXArray, g: MLXArray, beta: MLXArray, state: MLXArray?,
+        qkvGate: MLXArray, normWeight: MLXArray, normEps: MLXArray, keepsAllStates: Bool
+    ) -> (MLXArray, MLXArray) {
+        run(
+            Variant(normalizes: true, keepsAllStates: keepsAllStates),
+            q: q, k: k, v: v, g: g, beta: beta,
+            state: state ?? zeroState(q: q, v: v), extraInputs: [qkvGate, normWeight, normEps],
+            extraTemplate: [("GATE_ROW", qkvGate.dim(-1))])
+    }
+
+    /// The state before the first token, `[B, H, Dv, Dk]`.
+    private static func zeroState(q: MLXArray, v: MLXArray) -> MLXArray {
+        MLXArray.zeros([q.dim(0), q.dim(2), v.dim(-1), q.dim(3)], dtype: .float32)
+    }
+
+    /// One run of the kernel of `variant`.
+    private static func run(
+        _ variant: Variant, q: MLXArray, k: MLXArray, v: MLXArray, g: MLXArray, beta: MLXArray,
+        state: MLXArray, extraInputs: [MLXArray], extraTemplate: [(String, any KernelTemplateArg)]
     ) -> (MLXArray, MLXArray) {
         let batch = q.dim(0)
         let steps = q.dim(1)
         let heads = q.dim(2)
         let keyDim = q.dim(3)
-        let householderSteps = k.dim(3)
         let valueDim = v.dim(-1)
+        let threads = 32 * valueDim / 4
         // The kernel copies an input that is not row contiguous. `contiguous` would also copy
         // the queries, keys and values of one token, which are contiguous slices of one array.
-        var inputs = [q, k, v, g.asType(.float32), beta.asType(.float32), state]
-        if let mask { inputs.append(mask.asType(.bool)) }
-        let kernel = kernels[Variant(hasMask: mask != nil, keepsAllStates: keepsAllStates)]!
-        let stateShape =
-            keepsAllStates
-            ? [batch, steps, heads, valueDim, keyDim] : [batch, heads, valueDim, keyDim]
-        let outputs = kernel(
-            inputs,
+        let outputs = kernels[variant]!(
+            [q, k, v, g.asType(.float32), beta.asType(.float32), state.asType(.float32)]
+                + extraInputs,
             template: [
                 ("T_IO", q.dtype),
                 ("DV", valueDim),
                 ("DK", keyDim),
-                ("H_STEPS", householderSteps),
+                ("H_STEPS", k.dim(3)),
                 ("K_PER_LANE", keyDim / 8),
                 ("K_CHUNKS", keyDim / 32),
+            ] + extraTemplate,
+            grid: (threads, 1, batch * heads),
+            threadGroup: (threads, 1, 1),
+            outputShapes: [
+                [batch, steps, heads, valueDim],
+                [batch] + (variant.keepsAllStates ? [steps] : []) + [heads, valueDim, keyDim],
             ],
-            grid: (32, valueDim / 4, batch * heads),
-            threadGroup: (32, 1, 1),
-            outputShapes: [[batch, steps, heads, valueDim], stateShape],
             outputDTypes: [q.dtype, .float32])
         return (outputs[0], outputs[1])
     }

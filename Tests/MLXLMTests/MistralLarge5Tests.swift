@@ -191,13 +191,14 @@ struct MistralLarge5Tests {
     }
 
     @Test(
-        "The stream kernel writes and reads as the ops do, in each float dtype",
-        arguments: [DType.float32, .bfloat16, .float16])
-    func streamKernelMatchesTheOpsInEachDType(_ dtype: DType) throws {
+        "The stream kernel writes one update or the sum of two, and reads, as the ops do",
+        arguments: [DType.float32, .bfloat16, .float16], [1, 2])
+    func streamKernelMatchesTheOpsInEachDType(_ dtype: DType, addends: Int) throws {
         MLXRandom.seed(11)
         let hidden = 3072
         let streams = MLXRandom.normal([2, 3, 3, hidden]).asType(dtype)
-        let update = MLXRandom.normal([2, 3, hidden]).asType(dtype)
+        let updates = (0 ..< addends).map { _ in MLXRandom.normal([2, 3, hidden]).asType(dtype) }
+        let update = updates.dropFirst().reduce(updates[0], +)
         let writer = MistralLarge5WideResidual(streamCount: 3, maxForget: 0.1)
         writer.update(
             parameters: ModuleParameters.unflattened([
@@ -221,9 +222,9 @@ struct MistralLarge5Tests {
         let reads = MistralLarge5StreamKernel.reads(
             [(writer, norms[0]), (reader, norms[1])], dtype: dtype)
         let (kernelStreams, kernelReads) = MistralLarge5StreamKernel.run(
-            streams: streams, update: update, write: writer.writeFactors, reads: reads)
+            streams: streams, updates: updates, write: writer.writeFactors, reads: reads)
         let (readOnlyStreams, readOnly) = MistralLarge5StreamKernel.run(
-            streams: written, update: nil, write: nil, reads: reads)
+            streams: written, updates: [], write: nil, reads: reads)
 
         #expect(maxDifference(kernelStreams, written) == 0)
         #expect(maxDifference(readOnlyStreams, written) == 0)
@@ -235,6 +236,36 @@ struct MistralLarge5Tests {
             #expect(actual.dtype == dtype)
             #expect(maxDifference(actual, wanted) <= tolerance)
         }
+    }
+
+    @Test(
+        "The matvec kernel gives the bits of a quantized projection and its activation",
+        arguments: [768, 3072], [false, true])
+    func matvecKernelMatchesTheOps(outputs: Int, activates: Bool) throws {
+        MLXRandom.seed(31)
+        let layer = Linear(
+            weight: (MLXRandom.normal([outputs, 3072]) * 0.05).asType(.bfloat16), bias: nil)
+        let projection = QuantizedLinear(layer, groupSize: 64, bits: 8)
+        let x = MLXRandom.normal([1, 1, 3072]).asType(.bfloat16)
+        let clampScale: Float = 2
+
+        let kernel = try #require(
+            MistralLarge5MatvecKernel.run(
+                x, projection, clampScale: activates ? MLXArray([clampScale]) : nil))
+        var ops = projection(x)
+        if activates {
+            let clamped = (clampScale * tanh(ops.asType(.float32) / clampScale)).asType(.bfloat16)
+            let relu = maximum(clamped, MLXArray(0, dtype: .bfloat16))
+            ops = relu * relu
+        }
+        #expect(kernel.shape == [1, 1, outputs])
+        #expect(kernel.dtype == .bfloat16)
+        #expect(maxDifference(kernel, ops) == 0)
+
+        // A block of rows, and a layer with another weight layout, stay on the MLX path.
+        #expect(MistralLarge5MatvecKernel.run(broadcast(x, to: [1, 2, 3072]), projection) == nil)
+        #expect(
+            MistralLarge5MatvecKernel.run(x, QuantizedLinear(layer, groupSize: 64, bits: 4)) == nil)
     }
 
     @Test("The GDP kernels give the output and the states of the op path, in bfloat16")

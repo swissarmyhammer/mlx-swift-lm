@@ -29,12 +29,14 @@ enum MistralLarge5StreamKernel {
     /// The width of one SIMD group.
     private static let simdWidth = 32
 
-    /// The kernel source. `HAS_WRITE` tells if the kernel writes `update` into the streams.
-    private static func source(hasWrite: Bool) -> String {
+    /// The kernel source for a write of the sum of `addends` updates, or for reads only when
+    /// `addends` is 0. The sum rounds to the dtype of the updates, as an MLX add does.
+    private static func source(addends: Int) -> String {
+        let sum = (0 ..< addends).map { "update\($0)[row * HIDDEN + i]" }.joined(separator: " + ")
         let load =
-            hasWrite
+            addends > 0
             ? """
-                    float u = float(update[row * HIDDEN + i]);  // U, any float dtype
+                    float u = float(U(\(sum)));  // U, any float dtype
                     for (uint j = 0; j < STREAMS; j++) {
                         float v = float(streams[(row * STREAMS + j) * HIDDEN + i]);
                         T rounded = T(v * retention[j] + u * write_weight[j]);
@@ -108,17 +110,19 @@ enum MistralLarge5StreamKernel {
             """
     }
 
-    private static let writeKernel = MLXFast.metalKernel(
-        name: "mistral_large5_stream_write_read",
-        inputNames: [
-            "streams", "update", "retention", "write_weight", "read_factor", "norm_weight", "eps",
-        ],
-        outputNames: ["streams_out", "reads"], source: source(hasWrite: true))
+    /// The kernel for a write of one update, and the kernel for a write of the sum of two.
+    private static let writeKernels = [1, 2].map { addends in
+        MLXFast.metalKernel(
+            name: "mistral_large5_stream_write\(addends)_read",
+            inputNames: ["streams"] + (0 ..< addends).map { "update\($0)" }
+                + ["retention", "write_weight", "read_factor", "norm_weight", "eps"],
+            outputNames: ["streams_out", "reads"], source: source(addends: addends))
+    }
 
     private static let readKernel = MLXFast.metalKernel(
         name: "mistral_large5_stream_read",
         inputNames: ["streams", "read_factor", "norm_weight", "eps"],
-        outputNames: ["streams_out", "reads"], source: source(hasWrite: false))
+        outputNames: ["streams_out", "reads"], source: source(addends: 0))
 
     /// The precomputed factors of one write.
     struct Write {
@@ -156,16 +160,18 @@ enum MistralLarge5StreamKernel {
         Device.defaultDevice().deviceType == .gpu && streams.dim(-1) <= threads * 8
     }
 
-    /// Writes `update` into `streams` (when `write` is not `nil`) and reads the result.
+    /// Writes the sum of `updates` into `streams` (when `write` is not `nil`) and reads the
+    /// result.
     ///
     /// - Parameters:
     ///   - streams: `[B, L, streams, hidden]`.
-    ///   - update: `[B, L, hidden]`, or `nil` when `write` is `nil`.
+    ///   - updates: One or two row blocks `[B, L, hidden]` of one dtype, or none when `write`
+    ///     is `nil`.
     ///   - write: The factors of the write, or `nil` for reads only.
     ///   - reads: The factors of the reads.
     /// - Returns: The streams after the write, and one `[B, L, hidden]` row block for each read.
     static func run(
-        streams: MLXArray, update: MLXArray?, write: Write?, reads: Reads
+        streams: MLXArray, updates: [MLXArray], write: Write?, reads: Reads
     ) -> (MLXArray, [MLXArray]) {
         let batch = streams.dim(0)
         let length = streams.dim(1)
@@ -180,13 +186,12 @@ enum MistralLarge5StreamKernel {
         let outputShapes = [streams.shape, [reads.count, batch, length, hidden]]
         let outputDTypes = [streams.dtype, streams.dtype]
         let outputs: [MLXArray]
-        if let write, let update {
-            outputs = writeKernel(
-                [
-                    streams, update, write.retention, write.weight,
-                    reads.factors, reads.normWeights, reads.eps,
+        if let write {
+            outputs = writeKernels[updates.count - 1](
+                [streams] + updates + [
+                    write.retention, write.weight, reads.factors, reads.normWeights, reads.eps,
                 ],
-                template: template + [("U", update.dtype)], grid: (rows * threads, 1, 1),
+                template: template + [("U", updates[0].dtype)], grid: (rows * threads, 1, 1),
                 threadGroup: (threads, 1, 1), outputShapes: outputShapes,
                 outputDTypes: outputDTypes)
         } else {
@@ -292,6 +297,111 @@ enum MistralLarge5RouterKernel {
     }
 }
 
+/// The Metal function `clamped_relu2(x, c)`: the tanh-clamped squared ReLU `relu(c tanh(x / c))^2`.
+/// It rounds the clamp and the square to the dtype of `x`, as the op path does.
+private let clampedReLU2Header = """
+    template <typename T>
+    inline T clamped_relu2(T x, float c) {
+        const T clamped = T(c * metal::precise::tanh(float(x) / c));
+        const T relu = clamped > T(0) ? clamped : T(0);
+        return relu * relu;
+    }
+
+    """
+
+/// One Metal kernel for the product of one row and an affine 8-bit projection with groups of 64,
+/// with the clamped squared ReLU of the product when a layer has one.
+///
+/// The kernel adds the products in the lanes and in the order of the MLX matrix-vector kernel,
+/// thus it gives the same bits. It differs in two things:
+///
+/// - The activation is in the same pass, thus the next projection waits for one pass less.
+/// - A SIMD group takes one output row, where MLX gives it four. The down projection of
+///   NemoChonk has 768 output rows, which fill only 96 threadgroups of MLX: on an M5 Ultra it
+///   takes 28.6 µs with four rows and 22.0 µs with one. A projection of 3072 or more output
+///   rows takes the same time with both.
+enum MistralLarge5MatvecKernel {
+    private static let simdWidth = 32
+    /// The SIMD groups, thus the output rows, of one threadgroup.
+    private static let rowsPerThreadgroup = 2
+    /// The values that one lane reads side by side.
+    private static let valuesPerLane = 8
+    private static let groupSize = 64
+
+    /// The kernel source; `output` is the Metal expression of the value to write for `total`.
+    private static func source(output: String) -> String {
+        """
+            const uint lane = thread_index_in_simdgroup;
+            const uint row = thread_position_in_grid.x / \(simdWidth);
+            const uint first = lane * \(valuesPerLane);
+            const device uchar* w = (const device uchar*)weight + size_t(row) * INPUTS + first;
+            const device T* scale = scales + size_t(row) * (INPUTS / \(groupSize))
+                + first / \(groupSize);
+            const device T* bias = biases + size_t(row) * (INPUTS / \(groupSize))
+                + first / \(groupSize);
+            const uint block = \(simdWidth * valuesPerLane);
+
+            float total = 0.0f;
+            for (uint start = first; start < INPUTS; start += block) {
+                float dot = 0.0f;
+                float sum = 0.0f;
+                for (uint i = 0; i < \(valuesPerLane); i++) {
+                    const float value = float(x[start + i]);
+                    dot += value * w[i];
+                    sum += value;
+                }
+                total += float(*scale) * dot + sum * float(*bias);
+                w += block;
+                scale += block / \(groupSize);
+                bias += block / \(groupSize);
+            }
+            total = simd_sum(total);
+            if (lane == 0) {
+                out[row] = \(output);
+            }
+        """
+    }
+
+    private static let inputNames = ["x", "weight", "scales", "biases"]
+
+    private static let productKernel = MLXFast.metalKernel(
+        name: "mistral_large5_matvec", inputNames: inputNames, outputNames: ["out"],
+        source: source(output: "T(total)"))
+
+    private static let activatedKernel = MLXFast.metalKernel(
+        name: "mistral_large5_matvec_activated", inputNames: inputNames + ["clamp_scale"],
+        outputNames: ["out"], source: source(output: "clamped_relu2(T(total), clamp_scale[0])"),
+        header: clampedReLU2Header)
+
+    /// The product of `x` and `layer`, or `nil` when the kernel does not take them: it takes one
+    /// row, and a plain `QuantizedLinear` (not a subclass, which can add to the product).
+    ///
+    /// - Parameters:
+    ///   - x: One row, `[..., inputs]`.
+    ///   - layer: The projection.
+    ///   - clampScale: The clamp of the activation, float32 `[1]`, or `nil` for no activation.
+    /// - Returns: `[..., outputs]` in the dtype of `x`.
+    static func run(_ x: MLXArray, _ layer: Linear, clampScale: MLXArray? = nil) -> MLXArray? {
+        guard type(of: layer) == QuantizedLinear.self, let layer = layer as? QuantizedLinear,
+            layer.mode == .affine, layer.bits == 8, layer.groupSize == groupSize,
+            layer.bias == nil, let biases = layer.biases
+        else { return nil }
+        let inputs = x.dim(-1)
+        let outputs = layer.weight.dim(0)
+        guard x.size == inputs, inputs % (simdWidth * valuesPerLane) == 0,
+            outputs % rowsPerThreadgroup == 0, layer.scales.dtype == x.dtype,
+            biases.dtype == x.dtype, Device.defaultDevice().deviceType == .gpu
+        else { return nil }
+        let kernel = clampScale == nil ? productKernel : activatedKernel
+        return kernel(
+            [x, layer.weight, layer.scales, biases] + (clampScale.map { [$0] } ?? []),
+            template: [("T", x.dtype), ("INPUTS", inputs)],
+            grid: (outputs * simdWidth, 1, 1),
+            threadGroup: (rowsPerThreadgroup * simdWidth, 1, 1),
+            outputShapes: [Array(x.shape.dropLast()) + [outputs]], outputDTypes: [x.dtype])[0]
+    }
+}
+
 /// Two Metal kernels for the routed experts of the latent shortcut MoE when their weights are
 /// MXFP4 with groups of 32: the gathered `w1` with the clamped squared ReLU, then the gathered
 /// `w2` with the weighted sum over the chosen experts.
@@ -368,11 +478,8 @@ enum MistralLarge5ExpertKernel {
         \(dotProducts)
             if (lane == 0) {
                 for (uint r = 0; r < ROWS; r++) {
-                    const T projected = T(acc[r]);
-                    const T clamped =
-                        T(clamp_scale[0] * metal::precise::tanh(float(projected) / clamp_scale[0]));
-                    const T relu = clamped > T(0) ? clamped : T(0);
-                    hidden[route * OUT_ROWS + first_row + r] = relu * relu;
+                    hidden[route * OUT_ROWS + first_row + r] =
+                        clamped_relu2(T(acc[r]), clamp_scale[0]);
                 }
             }
         """
@@ -413,7 +520,7 @@ enum MistralLarge5ExpertKernel {
     private static let upKernel = MLXFast.metalKernel(
         name: "mistral_large5_experts_up",
         inputNames: ["x", "indices", "weight", "scales", "clamp_scale"],
-        outputNames: ["hidden"], source: upSource)
+        outputNames: ["hidden"], source: upSource, header: clampedReLU2Header)
 
     private static let downKernel = MLXFast.metalKernel(
         name: "mistral_large5_experts_down",
@@ -546,17 +653,15 @@ struct MistralLarge5DerivedValue<Value> {
     }
 }
 
-/// Two Metal kernels around the recurrence of a gated DeltaProduct layer, for blocks without a
+/// The Metal kernel before the recurrence of a gated DeltaProduct layer, for blocks without a
 /// padding mask: the conv window, the depthwise conv with `silu` and the decay and update gates
-/// in one dispatch, and the gated group RMSNorm of the output in one dispatch.
+/// in one dispatch. ``MistralLarge5GDPRecurrence/normalized(q:k:v:g:beta:state:qkvGate:normWeight:normEps:keepsAllStates:)``
+/// follows it.
 ///
-/// As MLX operations they are approximately ten small dispatches for each layer, thus
-/// approximately 0.8 ms of a decode step of NemoChonk. The kernels round where the op path
-/// rounds: the conv output and each step of `silu` to the dtype of the rows, and the norm
-/// output to the dtype of the rows. They add the conv taps, the softplus and the sum of the
-/// squares in their own order, thus they can differ from the op path in the last places.
+/// The kernel rounds where the op path rounds: the conv output and each step of `silu` to the
+/// dtype of the rows. It adds the conv taps and the softplus in its own order, thus it can
+/// differ from the op path in the last places.
 enum MistralLarge5GDPKernel {
-    private static let simdWidth = 32
     private static let prepareThreads = 256
 
     private static let prepareSource = """
@@ -637,7 +742,7 @@ enum MistralLarge5GDPKernel {
         let beta: MLXArray
     }
 
-    /// Tells if the kernels take rows of `dtype` with a conv weight of `convWeight`.
+    /// Tells if the kernel takes rows of `dtype` with a conv weight of `convWeight`.
     static func canRun(dtype: DType, convWeight: MLXArray) -> Bool {
         Device.defaultDevice().deviceType == .gpu && (dtype == .bfloat16 || dtype == .float16)
             && convWeight.ndim == 3 && convWeight.dim(2) == 1
@@ -684,76 +789,6 @@ enum MistralLarge5GDPKernel {
             ],
             outputDTypes: [dtype, dtype, .float32, .float32])
         return Prepared(window: outputs[0], mixed: outputs[1], g: outputs[2], beta: outputs[3])
-    }
-
-    private static let normSource = """
-            const uint lane = thread_index_in_simdgroup;
-            const uint group = threadgroup_position_in_grid.x * GROUPS + simdgroup_index_in_threadgroup;
-            const uint row = group / HEADS;
-            const uint head = group % HEADS;
-            uint rows_total = 1;
-            for (int d = 0; d < y_ndim - 1; d++) {
-                rows_total *= y_shape[d];
-            }
-            if (row >= rows_total) {
-                return;
-            }
-            float xf[PER_LANE];
-            float squares = 0.0f;
-            for (uint n = 0; n < PER_LANE; n++) {
-                const uint i = head * GROUP_SIZE + lane + 32 * n;
-                const float gate_value = float(qkv_gate[row * ROW_WIDTH + GATE_OFFSET + i]);
-                const float e = 1.0f / (1.0f + metal::precise::exp(metal::abs(gate_value)));
-                const float silu = gate_value * (gate_value < 0.0f ? e : 1.0f - e);
-                xf[n] = float(y[row * OUT_DIM + i]) * silu;
-                squares += xf[n] * xf[n];
-            }
-            squares = simd_sum(squares);
-            const float inv = metal::precise::rsqrt(squares / GROUP_SIZE + eps[0]);
-            for (uint n = 0; n < PER_LANE; n++) {
-                const uint i = head * GROUP_SIZE + lane + 32 * n;
-                out[row * OUT_DIM + i] = T(float(xf[n] * inv) * float(weight[i]));
-            }
-        """
-
-    private static let normKernel = MLXFast.metalKernel(
-        name: "mistral_large5_gdp_norm", inputNames: ["y", "qkv_gate", "weight", "eps"],
-        outputNames: ["out"], source: normSource)
-
-    /// Tells if the norm kernel takes groups of `groupSize`.
-    static func canNorm(groupSize: Int) -> Bool {
-        groupSize % simdWidth == 0
-    }
-
-    /// The gated group RMSNorm of the recurrence output: `y * silu(gate)` in float32, the RMSNorm
-    /// of each group of `groupSize`, times `weight`, in the dtype of `qkvGate`.
-    ///
-    /// - Parameters:
-    ///   - y: The recurrence output, `[B, T, outputDim]`.
-    ///   - qkvGate: The `wqkv_gate` output; the gate is its last `outputDim` values.
-    ///   - weight: The norm weight, `[outputDim]`.
-    ///   - groupSize: The values of one group.
-    ///   - eps: The epsilon, float32 `[1]`.
-    static func norm(
-        y: MLXArray, qkvGate: MLXArray, weight: MLXArray, groupSize: Int, eps: MLXArray
-    ) -> MLXArray {
-        let outputDim = y.dim(-1)
-        let rows = y.size / outputDim
-        let heads = outputDim / groupSize
-        let groups = 4
-        let simdGroups = rows * heads
-        let threadgroups = (simdGroups + groups - 1) / groups
-        return normKernel(
-            [y, qkvGate, weight, eps],
-            template: [
-                ("T", qkvGate.dtype), ("OUT_DIM", outputDim), ("ROW_WIDTH", qkvGate.dim(-1)),
-                ("GATE_OFFSET", qkvGate.dim(-1) - outputDim), ("HEADS", heads),
-                ("GROUP_SIZE", groupSize), ("PER_LANE", groupSize / simdWidth), ("GROUPS", groups),
-            ],
-            grid: (threadgroups * groups * simdWidth, 1, 1),
-            threadGroup: (groups * simdWidth, 1, 1),
-            outputShapes: [Array(y.shape.dropLast()) + [outputDim]],
-            outputDTypes: [qkvGate.dtype])[0]
     }
 }
 
