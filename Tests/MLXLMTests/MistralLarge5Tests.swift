@@ -238,34 +238,37 @@ struct MistralLarge5Tests {
         }
     }
 
-    @Test(
-        "The matvec kernel gives the bits of a quantized projection and its activation",
-        arguments: [768, 3072], [false, true])
-    func matvecKernelMatchesTheOps(outputs: Int, activates: Bool) throws {
+    @Test("The matvec kernels give the bits of a projection of one row", arguments: [512, 3072])
+    func matvecKernelsMatchTheOps(outputs: Int) throws {
         MLXRandom.seed(31)
-        let layer = Linear(
+        let dense = Linear(
             weight: (MLXRandom.normal([outputs, 3072]) * 0.05).asType(.bfloat16), bias: nil)
-        let projection = QuantizedLinear(layer, groupSize: 64, bits: 8)
+        let quantized = QuantizedLinear(dense, groupSize: 64, bits: 8)
         let x = MLXRandom.normal([1, 1, 3072]).asType(.bfloat16)
         let clampScale: Float = 2
+        let clamped = (clampScale * tanh(quantized(x).asType(.float32) / clampScale))
+            .asType(.bfloat16)
+        let relu = maximum(clamped, MLXArray(0, dtype: .bfloat16))
 
-        let kernel = try #require(
-            MistralLarge5MatvecKernel.run(
-                x, projection, clampScale: activates ? MLXArray([clampScale]) : nil))
-        var ops = projection(x)
-        if activates {
-            let clamped = (clampScale * tanh(ops.asType(.float32) / clampScale)).asType(.bfloat16)
-            let relu = maximum(clamped, MLXArray(0, dtype: .bfloat16))
-            ops = relu * relu
+        let cases = [
+            (MistralLarge5MatvecKernel.run(x, dense), dense(x)),
+            (MistralLarge5MatvecKernel.run(x, quantized), quantized(x)),
+            (
+                MistralLarge5MatvecKernel.activated(
+                    x, quantized, clampScale: MLXArray([clampScale])), relu * relu
+            ),
+        ]
+        for (kernel, ops) in cases {
+            let kernel = try #require(kernel)
+            #expect(kernel.shape == [1, 1, outputs])
+            #expect(kernel.dtype == .bfloat16)
+            #expect(maxDifference(kernel, ops) == 0)
         }
-        #expect(kernel.shape == [1, 1, outputs])
-        #expect(kernel.dtype == .bfloat16)
-        #expect(maxDifference(kernel, ops) == 0)
 
         // A block of rows, and a layer with another weight layout, stay on the MLX path.
-        #expect(MistralLarge5MatvecKernel.run(broadcast(x, to: [1, 2, 3072]), projection) == nil)
+        #expect(MistralLarge5MatvecKernel.run(broadcast(x, to: [1, 2, 3072]), quantized) == nil)
         #expect(
-            MistralLarge5MatvecKernel.run(x, QuantizedLinear(layer, groupSize: 64, bits: 4)) == nil)
+            MistralLarge5MatvecKernel.run(x, QuantizedLinear(dense, groupSize: 64, bits: 4)) == nil)
     }
 
     @Test("The GDP kernels give the output and the states of the op path, in bfloat16")
@@ -284,14 +287,18 @@ struct MistralLarge5Tests {
         }
         layer.update(parameters: ModuleParameters.unflattened(updates))
 
+        // Both paths read the same arrays: a test of another suite can draw from the global
+        // random state between two draws of this one.
+        let blocks = [(3, false), (1, false), (3, true)].map { steps, keeps in
+            let x = (MLXRandom.normal([1, steps, 64]) * 0.5).asType(.bfloat16)
+            eval(x)
+            return (x, keeps)
+        }
         func run(_ kernels: Bool) -> (outputs: [MLXArray], cache: MambaCache) {
             layer.usesKernels = kernels
             let cache = MambaCache()
-            var outputs: [MLXArray] = []
-            MLXRandom.seed(29)
-            for (steps, keeps) in [(3, false), (1, false), (3, true)] {
-                let x = (MLXRandom.normal([1, steps, 64]) * 0.5).asType(.bfloat16)
-                outputs.append(layer(x, mask: nil, cache: cache, keepsSnapshots: keeps))
+            let outputs = blocks.map { x, keeps in
+                layer(x, mask: nil, cache: cache, keepsSnapshots: keeps)
             }
             return (outputs, cache)
         }

@@ -209,7 +209,7 @@ final class MistralLarge5FeedForward: Module, UnaryLayer {
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         w2(
-            MistralLarge5MatvecKernel.run(x, w1, clampScale: _clampScaleArray)
+            MistralLarge5MatvecKernel.activated(x, w1, clampScale: _clampScaleArray)
                 ?? mistralLarge5ClampedReLU2(w1(x), clampScale: clampScale))
     }
 }
@@ -342,7 +342,7 @@ final class MistralLarge5MoE: Module {
     /// - Parameter routerInput: `[B, L, hidden]`.
     /// - Returns: The experts `[B, L, k]` and their weights `[B, L, k]`, float32.
     func route(_ routerInput: MLXArray) -> (MLXArray, MLXArray) {
-        let logits = gate(routerInput)
+        let logits = MistralLarge5MatvecKernel.run(routerInput, gate) ?? gate(routerInput)
         if sigmoidScores, !biasOnLogits, let routerBiases,
             MistralLarge5RouterKernel.canRun(experts: logits.dim(-1), k: expertsPerToken)
         {

@@ -213,8 +213,9 @@ enum MistralLarge5StreamKernel {
 ///
 /// As MLX operations, the router after the gate projection is approximately six small
 /// dispatches (scores and keys, the partition, a slice, a gather, the normalization). The
-/// kernel is one threadgroup for each row, with one thread for each expert: a thread counts the
-/// experts before its own, and writes its expert when that rank is one of the first `K`.
+/// kernel is one threadgroup for each row, with one thread for each expert. Each SIMD group
+/// sorts the first `K` of its 32 experts through registers, then the first SIMD group merges
+/// the sorted lists, one list for each lane.
 ///
 /// The kernel computes the sigmoid as MLX does. It gives the experts in the order of their
 /// keys, highest first, and the lowest index on a tie. `argPartition` gives the same set in
@@ -222,47 +223,66 @@ enum MistralLarge5StreamKernel {
 enum MistralLarge5RouterKernel {
     private static let simdWidth = 32
 
-    /// The most threads of a threadgroup.
+    /// The most threads of a threadgroup, thus at most 32 lists for the 32 lanes of the merge.
     private static let mostThreads = 1024
+
+    private static let header = """
+        inline float router_score(float x) {
+            const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
+            return x < 0.0f ? y : 1.0f - y;
+        }
+
+        """
 
     private static let source = """
             const uint row = threadgroup_position_in_grid.x;
-            const uint expert = thread_position_in_threadgroup.x;
+            const uint group = simdgroup_index_in_threadgroup;
             const uint lane = thread_index_in_simdgroup;
-            threadgroup float keys[EXPERTS];
-            threadgroup float chosen[TOP_K];
+            const uint lists = EXPERTS / 32;
+            const uint expert = group * 32 + lane;
+            const device T* x = logits + row * EXPERTS;
+            threadgroup float keys[EXPERTS / 32 * TOP_K];
+            threadgroup uint experts[EXPERTS / 32 * TOP_K];
 
-            const float x = float(logits[row * EXPERTS + expert]);
-            const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
-            const float score = (x < 0.0f) ? y : 1.0f - y;
-            const float key = score + bias[expert];
-            keys[expert] = key;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
+            const float key = router_score(float(x[expert])) + bias[expert];
             uint rank = 0;
-            for (uint e = 0; e < EXPERTS && rank < TOP_K; e++) {
-                rank += uint(keys[e] > key || (keys[e] == key && e < expert));
+            for (uint i = 0; i < 32; i++) {
+                const float other = simd_shuffle(key, ushort(i));
+                rank += uint(other > key || (other == key && i < lane));
             }
             if (rank < TOP_K) {
-                indices[row * TOP_K + rank] = expert;
-                chosen[rank] = score;
+                keys[group * TOP_K + rank] = key;
+                experts[group * TOP_K + rank] = expert;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            if (simdgroup_index_in_threadgroup == 0) {
-                const float chosen_score = lane < TOP_K ? chosen[lane] : 0.0f;
-                const float total = simd_sum(chosen_score);
+            if (group == 0) {
+                const bool has_list = lane < lists;
+                uint taken = 0;
+                uint chosen = 0;
+                for (uint k = 0; k < TOP_K; k++) {
+                    const uint slot = lane * TOP_K + taken;
+                    const float head = has_list ? keys[slot] : -INFINITY;
+                    const float best = simd_max(head);
+                    const bool wins = lane == simd_min(has_list && head == best ? lane : 32u);
+                    const uint winner = simd_max(wins ? experts[slot] : 0u);
+                    chosen = lane == k ? winner : chosen;
+                    taken += uint(wins);
+                }
+                const float score = lane < TOP_K ? router_score(float(x[chosen])) : 0.0f;
+                const float total = simd_sum(score);
                 if (lane < TOP_K) {
+                    indices[row * TOP_K + lane] = chosen;
                     weights[row * TOP_K + lane] =
-                        NORMALIZE ? chosen_score / metal::max(total, 1e-20f) * scale[0]
-                                  : chosen_score * scale[0];
+                        NORMALIZE ? score / metal::max(total, 1e-20f) * scale[0]
+                                  : score * scale[0];
                 }
             }
         """
 
     private static let kernel = MLXFast.metalKernel(
         name: "mistral_large5_router", inputNames: ["logits", "bias", "scale"],
-        outputNames: ["indices", "weights"], source: source)
+        outputNames: ["indices", "weights"], source: source, header: header)
 
     /// Tells if the kernel can pick `k` of `experts`: on a GPU stream, with the experts in
     /// whole SIMD widths of one threadgroup and at most one pick for each lane.
@@ -289,7 +309,8 @@ enum MistralLarge5RouterKernel {
         let outputs = kernel(
             [logits, bias.asType(.float32), scale],
             template: [
-                ("EXPERTS", experts), ("TOP_K", k), ("NORMALIZE", normalizes),
+                ("T", logits.dtype), ("EXPERTS", experts), ("TOP_K", k),
+                ("NORMALIZE", normalizes),
             ],
             grid: (rows * experts, 1, 1), threadGroup: (experts, 1, 1),
             outputShapes: [shape, shape], outputDTypes: [.uint32, .float32])
@@ -309,17 +330,19 @@ private let clampedReLU2Header = """
 
     """
 
-/// One Metal kernel for the product of one row and an affine 8-bit projection with groups of 64,
-/// with the clamped squared ReLU of the product when a layer has one.
+/// The Metal kernels for the product of one row and a projection: an affine 8-bit projection
+/// with groups of 64, with the clamped squared ReLU of the product when a layer has one, or a
+/// projection that is not quantized.
 ///
-/// The kernel adds the products in the lanes and in the order of the MLX matrix-vector kernel,
-/// thus it gives the same bits. It differs in two things:
+/// The kernels add the products in the lanes and in the order of the MLX matrix-vector kernels,
+/// thus they give the same bits. They differ in two things:
 ///
 /// - The activation is in the same pass, thus the next projection waits for one pass less.
 /// - A SIMD group takes one output row, where MLX gives it four. The down projection of
 ///   NemoChonk has 768 output rows, which fill only 96 threadgroups of MLX: on an M5 Ultra it
-///   takes 28.6 µs with four rows and 22.0 µs with one. A projection of 3072 or more output
-///   rows takes the same time with both.
+///   takes 28.6 µs with four rows and 22.0 µs with one. The router gate has 512 output rows,
+///   which fill only 32 threadgroups. A projection of 3072 or more output rows takes the same
+///   time with both.
 enum MistralLarge5MatvecKernel {
     private static let simdWidth = 32
     /// The SIMD groups, thus the output rows, of one threadgroup.
@@ -362,6 +385,31 @@ enum MistralLarge5MatvecKernel {
         """
     }
 
+    /// The product with a weight that is not quantized. A lane reads 4 values side by side, and
+    /// the lanes are added as a tree, as in the MLX kernel.
+    private static let denseSource = """
+            const uint lane = thread_index_in_simdgroup;
+            const uint row = thread_position_in_grid.x / 32;
+            const device T* w = weight + size_t(row) * INPUTS;
+
+            float total = 0.0f;
+            for (uint start = lane * 4; start < INPUTS; start += 128) {
+                for (uint i = 0; i < 4; i++) {
+                    total += w[start + i] * float(x[start + i]);
+                }
+            }
+            for (ushort distance = 16; distance >= 1; distance >>= 1) {
+                total += simd_shuffle_down(total, distance);
+            }
+            if (lane == 0) {
+                out[row] = T(total);
+            }
+        """
+
+    private static let denseKernel = MLXFast.metalKernel(
+        name: "mistral_large5_matvec_dense", inputNames: ["x", "weight"], outputNames: ["out"],
+        source: denseSource)
+
     private static let inputNames = ["x", "weight", "scales", "biases"]
 
     private static let productKernel = MLXFast.metalKernel(
@@ -373,29 +421,64 @@ enum MistralLarge5MatvecKernel {
         outputNames: ["out"], source: source(output: "clamped_relu2(T(total), clamp_scale[0])"),
         header: clampedReLU2Header)
 
-    /// The product of `x` and `layer`, or `nil` when the kernel does not take them: it takes one
-    /// row, and a plain `QuantizedLinear` (not a subclass, which can add to the product).
+    /// The product of `x` and `layer`, or `nil` when the kernels do not take them: they take one
+    /// row, and a plain `Linear` or `QuantizedLinear` (not another subclass, which can add to
+    /// the product).
     ///
     /// - Parameters:
     ///   - x: One row, `[..., inputs]`.
     ///   - layer: The projection.
-    ///   - clampScale: The clamp of the activation, float32 `[1]`, or `nil` for no activation.
     /// - Returns: `[..., outputs]` in the dtype of `x`.
-    static func run(_ x: MLXArray, _ layer: Linear, clampScale: MLXArray? = nil) -> MLXArray? {
+    static func run(_ x: MLXArray, _ layer: Linear) -> MLXArray? {
+        if let layer = affine(layer, for: x) {
+            return run(
+                productKernel, [x, layer.weight, layer.scales, layer.biases!],
+                outputs: layer.weight.dim(0))
+        }
+        guard type(of: layer) == Linear.self, layer.bias == nil, x.dim(-1) % 128 == 0,
+            canRun(x, outputs: layer.weight.dim(0)), layer.weight.dtype == x.dtype
+        else { return nil }
+        return run(denseKernel, [x, layer.weight], outputs: layer.weight.dim(0))
+    }
+
+    /// The clamped squared ReLU of the product of `x` and `layer`, or `nil` when the kernel does
+    /// not take them: it takes one row and a plain `QuantizedLinear`.
+    ///
+    /// - Parameters:
+    ///   - x: One row, `[..., inputs]`.
+    ///   - layer: The projection.
+    ///   - clampScale: The clamp of the activation, float32 `[1]`.
+    /// - Returns: `[..., outputs]` in the dtype of `x`.
+    static func activated(_ x: MLXArray, _ layer: Linear, clampScale: MLXArray) -> MLXArray? {
+        guard let layer = affine(layer, for: x) else { return nil }
+        return run(
+            activatedKernel, [x, layer.weight, layer.scales, layer.biases!, clampScale],
+            outputs: layer.weight.dim(0))
+    }
+
+    /// `layer` when it is a plain affine projection that the kernels take for `x`.
+    private static func affine(_ layer: Linear, for x: MLXArray) -> QuantizedLinear? {
         guard type(of: layer) == QuantizedLinear.self, let layer = layer as? QuantizedLinear,
             layer.mode == .affine, layer.bits == 8, layer.groupSize == groupSize,
-            layer.bias == nil, let biases = layer.biases
+            layer.bias == nil, layer.scales.dtype == x.dtype, layer.biases?.dtype == x.dtype,
+            x.dim(-1) % (simdWidth * valuesPerLane) == 0,
+            canRun(x, outputs: layer.weight.dim(0))
         else { return nil }
-        let inputs = x.dim(-1)
-        let outputs = layer.weight.dim(0)
-        guard x.size == inputs, inputs % (simdWidth * valuesPerLane) == 0,
-            outputs % rowsPerThreadgroup == 0, layer.scales.dtype == x.dtype,
-            biases.dtype == x.dtype, Device.defaultDevice().deviceType == .gpu
-        else { return nil }
-        let kernel = clampScale == nil ? productKernel : activatedKernel
+        return layer
+    }
+
+    /// Tells if `x` is one row of a 16-bit dtype, and the output rows fill whole threadgroups.
+    private static func canRun(_ x: MLXArray, outputs: Int) -> Bool {
+        Device.defaultDevice().deviceType == .gpu && x.size == x.dim(-1)
+            && (x.dtype == .bfloat16 || x.dtype == .float16) && outputs % rowsPerThreadgroup == 0
+    }
+
+    private static func run(
+        _ kernel: MLXFast.MLXFastKernel, _ inputs: [MLXArray], outputs: Int
+    ) -> MLXArray {
+        let x = inputs[0]
         return kernel(
-            [x, layer.weight, layer.scales, biases] + (clampScale.map { [$0] } ?? []),
-            template: [("T", x.dtype), ("INPUTS", inputs)],
+            inputs, template: [("T", x.dtype), ("INPUTS", x.dim(-1))],
             grid: (outputs * simdWidth, 1, 1),
             threadGroup: (rowsPerThreadgroup * simdWidth, 1, 1),
             outputShapes: [Array(x.shape.dropLast()) + [outputs]], outputDTypes: [x.dtype])[0]
