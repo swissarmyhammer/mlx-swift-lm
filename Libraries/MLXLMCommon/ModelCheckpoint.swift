@@ -90,11 +90,15 @@ extension ModelCheckpoint {
     /// allocates its results. A tensor larger than the limit forms a group of its own, and
     /// a tensor that is already evaluated costs nothing.
     ///
+    /// The tensors go in the order of their names, layer by layer: the results that preparation
+    /// makes of one tensor, such as the gate and the up projection of a fused one, then
+    /// evaluate near each other, and the tensor is freed.
+    ///
     /// - Parameter groupByteLimit: The most bytes of tensors that evaluate together.
     func materializeWeights(groupByteLimit: Int = materializationGroupBytes) {
         var group: [MLXArray] = []
         var groupBytes = 0
-        for tensor in weights.values {
+        for (_, tensor) in weights.sorted(by: { $0.key < $1.key }) {
             if !group.isEmpty, groupBytes + tensor.nbytes > groupByteLimit {
                 Self.evaluate(group)
                 group.removeAll(keepingCapacity: true)

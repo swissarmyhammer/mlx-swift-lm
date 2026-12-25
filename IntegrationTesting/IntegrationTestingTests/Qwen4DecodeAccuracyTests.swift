@@ -149,7 +149,7 @@ extension ModelLoadingSuite {
         }
 
         /// Expects the kernels to read the MoE block and both hyper connections of each of
-        /// `layers`, and the final `mixer`.
+        /// `layers`, and the final `mixer`, all from weights they need not copy.
         private static func expectKernels(
             in layers: [Qwen4ExpDecoderLayer], mixer: Qwen4ExpGatedResidual
         ) {
@@ -157,10 +157,12 @@ extension ModelLoadingSuite {
                 let streams = MLXArray.zeros(
                     [1, 1, connection.hiddenSize * connection.streamCount], dtype: .bfloat16)
                 #expect(connection.fusedMix(streams) != nil, "hyper connection, \(place)")
+                #expect(connection.parametersNotRowContiguous.isEmpty, "\(place)")
             }
             #expect(!layers.isEmpty)
             for (index, layer) in layers.enumerated() {
                 #expect(layer.mlp.kernel(for: .bfloat16) != nil, "MoE block, layer \(index)")
+                #expect(layer.mlp.parametersNotRowContiguous.isEmpty, "MoE block, layer \(index)")
                 expectKernel(of: layer.attnHyperConnection, "attention, layer \(index)")
                 expectKernel(of: layer.mlpHyperConnection, "MoE block, layer \(index)")
             }

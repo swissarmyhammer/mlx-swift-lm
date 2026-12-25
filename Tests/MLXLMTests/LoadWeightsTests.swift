@@ -884,6 +884,32 @@ final class LoadWeightsTests: XCTestCase {
         XCTAssertLessThan(Memory.peakMemory - partsMemory, layerCount * fusedBytes / 2)
     }
 
+    // The parts that preparation cuts from one tensor must evaluate near each other: a part that
+    // still waits holds the whole tensor.
+    func testMaterializingAPreparedCheckpointFreesEachTensorItSplits() {
+        let layerCount = 16
+        let rowElements = 4 * 1024 * 1024
+        let tensorBytes = 2 * rowElements * MemoryLayout<Float>.size
+        Memory.clearCache()
+        var weights = [String: MLXArray]()
+        for layer in 0 ..< layerCount {
+            let tensor = MLXRandom.uniform(0 ..< 1, [2, rowElements])
+            eval(tensor)
+            for (name, column) in [("gate", 0), ("up", 1)] {
+                weights["layers.\(layer).\(name).weight"] = contiguous(
+                    tensor.reshaped(rowElements, 2)[0..., column])
+            }
+        }
+        let checkpoint = ModelCheckpoint(weights: weights)
+        weights = [:]
+        let tensorMemory = Memory.activeMemory
+        Memory.peakMemory = 0
+
+        checkpoint.materializeWeights(groupByteLimit: tensorBytes / 2)
+
+        XCTAssertLessThan(Memory.peakMemory - tensorMemory, 2 * tensorBytes)
+    }
+
     /// Writes a checkpoint whose index names only `model.safetensors` while the head lives in
     /// `projector.safetensors`, the `jinaai/jina-reranker-v3-mlx` layout.
     private func writeSidecarCheckpoint(in directory: URL) throws {

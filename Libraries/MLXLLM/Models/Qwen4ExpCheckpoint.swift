@@ -283,6 +283,9 @@ extension Qwen4ExpCheckpoint {
     /// switch MLP projection. A quantized one (`mlx-community/Qwen4-35B-A3B-affine8-mtp`)
     /// keeps its packed weight under the bare name, beside its `scales` and `biases`, whose rows
     /// split the same way.
+    ///
+    /// Each half becomes an array of its own: a slice skips the rows of the other half, and a
+    /// Metal kernel copies such an input, here all experts of a layer, in every call.
     static func splitStackedExperts(_ weights: inout [String: MLXArray]) {
         for key in Array(weights.keys) {
             guard let tensor = StackedExpertTensor(key: key),
@@ -292,7 +295,7 @@ extension Qwen4ExpCheckpoint {
             case .gateUp:
                 let halves = value.split(parts: gateUpParts, axis: outputRowAxis)
                 for (name, half) in zip(["gate_proj", "up_proj"], halves) {
-                    weights[tensor.switchName(name)] = half
+                    weights[tensor.switchName(name)] = contiguous(half)
                 }
             case .down:
                 weights[tensor.switchName("down_proj")] = value

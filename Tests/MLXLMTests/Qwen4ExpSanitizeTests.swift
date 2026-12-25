@@ -1,6 +1,7 @@
 // Copyright © 2026 Apple Inc.
 
 import Foundation
+import IntegrationTestHelpers
 import MLX
 import MLXLMTestSupport
 import MLXNN
@@ -435,6 +436,38 @@ struct Qwen4ExpSanitizeTests {
         #expect(
             arrayEqual(try #require(sanitized["\(target).down_proj\(name)"]), down)
                 .item(Bool.self))
+    }
+
+    /// A Metal kernel copies a weight that is a slice of the fused tensor in every call, so the
+    /// loader gives each half an array of its own.
+    @Test("a checkpoint with fused HF experts loads into contiguous weights")
+    func loadsTheFusedExpertsIntoContiguousWeights() async throws {
+        var weights = try Qwen4ExpTinyFixture.rawCheckpoint().weights
+        for key in weights.keys where key.contains(".switch_mlp.gate_proj.") {
+            let up = key.replacingOccurrences(of: ".gate_proj.", with: ".up_proj.")
+            let fused = key.replacingOccurrences(
+                of: ".switch_mlp.gate_proj.", with: ".experts.gate_up_proj."
+            ).replacingOccurrences(of: ".weight", with: "")
+            let halves = [weights.removeValue(forKey: key), weights.removeValue(forKey: up)]
+            weights[fused] = concatenated(halves.compactMap { $0 }, axis: 1)
+        }
+        try #require(weights.keys.contains { $0.hasSuffix(".experts.gate_up_proj") })
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try save(arrays: weights, url: directory.appendingPathComponent("model.safetensors"))
+
+        let model = try await Qwen4ExpTinyFixture.loadModel(weights: directory)
+
+        let expected = try await Qwen4ExpTinyFixture.loadModel()
+        for (layer, expectedLayer) in zip(model.model.layers, expected.model.layers) {
+            #expect(layer.mlp.parametersNotRowContiguous.isEmpty)
+            #expect(
+                arrayEqual(
+                    layer.mlp.switchMLP.upProj.weight, expectedLayer.mlp.switchMLP.upProj.weight
+                ).item(Bool.self))
+        }
     }
 
     @Test("the router and the shared expert gate load at 8 bits, group size 64")
