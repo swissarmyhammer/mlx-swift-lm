@@ -11,6 +11,9 @@ import Testing
 /// The `qwen4_exp` MoE block against the reference formula of mlx-lm: float32 router logits,
 /// the precise softmax of the top-k logits, and `(switch_mlp(x, idx) * w[..., None]).sum(-2)`
 /// rounded to the input dtype, plus the gated shared expert.
+///
+/// The blocks are too narrow for ``SharedExpertMoEKernel``, so these tests cover the MLX
+/// operations the block falls back to; ``SharedExpertMoEKernelTests`` covers the kernels.
 @Suite(.serialized)
 struct Qwen4ExpSparseMoeBlockTests {
     /// The experts of a block and the experts each token uses.
@@ -53,6 +56,7 @@ struct Qwen4ExpSparseMoeBlockTests {
         let block = Qwen4ExpSparseMoeBlock(text)
         block.update(parameters: block.parameters().mapValues { $0.asType(.bfloat16) })
         quantize(model: block, groupSize: 32, bits: 4)
+        block.train(false)
         eval(block)
         return block
     }
@@ -97,9 +101,10 @@ struct Qwen4ExpSparseMoeBlockTests {
         return combine(block, x, routed: routed)
     }
 
-    @Test("a prefill equals the reference formula", arguments: [1, prefillTokens])
-    func blockEqualsTheReferenceFormula(tokens: Int) throws {
+    @Test("the operations equal the reference formula", arguments: [1, prefillTokens])
+    func operationsEqualTheReferenceFormula(tokens: Int) throws {
         let block = try Self.block()
+        try #require(block.kernel(for: .bfloat16) == nil)
         let input = try Self.input(tokens: tokens)
 
         let output = block(input)
@@ -124,9 +129,9 @@ struct Qwen4ExpSparseMoeBlockTests {
     }
 
     @Test(
-        "a decode row through the block has the bits of the chain router",
+        "a decode row through the operations has the bits of the chain router",
         arguments: fusedRouterShapes)
-    func decodeRowOutputHasTheBitsOfTheChainRouter(shape: RouterShape) throws {
+    func decodeRowThroughTheOperationsHasTheBitsOfTheChainRouter(shape: RouterShape) throws {
         let block = try Self.block(shape)
         let input = try Self.input(tokens: 1)
 
@@ -136,8 +141,9 @@ struct Qwen4ExpSparseMoeBlockTests {
         #expect(arrayEqual(output, expected).item(Bool.self))
     }
 
-    @Test("a prefill row and a lone decode of it route alike", arguments: fusedRouterShapes)
-    func prefillRowAndLoneDecodeRouteAlike(shape: RouterShape) throws {
+    @Test(
+        "a row routes alike among others and alone from equal logits", arguments: fusedRouterShapes)
+    func equalLogitsRouteAlikeAmongOthersAndAlone(shape: RouterShape) throws {
         let block = try Self.block(shape)
         let logits = block.gate(try Self.input(tokens: Self.prefillTokens).asType(.float32))
 

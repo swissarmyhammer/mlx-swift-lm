@@ -2,6 +2,7 @@
 
 import Foundation
 import MLX
+import MLXNN
 import Testing
 
 @testable import MLXLLM
@@ -85,6 +86,62 @@ enum Qwen4ExpTinyFixture {
             modelDirectory: try directory(), model: model,
             perLayerQuantization: base.perLayerQuantization)
         model.train(false)
+        return model
+    }
+
+    /// The builds of the tiny model, in inference mode.
+    enum Build: String, CaseIterable, Sendable {
+        /// The checkpoint, which computes in float32 and is too narrow for the kernels of the MoE
+        /// block.
+        case tinyCheckpoint
+        /// The configuration at a width those kernels take, on seeded bfloat16 weights quantized
+        /// to 4 bits.
+        case quantizedBFloat16
+    }
+
+    /// The model of `build`.
+    static func model(_ build: Build) async throws -> Qwen4ExpModel {
+        switch build {
+        case .tinyCheckpoint: try await loadModel()
+        case .quantizedBFloat16: try quantizedBFloat16Model()
+        }
+    }
+
+    /// The width, and the inner width of the experts, of the quantized bfloat16 build: the
+    /// numbers a SIMD group of the MoE kernels reads at a time.
+    private static let quantizedWidth = 256
+
+    /// The group size of the quantized bfloat16 build.
+    private static let quantizedGroupSize = 32
+
+    /// The bits of the quantized bfloat16 build.
+    private static let quantizedBits = 4
+
+    /// The seed of the weights of the quantized bfloat16 build.
+    private static let weightSeed: UInt64 = 20_261_204
+
+    /// The quantized bfloat16 build: each projection whose input fills groups of
+    /// ``quantizedGroupSize`` is quantized, and the model prepared as the loader prepares one.
+    /// Every MoE block runs in ``SharedExpertMoEKernel``.
+    private static func quantizedBFloat16Model() throws -> Qwen4ExpModel {
+        var configuration = try configuration()
+        configuration.textConfiguration.hiddenSize = quantizedWidth
+        configuration.textConfiguration.moeIntermediateSize = quantizedWidth
+        configuration.textConfiguration.sharedExpertIntermediateSize = quantizedWidth
+        let model = withRandomState(MLXRandom.RandomState(seed: weightSeed)) {
+            Qwen4ExpModel(configuration)
+        }
+        model.update(parameters: model.parameters().mapValues { $0.asType(.bfloat16) })
+        quantize(model: model, groupSize: quantizedGroupSize, bits: quantizedBits) { _, module in
+            let weight = module.parameters().flattened().first { $0.0 == "weight" }?.1
+            return weight.map { $0.dim(-1) % quantizedGroupSize == 0 } ?? false
+        }
+        try model.prepare()
+        model.train(false)
+        eval(model)
+        for layer in model.model.layers {
+            _ = try #require(layer.mlp.kernel(for: .bfloat16), "the kernels must take the block")
+        }
         return model
     }
 

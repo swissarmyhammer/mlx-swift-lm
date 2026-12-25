@@ -232,6 +232,9 @@ open class SwitchGLU: Module {
     let numExperts: Int
     let activation: (MLXArray) -> MLXArray
     let activationProduct: (@Sendable (MLXArray, MLXArray) -> MLXArray)?
+    /// Whether the experts compute the default `down(silu(gate(x)) * up(x))`, which a kernel may
+    /// then compute in their place: two closures do not compare.
+    let isSiluGated: Bool
 
     /// Creates a `SwitchGLU` with `numExperts` independent gate/up/down expert weight matrices.
     ///
@@ -258,6 +261,7 @@ open class SwitchGLU: Module {
         self.inputDims = inputDims
         self.hiddenDims = hiddenDims
         self.numExperts = numExperts
+        self.isSiluGated = activation == nil && activationProduct == nil
         if let activationProduct {
             self.activation = activation ?? MLXNN.silu
             self.activationProduct = activationProduct

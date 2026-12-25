@@ -22,7 +22,8 @@ SOFTWARE.
 
 ## inferrax
 
-The layout of the kernels in `Libraries/MLXLMCommon/HyperConnectionMixKernel.swift` follows
+The layout of the kernels in `Libraries/MLXLMCommon/HyperConnectionMixKernel.swift` and
+`Libraries/MLXLMCommon/SharedExpertMoEKernel.swift` follows
 [inferrax](https://github.com/erfanzar/inferrax).
 
 MIT License

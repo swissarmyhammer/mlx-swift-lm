@@ -201,52 +201,8 @@ extension Qwen4ExpModelTests {
         longTailLength,
     ]
 
-    /// The seed of the weights of the quantized bfloat16 build.
-    private static let weightSeed: UInt64 = 20_261_204
-
     /// The seed of the prompt and of each tail.
     private static let tokenSeed: UInt64 = 20_261_205
-
-    /// The bits of the quantized bfloat16 build.
-    private static let quantizedBits = 4
-
-    /// The group size of the quantized bfloat16 build.
-    private static let quantizedGroupSize = 32
-
-    /// The two builds whose last row the trim must keep bit for bit: the tiny checkpoint, which
-    /// computes in float32, and the tiny configuration on seeded bfloat16 weights quantized to
-    /// 4 bits.
-    enum Build: String, CaseIterable, Sendable {
-        case tinyCheckpoint
-        case quantizedBFloat16
-    }
-
-    /// The model of `build`, in inference mode.
-    private static func model(_ build: Build) async throws -> Qwen4ExpModel {
-        switch build {
-        case .tinyCheckpoint: try await Qwen4ExpTinyFixture.loadModel()
-        case .quantizedBFloat16: try quantizedBFloat16Model()
-        }
-    }
-
-    /// The tiny configuration on seeded bfloat16 weights, each projection whose input fills
-    /// groups of ``quantizedGroupSize`` quantized to ``quantizedBits`` bits, prepared as the
-    /// loader prepares a model.
-    private static func quantizedBFloat16Model() throws -> Qwen4ExpModel {
-        let configuration = try Qwen4ExpTinyFixture.configuration()
-        let model = withRandomState(MLXRandom.RandomState(seed: weightSeed)) {
-            Qwen4ExpModel(configuration)
-        }
-        model.update(parameters: model.parameters().mapValues { $0.asType(.bfloat16) })
-        quantize(model: model, groupSize: quantizedGroupSize, bits: quantizedBits) { _, module in
-            let weight = module.parameters().flattened().first { $0.0 == "weight" }?.1
-            return weight.map { $0.dim(-1) % quantizedGroupSize == 0 } ?? false
-        }
-        try model.prepare()
-        model.train(false)
-        eval(model)
-        return model
-    }
 
     /// The seeded tokens of a call, `[1, count]`, drawn with the key `tokenSeed + salt`.
     private static func tokens(_ count: Int, of model: Qwen4ExpModel, salt: Int) -> MLXArray {
@@ -276,11 +232,13 @@ extension Qwen4ExpModelTests {
 
     @Test(
         "nextTokenLogits keeps the bits of the full projection's last row",
-        arguments: Build.allCases, tailLengths)
-    func nextTokenLogitsKeepsTheLastRowOfTheFullProjection(build: Build, tailLength: Int)
+        arguments: Qwen4ExpTinyFixture.Build.allCases, tailLengths)
+    func nextTokenLogitsKeepsTheLastRowOfTheFullProjection(
+        build: Qwen4ExpTinyFixture.Build, tailLength: Int
+    )
         async throws
     {
-        let model = try await Self.model(build)
+        let model = try await Qwen4ExpTinyFixture.model(build)
 
         let trimmed = try Self.tailOutput(model, tailLength: tailLength, state: nil) {
             model.nextTokenLogits($0, cache: $1, state: $2)
@@ -295,8 +253,8 @@ extension Qwen4ExpModelTests {
     }
 
     @Test("nextTokenLogits trims the rows it projects")
-    func nextTokenLogitsTrimsTheRowsItProjects() throws {
-        let model = try Self.quantizedBFloat16Model()
+    func nextTokenLogitsTrimsTheRowsItProjects() async throws {
+        let model = try await Qwen4ExpTinyFixture.model(.quantizedBFloat16)
         let merged = MLXArray.zeros(
             [1, Self.longTailLength, model.configuration.textConfiguration.hiddenSize],
             dtype: .bfloat16)
@@ -305,8 +263,8 @@ extension Qwen4ExpModelTests {
     }
 
     @Test("with drafter state every row projects")
-    func withDrafterStateEveryRowProjects() throws {
-        let model = try Self.quantizedBFloat16Model()
+    func withDrafterStateEveryRowProjects() async throws {
+        let model = try await Qwen4ExpTinyFixture.model(.quantizedBFloat16)
         var state = LMOutput.State()
         state[mtpEmitFlagKey] = true
 

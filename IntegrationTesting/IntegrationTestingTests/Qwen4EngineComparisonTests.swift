@@ -38,6 +38,27 @@ extension ModelLoadingSuite {
             }
         }
 
+        /// The checkpoint with its own MTP head. The inferrax example does not read it.
+        @Test(
+            "Greedy decode speed of the 8-bit checkpoint, plain and with the drafts of its MTP head",
+            arguments: Qwen4Workload.all, [nil, 2, 3, 4])
+        func eightBitDecode(workload: Qwen4Workload, blockSize: Int?) async throws {
+            let (target, drafter) = try await Qwen4MoEMTPCheckpoint.affine8.load()
+            let path = blockSize.map { "MTP block \($0)" } ?? "plain"
+            try await Self.bench.measureGeneration(
+                "8-bit \(path) \(workload.name)",
+                prompt: workload.promptTokens(target.tokenizer), drafts: blockSize != nil
+            ) { input, parameters in
+                guard let blockSize else {
+                    return try generateTokens(
+                        input: input, parameters: parameters, context: target)
+                }
+                return try generateTokens(
+                    input: input, parameters: parameters, context: target,
+                    mtpDrafter: drafter.model, blockSize: blockSize)
+            }
+        }
+
         @Test("Build, submit and wait times of a decode step")
         func decodeStepSplit() async throws {
             let context = try await loadLLMContext(Qwen4Workload.checkpoint)

@@ -99,9 +99,11 @@ struct Qwen4ExpCompiledVerifyTests {
 
     @Test(
         "a verify through the compiled schedule matches the general path for each rollback",
-        arguments: CompiledVerifyShape.tokenRange)
-    func compiledVerifyMatchesTheGeneralPath(tokenCount: Int) async throws {
-        let model = try await Qwen4ExpTinyFixture.loadModel()
+        arguments: Qwen4ExpTinyFixture.Build.allCases, CompiledVerifyShape.tokenRange)
+    func compiledVerifyMatchesTheGeneralPath(
+        build: Qwen4ExpTinyFixture.Build, tokenCount: Int
+    ) async throws {
+        let model = try await Qwen4ExpTinyFixture.model(build)
         for rollback in noRollbackThrough(tokenCount) {
             let general = try Self.verify(
                 model, tokenCount: tokenCount, rollingBack: rollback, compiled: false)
@@ -113,9 +115,31 @@ struct Qwen4ExpCompiledVerifyTests {
         #expect(model.model.compiledVerifySegmentCount > 0)
     }
 
-    @Test("a compiled verify reads the current weights")
-    func compiledVerifyReadsUpdatedWeights() async throws {
-        let model = try await Qwen4ExpTinyFixture.loadModel()
+    /// A speculative verify must accept the token the decode step would write. The kernels give
+    /// that; the operations that the narrow ``Qwen4ExpTinyFixture/Build/tinyCheckpoint`` falls
+    /// back to do not.
+    @Test("a token has the same bits in a compiled verify and in a compiled decode step")
+    func compiledVerifyHasTheBitsOfTheDecodeSteps() async throws {
+        let model = try await Qwen4ExpTinyFixture.model(.quantizedBFloat16)
+        let tokenCount = CompiledVerifyShape.tokenRange.upperBound
+        let verify = try Self.verify(
+            model, tokenCount: tokenCount, rollingBack: Self.noRollback, compiled: true)
+        let cache = try Self.prefilled(model)
+
+        for (row, token) in Self.verifyTokens.prefix(tokenCount).enumerated() {
+            let step = model.model.forward(
+                MLXArray([token])[.newAxis], cache: cache, compiledDecode: true)
+            let merged = try #require(step.merged, "the step took the general path")
+            #expect(
+                arrayEqual(merged[0, 0], verify.merged[0, row]).item(Bool.self), "row \(row)")
+        }
+    }
+
+    @Test(
+        "a compiled verify reads the current weights",
+        arguments: Qwen4ExpTinyFixture.Build.allCases)
+    func compiledVerifyReadsUpdatedWeights(build: Qwen4ExpTinyFixture.Build) async throws {
+        let model = try await Qwen4ExpTinyFixture.model(build)
         let tokenCount = CompiledVerifyShape.fewestTokens
         let before = try Self.verify(
             model, tokenCount: tokenCount, rollingBack: Self.noRollback, compiled: true)

@@ -24,7 +24,7 @@ import Tokenizers
 private let qwen4MoEFourBitRevision = "8f55c0174eea7d6ee46ccaefdc1b59b219800209"
 
 /// `mlx-community/Qwen4-35B-A3B-4bit`, pinned.
-private let qwen4MoEFourBit = ModelConfiguration(
+let qwen4MoEFourBit = ModelConfiguration(
     id: "mlx-community/Qwen4-35B-A3B-4bit", revision: qwen4MoEFourBitRevision)
 
 /// The revision of `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` the tests pin.
@@ -81,6 +81,29 @@ struct Qwen4MoEMTPCheckpoint: Sendable, CustomTestStringConvertible {
     var nearTieLogitGap: Float = 0.75
 
     var testDescription: String { label }
+
+    static let affine8 = Qwen4MoEMTPCheckpoint(
+        configuration: qwen4MoEAffine8MTP, revision: qwen4MoEAffine8MTPRevision,
+        label: "affine8")
+
+    /// The target and the drafter from its MTP head, loaded together: the model manager keeps one
+    /// value in memory.
+    func load() async throws -> (target: ModelContext, drafter: MTPDrafterContext) {
+        // `TestModelManager.key` refuses the tokenizer override, so the key names it.
+        try await TestModelManager.shared.load(
+            "llm-context:\(configuration.name)@\(revision)"
+                + "+tokenizer@\(qwen4MoEFourBitRevision)+mtp"
+        ) {
+            await Qwen4ExpMTPRegistration.register()
+            let target = try await LLMModelFactory.shared.load(
+                from: #hubDownloader(), using: #huggingFaceTokenizerLoader(),
+                configuration: configuration)
+            let drafter = try await MTPDrafterModelFactory.shared.load(
+                from: #hubDownloader(), using: #huggingFaceTokenizerLoader(),
+                configuration: ModelConfiguration(id: configuration.name, revision: revision))
+            return (target, drafter)
+        }
+    }
 }
 
 /// The MTP checkpoints the tests load, one at a time.
@@ -95,9 +118,7 @@ private let qwen4MoEMTPCheckpoints = [
         configuration: qwen4MoEOQ4eMTP, revision: qwen4MoEOQ4eMTPRevision, label: "oQ4e"),
     Qwen4MoEMTPCheckpoint(
         configuration: qwen4MoEOQ8eMTP, revision: qwen4MoEOQ8eMTPRevision, label: "oQ8e"),
-    Qwen4MoEMTPCheckpoint(
-        configuration: qwen4MoEAffine8MTP, revision: qwen4MoEAffine8MTPRevision,
-        label: "affine8"),
+    .affine8,
 ]
 
 /// The tokens a greedy answer may take.
@@ -276,20 +297,7 @@ extension ModelLoadingSuite.Qwen4MoECheckpointIntegrationTests {
         "The MTP head drafts tokens the greedy target accepts",
         arguments: qwen4MoEMTPCheckpoints)
     func mtpMatchesTheGreedyTarget(checkpoint: Qwen4MoEMTPCheckpoint) async throws {
-        let name = checkpoint.configuration.name
-        // `TestModelManager.key` refuses the tokenizer override, so the key names it.
-        let (target, drafter) = try await TestModelManager.shared.load(
-            "llm-context:\(name)@\(checkpoint.revision)"
-                + "+tokenizer@\(qwen4MoEFourBitRevision)+mtp"
-        ) {
-            await Qwen4ExpMTPRegistration.register()
-            let target = try await LLMModelFactory.shared.load(
-                from: downloader, using: tokenizerLoader, configuration: checkpoint.configuration)
-            let drafter = try await MTPDrafterModelFactory.shared.load(
-                from: downloader, using: tokenizerLoader,
-                configuration: ModelConfiguration(id: name, revision: checkpoint.revision))
-            return (target, drafter)
-        }
+        let (target, drafter) = try await checkpoint.load()
         #expect(target.model is Qwen4ExpModel)
         #expect(drafter.model is Qwen4ExpMTPDraftModel)
 

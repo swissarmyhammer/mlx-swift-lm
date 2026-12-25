@@ -407,15 +407,18 @@ final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
     /// The experts of each token and their weights, the precise softmax of their logits.
     ///
     /// One decode row selects through ``fusedRouterTopK(selection:values:k:normalize:order:)``
-    /// in one dispatch, and any other call through the `argPartition` chain it replaces. Both
-    /// give the experts in the same (ascending) order, which sets the summation order of the
-    /// softmax and of the weighted expert sum, so a token routes and reduces with the same bits
-    /// in a decode step and in a prefill.
+    /// in one dispatch, and any other call through the `argPartition` chain it replaces. So does
+    /// every call in training: the kernel has no gradient. Both give the same experts in the
+    /// same (ascending) order from the same logits. The logits of a decode step in
+    /// ``SharedExpertMoEKernel`` and of a prefill are not the same bits.
     ///
     /// - Parameter logits: The float32 router logits, `[..., expertCount]`.
     /// - Returns: The `uint32` expert indices and their float32 weights, `[..., topK]` each.
     func route(_ logits: MLXArray) -> (indices: MLXArray, weights: MLXArray) {
-        let selected = moeRouterTopK(logits, k: topK, normalize: false)
+        let selected =
+            training
+            ? chainRouterTopK(logits, k: topK, normalize: false)
+            : moeRouterTopK(logits, k: topK, normalize: false)
         return (selected.indices, softmax(selected.scores, axis: -1, precise: true))
     }
 
@@ -425,15 +428,33 @@ final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
     /// `SwitchGLU.callAndWeightedReduce`: a sorted prefill of quantized experts reads its
     /// sorted rows straight into the float32 weighted sum, without the unsorted
     /// `[tokens, topK, hidden]` tensor; any other call takes the established sum.
+    ///
+    /// The few rows of a decode step or of a speculative verify run in ``SharedExpertMoEKernel``
+    /// when it can read the layers.
     func callAsFunction(_ x: MLXArray) -> MLXArray {
+        let output = kernel(for: x.dtype)?(x) ?? operations(x)
+        return group.map { MLXDistributed.allSum(output, group: $0) } ?? output
+    }
+
+    /// The kernels of the block for an input of `dtype`, or `nil` when they cannot read the
+    /// layers or in training: a Metal kernel has no gradient.
+    func kernel(for dtype: DType) -> SharedExpertMoEKernel? {
+        guard !training else { return nil }
+        return SharedExpertMoEKernel(
+            chosen: topK, dtype: dtype, router: gate, sharedGate: sharedExpertGate,
+            experts: switchMLP,
+            shared: (sharedExpert.gateProj, sharedExpert.upProj, sharedExpert.downProj))
+    }
+
+    /// The output from MLX operations.
+    private func operations(_ x: MLXArray) -> MLXArray {
         let (indices, weights) = route(gate(x.asType(.float32)))
         let tokenCount = x.size / x.dim(-1)
         let routed = switchMLP.callAndWeightedReduce(
             x.reshaped(tokenCount, x.dim(-1)), indices.reshaped(tokenCount, topK),
             weights: weights.reshaped(tokenCount, topK), fuseSortedReduction: true
         ).reshaped(x.shape)
-        let sum = routed.asType(x.dtype) + sigmoid(sharedExpertGate(x)) * sharedExpert(x)
-        return group.map { MLXDistributed.allSum(sum, group: $0) } ?? sum
+        return routed.asType(x.dtype) + sigmoid(sharedExpertGate(x)) * sharedExpert(x)
     }
 
     /// Sums the partial outputs of the experts across `group`, whose processes each hold a slice

@@ -118,7 +118,7 @@ public final class Qwen4ExpGatedResidual: Module {
 
     /// The mix and the inject scales from ``HyperConnectionMixKernel``, or `nil` when it cannot
     /// read the operands or in training: a Metal kernel has no gradient.
-    private func fusedMix(_ normed: MLXArray) -> (mixed: MLXArray, inject: MLXArray)? {
+    func fusedMix(_ normed: MLXArray) -> (mixed: MLXArray, inject: MLXArray)? {
         guard !training else { return nil }
         return HyperConnectionMixKernel(
             streamCount: streamCount, streamWidth: hiddenSize, lowRank: lowRank

@@ -12,10 +12,9 @@ struct Qwen4Workload: Sendable, CustomTestStringConvertible {
 
     var testDescription: String { name }
 
-    /// The checkpoint our suites load, and the one to give the inferrax example.
-    static let checkpoint = ModelConfiguration(
-        id: "lmstudio-community/Qwen4-35B-A3B-MLX-4bit",
-        revision: "6a3a6ed7b4200b658fb10b690d869272e93cb598")
+    /// The checkpoint our suites load, and the one to give the inferrax example. Its router is
+    /// dense.
+    static let checkpoint = qwen4MoEFourBit
 
     static let code = Qwen4Workload(
         name: "code",
@@ -29,6 +28,37 @@ struct Qwen4Workload: Sendable, CustomTestStringConvertible {
             + "tomorrow morning.")
 
     static let all = [code, chat]
+
+    /// The prompts of the accuracy suite: ``all``, and other kinds of text, for a mean that one
+    /// text does not set.
+    static let accuracy =
+        all + [
+            Qwen4Workload(
+                name: "story",
+                text: "Write a short story about a lighthouse keeper who finds a letter in a "
+                    + "bottle that is addressed to them."),
+            Qwen4Workload(
+                name: "math",
+                text: "A tank fills in 6 hours through one pipe and in 4 hours through another, "
+                    + "and a drain empties it in 12 hours. How long does it take to fill with all "
+                    + "three open? Then prove the general formula."),
+            Qwen4Workload(
+                name: "history",
+                text: "Explain the causes of the fall of the Western Roman Empire, and what "
+                    + "historians disagree about."),
+            Qwen4Workload(
+                name: "french",
+                text: "Écris une lettre à un ami pour lui raconter un voyage en train à travers "
+                    + "les Alpes."),
+            Qwen4Workload(
+                name: "table",
+                text: "Give a JSON array of ten countries with the fields name, capital, "
+                    + "population and area, then the same data as a Markdown table."),
+            Qwen4Workload(
+                name: "biology",
+                text: "How does a cell copy its DNA before it divides, and how does it repair the "
+                    + "errors it makes?"),
+        ]
 
     /// The system turn and the start of the user turn, as the inferrax example writes them.
     private static let promptPrefix = [

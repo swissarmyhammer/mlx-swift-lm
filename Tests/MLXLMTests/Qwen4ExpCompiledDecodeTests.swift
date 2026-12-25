@@ -181,9 +181,11 @@ struct Qwen4ExpCompiledDecodeTests {
         #expect(arrayEqual(got, expected).item(Bool.self))
     }
 
-    @Test("32 compiled decode steps give the streams of the general path bit for bit")
-    func longCompiledDecodeGivesTheStreamsBitForBit() async throws {
-        let model = try await Qwen4ExpTinyFixture.loadModel()
+    @Test(
+        "32 compiled decode steps give the streams of the general path bit for bit",
+        arguments: Qwen4ExpTinyFixture.Build.allCases)
+    func longCompiledDecodeGivesTheStreamsBitForBit(build: Qwen4ExpTinyFixture.Build) async throws {
+        let model = try await Qwen4ExpTinyFixture.model(build)
 
         let general = try Self.decode(model, compiled: false, steps: Self.longDecodeSteps)
         let compiled = try Self.decode(model, compiled: true, steps: Self.longDecodeSteps)
@@ -193,9 +195,11 @@ struct Qwen4ExpCompiledDecodeTests {
         }
     }
 
-    @Test("32 compiled decode steps leave the caches of the general path bit for bit")
-    func longCompiledDecodeLeavesTheCachesBitForBit() async throws {
-        let model = try await Qwen4ExpTinyFixture.loadModel()
+    @Test(
+        "32 compiled decode steps leave the caches of the general path bit for bit",
+        arguments: Qwen4ExpTinyFixture.Build.allCases)
+    func longCompiledDecodeLeavesTheCachesBitForBit(build: Qwen4ExpTinyFixture.Build) async throws {
+        let model = try await Qwen4ExpTinyFixture.model(build)
 
         let general = try Self.decode(model, compiled: false, steps: Self.longDecodeSteps)
         let compiled = try Self.decode(model, compiled: true, steps: Self.longDecodeSteps)

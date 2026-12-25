@@ -58,18 +58,9 @@ struct HyperConnectionMixKernelTests {
     private static func reference(
         _ normed: MLXArray, down: QuantizedLinear, up: QuantizedLinear
     ) -> (mixed: MLXArray, inject: MLXArray) {
-        func apply(_ linear: QuantizedLinear, _ x: MLXArray) -> MLXArray {
-            matmul(
-                x,
-                dequantized(
-                    linear.weight, scales: linear.scales.asType(.float32),
-                    biases: linear.biases?.asType(.float32), groupSize: linear.groupSize,
-                    bits: linear.bits
-                ).T)
-        }
         let normed = normed.asType(.float32)
-        let projected = apply(down, normed) / Float(streamCount)
-        let gates = sigmoid(apply(up, silu(projected[.ellipsis, ..<lowRank])))
+        let projected = matmul(normed, down.float32Weight.T) / Float(streamCount)
+        let gates = sigmoid(matmul(silu(projected[.ellipsis, ..<lowRank]), up.float32Weight.T))
         let shape = Array(normed.shape.dropLast()) + [streamCount, streamWidth]
         return (
             (gates * normed).reshaped(shape).mean(axis: -2),

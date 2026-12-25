@@ -143,12 +143,14 @@ func fusedRouterTopK(
 }
 
 /// The three-dispatch router tail the fused kernel replaces — the prefill
-/// path, larger expert sets, and the bitwise test's reference.
-func chainRouterTopK(
+/// path, larger expert sets, training (it has a gradient) and the bitwise test's reference.
+package func chainRouterTopK(
     _ gates: MLXArray, k: Int, normalize: Bool
 ) -> (indices: MLXArray, scores: MLXArray) {
     let kth = gates.dim(-1) - k
-    let inds = MLX.argPartition(gates, kth: kth, axis: -1)[.ellipsis, (kth)...]
+    // A gradient reaches the scores through the gather, and there is none for its indices.
+    let inds = MLX.stopGradient(
+        MLX.argPartition(gates, kth: kth, axis: -1)[.ellipsis, (kth)...])
     var scores = MLX.takeAlong(gates, inds, axis: -1)
     if normalize {
         scores = scores / scores.sum(axis: -1, keepDims: true)

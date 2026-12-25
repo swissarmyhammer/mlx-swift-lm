@@ -54,6 +54,18 @@ enum Qwen4ExpShardFixture {
     static func model(of family: String = family) async throws -> Qwen4ExpModel {
         try #require(try await TinyShardCheckpoint.makeModel(of: family) as? Qwen4ExpModel)
     }
+
+    /// Keeps the share of process `rank` of `groupSize` in `block`: a slice of the inner width of
+    /// every expert and of the shared expert, with the input shard of the shared expert down
+    /// projection.
+    static func keepShare(rank: Int, of groupSize: Int, in block: Qwen4ExpSparseMoeBlock) throws {
+        let down = block.sharedExpert.downProj
+        TensorParallelShares.keep(
+            rank: rank, of: groupSize, in: block, Qwen4ExpTensorParallelPlan.expertBlockSplits)
+        try TensorParallelShares.replaceWithInputShard(
+            of: block.sharedExpert, key: "down_proj", whole: down,
+            path: "mlp.shared_expert.down_proj", rank: rank, groupSize: groupSize)
+    }
 }
 
 struct Qwen4ExpTensorParallelPlanTests {
@@ -245,8 +257,7 @@ struct Qwen4ExpBlockShareSumTests {
         #expect(largest < Self.tolerance)
     }
 
-    /// The MoE block of process `rank`: a slice of the width of every expert and of the shared
-    /// expert, with the input shard of the shared expert down projection.
+    /// The MoE block of process `rank`.
     private static func share(
         of whole: Qwen4ExpSparseMoeBlock, rank: Int
     ) throws -> Qwen4ExpSparseMoeBlock {
@@ -254,11 +265,7 @@ struct Qwen4ExpBlockShareSumTests {
         let block = try TensorParallelShares.copy(of: whole) {
             Qwen4ExpSparseMoeBlock(configuration)
         }
-        TensorParallelShares.keep(
-            rank: rank, of: groupSize, in: block, Qwen4ExpTensorParallelPlan.expertBlockSplits)
-        try TensorParallelShares.replaceWithInputShard(
-            of: block.sharedExpert, key: "down_proj", whole: whole.sharedExpert.downProj,
-            path: "mlp.shared_expert.down_proj", rank: rank, groupSize: groupSize)
+        try Qwen4ExpShardFixture.keepShare(rank: rank, of: groupSize, in: block)
         return block
     }
 
