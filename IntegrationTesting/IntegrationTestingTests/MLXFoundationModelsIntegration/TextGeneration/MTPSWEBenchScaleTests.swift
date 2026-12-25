@@ -323,9 +323,6 @@ struct MTPSWEBenchScaleTests {
     /// The milliseconds of one second.
     private static let millisecondsPerSecond = 1_000.0
 
-    /// The bytes of one gibibyte.
-    private static let bytesPerGibibyte = Double(1 << 30)
-
     /// Prefix that makes every measurement line greppable in the log.
     private static let measurementPrefix = "MTP SWE-BENCH SCALE:"
 
@@ -514,7 +511,7 @@ struct MTPSWEBenchScaleTests {
             (\(Double(accepted) / Double(max(proposed, 1)))), \(tokensPerVerify) tokens per \
             verify; drafter start \(pass.drafterStartPosition.map(String.init) ?? "none"); \
             fallback \(fallback); tool call \(pass.events.toolCall?.name ?? "none"); peak GPU \
-            \(Double(pass.peakMemoryBytes) / bytesPerGibibyte) GiB; \
+            \(Double(pass.peakMemoryBytes) / bytesPerGiB) GiB; \
             metadata \(describe(pass.events.metadata)); \
             \(DecodeRates(chunkTimes: pass.events.chunkTimes).summary)
             """
@@ -764,8 +761,8 @@ struct MTPSWEBenchScaleTests {
             \(Double(telemetry?.targetVerifiedTokenCount ?? 0) / verifyCalls), \
             \(mtp.completion.generateTime / rounds * millisecondsPerSecond) ms per round over \
             \(telemetry?.roundCount ?? 0) rounds; plain \(plainMilliseconds) ms per token; peak GPU \
-            MTP \(Double(mtp.peakMemoryBytes) / bytesPerGibibyte) GiB, plain \
-            \(Double(plain.peakMemoryBytes) / bytesPerGibibyte) GiB; MTP metadata \
+            MTP \(Double(mtp.peakMemoryBytes) / bytesPerGiB) GiB, plain \
+            \(Double(plain.peakMemoryBytes) / bytesPerGiB) GiB; MTP metadata \
             \(describe(mtp.events.metadata))
             """
     }

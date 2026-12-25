@@ -36,9 +36,6 @@ let inkling2Mini4BitRevision = "9856dc53edead71405f8348930937c3638ff21a2"
 let inkling2Mini4Bit = ModelConfiguration(
     id: "mlx-community/Inkling-2-Mini-4bit", revision: inkling2Mini4BitRevision)
 
-/// The bytes of one GiB.
-private let bytesPerGiB = 1_073_741_824.0
-
 /// A checkpoint, loaded at most once per test process, on the first
 /// ``container()`` call. The tool-loop suites share ``shared``, the 4bit checkpoint.
 actor Inkling2MiniCheckpoint {

@@ -135,9 +135,6 @@ struct Qwen4ExpDecodeProfileTests {
     /// The measurements of each prefill; the median counts.
     private static let prefillMeasurements = 3
 
-    /// The bytes of one gibibyte.
-    private static let bytesPerGiB = Double(1 << 30)
-
     /// The attoseconds of one millisecond.
     private static let attosecondsPerMillisecond = 1e15
 
@@ -467,7 +464,7 @@ struct Qwen4ExpDecodeProfileTests {
                     "\(Self.prefillPrefix) prompt \(promptTokens) step \(stepSize): "
                         + "\(String(format: "%.1f", tokensPerSecond)) tok/s, "
                         + "\(String(format: "%.1f", median)) ms median, peak \(peakBytes) bytes "
-                        + "(\(String(format: "%.2f", Double(peakBytes) / Self.bytesPerGiB)) GiB), "
+                        + "(\(String(format: "%.2f", Double(peakBytes) / bytesPerGiB)) GiB), "
                         + "runs \(times.map { String(format: "%.1f", $0) }.joined(separator: " "))")
                 for run in runs {
                     #expect(

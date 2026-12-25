@@ -57,38 +57,6 @@ struct Int8QuantizedMatmulProfileTests {
 
     // MARK: - The switch
 
-    /// The setting that MLX reads at each dispatch of an affine quantized matmul.
-    private static let int8Setting = "MLX_ENABLE_INT8_QMM"
-
-    /// The setting that MLX reads to compute a float32 matmul in TF32 on NAX kernels. The
-    /// float32 reference of ``projections()`` needs float32 arithmetic.
-    private static let tf32Setting = "MLX_ENABLE_TF32"
-
-    /// `void mlx::core::config::update(const char *name, int value)`.
-    private typealias ConfigUpdate = @convention(c) (UnsafePointer<CChar>, Int32) -> Void
-
-    /// The mangled name of `mlx::core::config::update(const char *, int)`.
-    private static let configUpdateSymbol = "_ZN3mlx4core6config6updateEPKci"
-
-    /// `RTLD_DEFAULT`: a `dlsym` over every image of the process.
-    private static let everyImage = UnsafeMutableRawPointer(bitPattern: -2)
-
-    /// The setter of the MLX settings, or `nil` when no image of the process exports it.
-    private static let configUpdate: ConfigUpdate? = dlsym(everyImage, configUpdateSymbol).map {
-        unsafeBitCast($0, to: ConfigUpdate.self)
-    }
-
-    /// Sets the MLX setting `name` to `enabled` for the dispatches that follow.
-    private static func set(_ name: String, _ enabled: Bool) throws {
-        let update = try #require(configUpdate, "MLX exports \(configUpdateSymbol)")
-        update(name, enabled ? 1 : 0)
-    }
-
-    /// Sets the int8 path of MLX on or off for the dispatches that follow.
-    private static func setInt8(_ enabled: Bool) throws {
-        try set(int8Setting, enabled)
-    }
-
     /// The two settings of each measurement, in the order of a line: on, then off.
     private static let settings = [true, false]
 
@@ -147,13 +115,13 @@ struct Int8QuantizedMatmulProfileTests {
         samples: Int, warmUps: Int, _ body: () throws -> Void
     ) throws -> (on: Double, off: Double) {
         for enabled in settings {
-            try setInt8(enabled)
+            try MLXSetting.int8QuantizedMatmul.set(enabled)
             for _ in 0 ..< warmUps { try body() }
         }
         let timed = try (0 ..< samples).flatMap { sample in
             let order = sample.isMultiple(of: 2) ? [0, 1] : [1, 0]
             return try order.map { index in
-                try setInt8(settings[index])
+                try MLXSetting.int8QuantizedMatmul.set(settings[index])
                 return (setting: index, milliseconds: try measure(body))
             }
         }
@@ -247,7 +215,8 @@ struct Int8QuantizedMatmulProfileTests {
         #expect(
             gpu.hasNeuralAccelerators,
             "the int8 path of MLX runs only on a GPU with neural accelerators")
-        try set(tf32Setting, false)
+        // The float32 reference of ``projections()`` needs float32 arithmetic.
+        try MLXSetting.tf32.set(false)
         let projections =
             qwen38BitWidths.flatMap { qwen38Projections(bits: $0) } + qwen4ExpProjections
         for projection in projections {
@@ -270,7 +239,7 @@ struct Int8QuantizedMatmulProfileTests {
                     .asType(.bfloat16)
                 let exact = matmul(x.asType(.float32), reference.transposed())
                 let outputs = try settings.map { enabled in
-                    try setInt8(enabled)
+                    try MLXSetting.int8QuantizedMatmul.set(enabled)
                     let output = product(x)
                     eval(exact, output)
                     return output
@@ -501,7 +470,7 @@ struct Int8QuantizedMatmulProfileTests {
                 _ = prefill(model, prompt, cache: try model.newCache(parameters: nil))
             }
             let logits = try settings.map { enabled in
-                try setInt8(enabled)
+                try MLXSetting.int8QuantizedMatmul.set(enabled)
                 return prefill(model, prompt, cache: try model.newCache(parameters: nil))
             }
             log(
@@ -519,7 +488,7 @@ struct Int8QuantizedMatmulProfileTests {
                 low: 0, high: vocabularySize, [1, reusePrefixTokens + continuation],
                 key: MLXRandom.key(seed &+ UInt64(continuation)))
             let results = try settings.map { enabled in
-                try setInt8(enabled)
+                try MLXSetting.int8QuantizedMatmul.set(enabled)
                 let cold = prefill(model, tokens, cache: try model.newCache(parameters: nil))
                 let cache = try model.newCache(parameters: nil)
                 _ = prefill(model, tokens[0..., ..<reusePrefixTokens], cache: cache)

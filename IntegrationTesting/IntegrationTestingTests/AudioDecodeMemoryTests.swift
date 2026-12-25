@@ -6,7 +6,6 @@
 
 #if canImport(AVFoundation)
 import AVFoundation
-import Darwin
 import Foundation
 import MLX
 import MLXLMCommon
@@ -50,18 +49,6 @@ struct AudioDecodeMemoryTests {
         return url
     }
 
-    private static func footprint() -> UInt64 {
-        var info = task_vm_info_data_t()
-        var count = mach_msg_type_number_t(
-            MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
-        let status = withUnsafeMutablePointer(to: &info) {
-            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
-            }
-        }
-        return status == KERN_SUCCESS ? info.phys_footprint : 0
-    }
-
     /// Writes a 115 MB file and reads the process footprint.
     @Test
     func peakMemoryStaysNearTheDecodedSize() async throws {
@@ -71,18 +58,18 @@ struct AudioDecodeMemoryTests {
         processing.sampleRate = 16_000
         processing.channels = 1
 
-        let before = Self.footprint()
+        let before = ProcessFootprint.current
         let sampler = Task.detached {
             var peak = before
             while !Task.isCancelled {
-                peak = max(peak, Self.footprint())
+                peak = max(peak, ProcessFootprint.current)
                 try? await Task.sleep(nanoseconds: 1_000_000)
             }
             return peak
         }
         let samples = try await UserInput.Audio.url(url).asMLXArray(processing: processing)
         sampler.cancel()
-        let growth = Double(max(await sampler.value, Self.footprint()) - before)
+        let growth = Double(max(await sampler.value, ProcessFootprint.current) - before)
         let decodedBytes = Double(samples.size * MemoryLayout<Float>.size)
 
         print(

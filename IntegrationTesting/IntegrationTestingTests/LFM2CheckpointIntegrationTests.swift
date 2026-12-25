@@ -108,9 +108,6 @@ private enum BenchmarkShape {
     /// The timed single-token decode steps.
     static let decodeTokens = 32
 
-    /// The bytes of one GiB.
-    static let bytesPerGiB = 1_073_741_824.0
-
     /// The tokens of the DSpark greedy parity check.
     static let dsparkParityTokens = 32
 
@@ -168,7 +165,7 @@ private func measureForwardThroughput(_ model: any LanguageModel) throws -> Forw
             promptTokens, milliseconds: prefillMilliseconds),
         decodeTokensPerSecond: GPUWallTime.ratePerSecond(
             decodeTokens, milliseconds: decodeMilliseconds),
-        peakGiB: Double(Memory.peakMemory) / BenchmarkShape.bytesPerGiB)
+        peakGiB: Double(Memory.peakMemory) / bytesPerGiB)
 }
 
 /// Expects a finite, positive rate.
