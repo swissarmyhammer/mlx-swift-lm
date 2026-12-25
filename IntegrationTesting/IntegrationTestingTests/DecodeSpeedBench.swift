@@ -134,6 +134,11 @@ struct StepSplit: CustomStringConvertible {
         waits.append((finished - submitted) / .milliseconds(1))
     }
 
+    /// The median time of a whole step, in milliseconds.
+    var total: Double {
+        BenchmarkStats(times: zip(zip(builds, submits), waits).map { $0.0 + $0.1 + $1 }).median
+    }
+
     /// The median of each part.
     var description: String {
         "build \(BenchmarkStats(times: builds).median) ms, "
