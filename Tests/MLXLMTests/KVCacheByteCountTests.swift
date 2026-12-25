@@ -1,6 +1,5 @@
 // Copyright © 2026 Apple Inc.
 
-import Cmlx
 import Foundation
 import MLX
 import Testing
@@ -115,16 +114,6 @@ struct KVCacheByteCountTests {
     /// - Returns: The byte count of the buffer.
     private static func paddedBufferBytes(dtype: DType) -> Int {
         batchSize * headCount * allocationStep * headDim * dtype.size
-    }
-
-    /// Tells whether an array holds evaluated data.
-    ///
-    /// - Parameter array: The array to read.
-    /// - Returns: True when the data of the array is available.
-    private static func isAvailable(_ array: MLXArray) -> Bool {
-        var available = false
-        _mlx_array_is_available(&available, array.ctx)
-        return available
     }
 
     /// Feeds one short lazy prefill into a cache.
@@ -341,7 +330,7 @@ struct KVCacheByteCountTests {
         #expect(state.residentByteCount > 0)
 
         for array in caches.flatMap({ $0.innerState() }) + [stateArray] {
-            #expect(!Self.isAvailable(array))
+            #expect(!array.isAvailable)
         }
     }
 }

@@ -66,11 +66,11 @@ extension ModelLoadingSuite.Qwen35CheckpointIntegrationTests {
             ]))
         let parameters = GenerateParameters(maxTokens: 64, temperature: 0)
         let baseline = try generateTokens(input: input, parameters: parameters, context: target)
-        let baselineResult = await collect(baseline)
+        let baselineResult = await baseline.collected()
         let speculative = try generateTokens(
             input: input, parameters: parameters, context: target,
             mtpDrafter: drafter.model, blockSize: 2)
-        let result = await collect(speculative)
+        let result = await speculative.collected()
         let info = try #require(result.info)
         #expect(!result.tokens.isEmpty)
         #expect(result.tokens == baselineResult.tokens)
@@ -94,19 +94,5 @@ extension ModelLoadingSuite.Qwen35CheckpointIntegrationTests {
         return try await MTPDrafterModelFactory.shared.load(
             from: downloader, using: tokenizerLoader,
             configuration: .init(id: reference.id, revision: reference.revision))
-    }
-
-    private func collect(_ stream: AsyncStream<TokenGeneration>) async -> (
-        tokens: [Int], info: GenerateCompletionInfo?
-    ) {
-        var tokens = [Int]()
-        var info: GenerateCompletionInfo?
-        for await event in stream {
-            switch event {
-            case .token(let token): tokens.append(token)
-            case .info(let completion): info = completion
-            }
-        }
-        return (tokens, info)
     }
 }

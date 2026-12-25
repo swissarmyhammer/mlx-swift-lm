@@ -2,6 +2,7 @@
 
 import BenchmarkHelpers
 import Foundation
+import IntegrationTestHelpers
 import MLX
 import MLXLMCommon
 import Testing
@@ -41,14 +42,8 @@ struct DecodeSpeedBench {
         var promptTimes = [Double]()
         var lastRun: GenerateCompletionInfo?
         for run in 0 ... timedRuns {
-            var completion: GenerateCompletionInfo?
-            tokens = []
-            for await event in try generate(input, parameters) {
-                switch event {
-                case .token(let token): tokens.append(token)
-                case .info(let info): completion = info
-                }
-            }
+            let completion: GenerateCompletionInfo?
+            (tokens, completion) = try await generate(input, parameters).collected()
             guard run > 0 else { continue }
             let info = try #require(completion)
             // The first token belongs to the prompt time.

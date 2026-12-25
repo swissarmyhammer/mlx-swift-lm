@@ -244,16 +244,6 @@ struct PromptCacheTemplateRestoreTests {
         ) { shape, slot in tensor(shape, seed: seed + UInt64(slot)) }
     }
 
-    /// Tells whether an array holds evaluated data.
-    ///
-    /// - Parameter array: The array to read.
-    /// - Returns: True when the data of the array is available.
-    fileprivate static func isAvailable(_ array: MLXArray) -> Bool {
-        var available = false
-        _mlx_array_is_available(&available, array.ctx)
-        return available
-    }
-
     // MARK: - Comparisons
 
     /// Records an issue unless two lists of arrays have equal shapes, types and values.
@@ -603,10 +593,10 @@ struct PromptCacheTemplateRestoreTests {
         try FileManager.default.removeItem(at: url)
 
         let restoredDeltas = try #require(snapshot.state?[key])
-        #expect(Self.isAvailable(restoredDeltas), "the model state is evaluated")
+        #expect(restoredDeltas.isAvailable, "the model state is evaluated")
         for (kind, (restored, source)) in zip(kinds, zip(snapshot.cache, sources)) {
             for array in restored.innerState() {
-                #expect(Self.isAvailable(array), "\(kind): the restored arrays are evaluated")
+                #expect(array.isAvailable, "\(kind): the restored arrays are evaluated")
             }
             Self.expectSameContents(restored, source, "\(kind)")
             try Self.expectSameStep(kind, restored, source)

@@ -257,11 +257,11 @@ extension ModelLoadingSuite.Qwen4MoECheckpointIntegrationTests {
         #expect(context.model is Qwen4ExpModel)
 
         let input = try await context.processor.prepare(input: Self.capitalQuestion)
-        let result = await Self.collect(
-            try generateTokens(
-                input: input,
-                parameters: GenerateParameters(maxTokens: qwen4MoEMaxTokens, temperature: 0),
-                context: context))
+        let result = try await generateTokens(
+            input: input,
+            parameters: GenerateParameters(maxTokens: qwen4MoEMaxTokens, temperature: 0),
+            context: context
+        ).collected()
         let text = context.tokenizer.decode(tokenIds: result.tokens)
         let completion = try #require(result.info)
         print(
@@ -298,12 +298,12 @@ extension ModelLoadingSuite.Qwen4MoECheckpointIntegrationTests {
                 chat: [.user("Write a Swift function that returns the n-th Fibonacci number.")],
                 additionalContext: ["enable_thinking": false]))
         let parameters = GenerateParameters(maxTokens: qwen4MoEMTPMaxTokens, temperature: 0)
-        let plain = await Self.collect(
-            try generateTokens(input: input, parameters: parameters, context: target))
-        let speculative = await Self.collect(
-            try generateTokens(
-                input: input, parameters: parameters, context: target,
-                mtpDrafter: drafter.model, blockSize: qwen4MoEMTPBlockSize))
+        let plain = try await generateTokens(input: input, parameters: parameters, context: target)
+            .collected()
+        let speculative = try await generateTokens(
+            input: input, parameters: parameters, context: target,
+            mtpDrafter: drafter.model, blockSize: qwen4MoEMTPBlockSize
+        ).collected()
 
         let plainInfo = try #require(plain.info)
         let info = try #require(speculative.info)
@@ -356,19 +356,4 @@ extension ModelLoadingSuite.Qwen4MoECheckpointIntegrationTests {
     private static let capitalQuestion = UserInput(
         chat: [.user("What is the capital of France? Answer in one word.")],
         additionalContext: ["enable_thinking": false])
-
-    /// The tokens and the completion of a generation stream.
-    private static func collect(_ stream: AsyncStream<TokenGeneration>) async -> (
-        tokens: [Int], info: GenerateCompletionInfo?
-    ) {
-        var tokens = [Int]()
-        var info: GenerateCompletionInfo?
-        for await event in stream {
-            switch event {
-            case .token(let token): tokens.append(token)
-            case .info(let completion): info = completion
-            }
-        }
-        return (tokens, info)
-    }
 }
