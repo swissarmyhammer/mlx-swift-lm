@@ -33,9 +33,6 @@ public final class Qwen4ExpGatedResidual: Module {
     @ModuleInfo(key: "input_mix_weight_down") var inputMixWeightDown: Linear
     @ModuleInfo(key: "input_mix_weight_up") var inputMixWeightUp: Linear
 
-    /// The block-inject scale is `injectGain * sigmoid(row / streamCount)`.
-    private static let injectGain: Float = 2
-
     /// Creates a hyper connection of random weight.
     ///
     /// - Parameters:
@@ -74,7 +71,8 @@ public final class Qwen4ExpGatedResidual: Module {
     /// - Parameter normed: the normed streams, `[B, S, streamCount * hiddenSize]`.
     /// - Returns: `[B, S, hiddenSize]`.
     func mixed(normed: MLXArray) -> MLXArray {
-        mix(normed, down: inputMixWeightDown(normed))
+        if let fused = fusedMix(normed) { return fused.mixed }
+        return mix(normed, down: inputMixWeightDown(normed))
     }
 
     /// The block input and the scale of the block output for each stream.
@@ -94,8 +92,11 @@ public final class Qwen4ExpGatedResidual: Module {
     ///   `[B, S, streamCount]`.
     func mixedWithInject(normed: MLXArray) -> (mixed: MLXArray, inject: MLXArray) {
         precondition(combinesBlock, "a hyper connection without the combine has no inject")
+        if let fused = fusedMix(normed) { return fused }
         let down = inputMixWeightDown(normed)
-        let inject = Self.injectGain * sigmoid(down[.ellipsis, lowRank...] / Float(streamCount))
+        let inject =
+            HyperConnectionMixKernel.injectGain
+            * sigmoid(down[.ellipsis, lowRank...] / Float(streamCount))
         return (mix(normed, down: down), inject)
     }
 
@@ -113,6 +114,15 @@ public final class Qwen4ExpGatedResidual: Module {
             block.expandedDimensions(axis: Qwen4ExpHyperStreams.streamAxis)
             * scales[.ellipsis, .newAxis]
         return hyper + scaled.mergedStreams()
+    }
+
+    /// The mix and the inject scales from ``HyperConnectionMixKernel``, or `nil` when it cannot
+    /// read the operands or in training: a Metal kernel has no gradient.
+    private func fusedMix(_ normed: MLXArray) -> (mixed: MLXArray, inject: MLXArray)? {
+        guard !training else { return nil }
+        return HyperConnectionMixKernel(
+            streamCount: streamCount, streamWidth: hiddenSize, lowRank: lowRank
+        )(normed, down: inputMixWeightDown, up: inputMixWeightUp)
     }
 
     /// The gated mean of the normalized streams, from the mix rows of `down`.
@@ -186,7 +196,8 @@ extension Qwen4ExpGroupedRMSNorm {
     /// ``Qwen4ExpGatedResidual/inject(_:into:scales:)`` and this norm give them, in one
     /// ``HyperConnectionInjectNormKernel`` dispatch when it can.
     ///
-    /// Operands the kernel cannot read take the op path.
+    /// Operands the kernel cannot read take the op path, and so does training: a Metal kernel
+    /// has no gradient.
     ///
     /// - Parameters:
     ///   - block: the block output, `[B, S, groupSize]`.
@@ -196,7 +207,8 @@ extension Qwen4ExpGroupedRMSNorm {
     func normalizingInject(of block: MLXArray, into hyper: MLXArray, scales: MLXArray) -> (
         streams: MLXArray, normed: MLXArray
     ) {
-        if let kernel = HyperConnectionInjectNormKernel(streamWidth: groupSize, eps: epsilon),
+        if !training,
+            let kernel = HyperConnectionInjectNormKernel(streamWidth: groupSize, eps: epsilon),
             let fused = kernel(block: block, into: hyper, scales: scales, weight: weight)
         {
             return fused

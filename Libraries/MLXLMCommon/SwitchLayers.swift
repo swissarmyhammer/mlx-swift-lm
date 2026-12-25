@@ -662,6 +662,8 @@ open class QuantizedSwitchLinear: SwitchLinear, Quantized {
             self.weight,
             scales: self.scales,
             biases: self.biases,
+            // MLX takes its faster sorted kernel only when it counts the matrices itself.
+            lhsIndices: sortedIndices ? nil : Self.rowIndices(of: x),
             rhsIndices: indices,
             transpose: true,
             groupSize: self.groupSize,
@@ -675,6 +677,19 @@ open class QuantizedSwitchLinear: SwitchLinear, Quantized {
 }
 
 extension QuantizedSwitchLinear {
+    /// The most matrices of an input whose indices the CPU writes.
+    private static let maxHostIndices = 64
+
+    /// The index of each matrix of `x`, as the gather matmul counts them, or `nil` to let it
+    /// count them itself. It does that with a GPU pass for each call, which a decode step of a
+    /// few matrices feels; a compiled step holds these indices as a constant.
+    private static func rowIndices(of x: MLXArray) -> MLXArray? {
+        let batch = Array(x.shape.dropLast(2))
+        let count = batch.reduce(1, *)
+        guard count <= maxHostIndices else { return nil }
+        return MLXArray((0 ..< UInt32(count)).map { $0 }, batch)
+    }
+
     /// The packed weight, `[experts, outputs, packed inputs]`, for a kernel that reads it.
     public var packedWeight: MLXArray { weight }
     /// The scales, `[experts, outputs, groups]`.

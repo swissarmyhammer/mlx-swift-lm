@@ -8,7 +8,11 @@
 //
 // The divergence depends on the text far more than on the decode: the same decode measured 0.001
 // to 0.12 nats on different texts. So no fixed limit works. The suite scores the compiled decode
-// and the general path on the same tokens, and holds the ratio of the two.
+// and the MLX operations it replaces on the same tokens, and takes the ratio of the two.
+//
+// The ratio of one text says little: two decodes that were equally near over eight texts had
+// ratios of 0.7 to 1.6 on single ones, and a missing token gave 1.2 on one text and 2.2 on
+// another. The suite holds the geometric mean over its texts, where each text counts the same.
 //
 // Each line starts with `QWEN4 ACCURACY:`. Build for Release and run the suite by itself, as
 // `Qwen4EngineComparisonTests` says.
@@ -55,28 +59,32 @@ extension ModelLoadingSuite {
     @Suite(.serialized)
     struct Qwen4DecodeAccuracyTests {
 
-        /// The decode steps each text compares.
+        /// The tokens at the end of each text that the decodes read one by one, all but the last:
+        /// no token after it is there to predict.
         private static let scoredSteps = 128
 
         /// The tokens before the scored ones of a long text, which take its context past the 2048
         /// keys where the sparse attention starts to select blocks.
         private static let longLeadIn = 2200
 
-        /// The prompt token the damaged decode leaves out. It stands for a cache whose positions are
-        /// off by one.
-        private static let omittedToken = 20
+        /// The place, from the end of its context, of the token the damaged decode leaves out. It is
+        /// near the scored steps, so that they miss it after a long context too.
+        private static let omittedTokenFromEnd = 10
 
-        /// The mean divergence of a decode, over that of the general path on the same tokens, that
-        /// the compiled decode stays below and the damaged one goes above.
+        /// The divergence of a decode over that of the operations on the same tokens, as the
+        /// geometric mean over the texts, that the compiled decode stays below and the damaged one
+        /// goes above.
         private static let divergenceRatioLimit: Float = 1.5
 
         /// The decodes the suite compares.
         private enum Path: CaseIterable {
-            /// The step of the model without its compiled schedule: the baseline.
-            case general
+            /// The baseline: the step of the model in training mode, which takes no compiled
+            /// schedule, and MLX operations in place of the kernels that have no gradient (the
+            /// gated delta net and the hyper connections).
+            case operations
             /// The step a generation runs.
             case compiled
-            /// The compiled step over a context without ``omittedToken``.
+            /// The compiled step over a context without one token, ``omittedTokenFromEnd``.
             case damaged
         }
 
@@ -87,35 +95,38 @@ extension ModelLoadingSuite {
 
             /// The tokens before the first scored step.
             var context: ArraySlice<Int> { tokens.dropLast(scoredSteps) }
-            /// The tokens the scored steps read.
+            /// The tokens at the end, which the scored steps read but for the last.
             var scored: ArraySlice<Int> { tokens.suffix(scoredSteps) }
         }
 
-        @Test("The compiled decode is as near the float32 forward pass as the general path")
+        @Test("The compiled decode is as near the float32 forward pass as the operations")
         func compiledDecodeIsAccurate() async throws {
             let (texts, decodes) = try await Self.decodes()
             Memory.clearCache()
             let references = try await Self.referenceLogits(of: texts)
 
-            var means = [Path: Float]()
-            for path in Path.allCases {
-                let agreements = zip(decodes[path] ?? [], references).map {
-                    LogitAgreement(of: $0, reference: $1)
+            var logRatios = [Path: Float]()
+            for (index, text) in texts.enumerated() {
+                let divergences = decodes.mapValues { logits in
+                    LogitAgreement(of: logits[index], reference: references[index])
                 }
-                for (text, agreement) in zip(texts, agreements) {
+                for path in Path.allCases {
+                    let agreement = try #require(divergences[path])
                     print(
                         "QWEN4 ACCURACY: \(path), \(text.name), \(text.tokens.count) tokens: "
                             + "\(agreement)")
                 }
-                means[path] =
-                    agreements.map(\.meanDivergence).reduce(0, +) / Float(agreements.count)
+                let baseline = try #require(divergences[.operations]).meanDivergence
+                for (path, agreement) in divergences {
+                    logRatios[path, default: 0] += log(agreement.meanDivergence / baseline)
+                }
             }
-            let general = try #require(means[.general])
-            let compiled = try #require(means[.compiled]) / general
-            let damaged = try #require(means[.damaged]) / general
+            let ratios = logRatios.mapValues { exp($0 / Float(texts.count)) }
+            let compiled = try #require(ratios[.compiled])
+            let damaged = try #require(ratios[.damaged])
             print(
-                "QWEN4 ACCURACY: divergence over the general path: compiled \(compiled), "
-                    + "damaged \(damaged)")
+                "QWEN4 ACCURACY: divergence over the operations: compiled \(compiled), damaged "
+                    + "\(damaged)")
             #expect(compiled < Self.divergenceRatioLimit)
             #expect(
                 damaged > Self.divergenceRatioLimit, "the limit is too loose to see a missing token"
@@ -157,15 +168,22 @@ extension ModelLoadingSuite {
             return tokens
         }
 
-        /// The logits before each scored token of `text`: its context in one prefill, then one
-        /// token at a time through the cache.
+        /// The logits after each scored token of `text` but the last, one decode step each, over a
+        /// cache that one prefill filled with its context.
         private static func read(_ text: Text, along path: Path, model: Qwen4ExpModel) throws
             -> MLXArray
         {
+            model.train(path == .operations)
+            defer { model.train(false) }
             let cache = try model.newCache(parameters: nil)
-            func row(after tokens: [Int]) -> MLXArray {
+            func row(after token: Int) throws -> MLXArray {
                 let output = model.model.forward(
-                    batch(tokens), cache: cache, compiledDecode: path != .general)
+                    batch([token]), cache: cache, compiledDecode: true)
+                // Only the compiled schedule gives the mix. Without this check a step that falls back
+                // to the operations would score as well as they do.
+                #expect(
+                    (output.merged != nil) == (path != .operations),
+                    "\(text.name): a \(path) step took another path")
                 let merged = output.merged ?? model.model.hyperConnectionMixer.mixed(output.streams)
                 let row =
                     (model.lmHead.map { $0(merged) } ?? model.model.embedTokens.asLinear(merged))[
@@ -174,15 +192,14 @@ extension ModelLoadingSuite {
                 return row
             }
             var context = Array(text.context)
-            if path == .damaged { context.remove(at: omittedToken) }
-            var rows = [row(after: context)]
-            for token in text.scored.dropLast() { rows.append(row(after: [token])) }
-            let logits = stacked(rows)
+            if path == .damaged { context.remove(at: context.count - omittedTokenFromEnd) }
+            eval(model(batch(context), cache: cache))
+            let logits = stacked(try text.scored.dropLast().map(row(after:)))
             eval(logits)
             return logits
         }
 
-        /// The logits before each scored token of an uncached forward pass with float32 activations.
+        /// The logits after each scored token but the last, of an uncached forward pass with float32 activations.
         /// The quantized weights stay as they are; the scales, biases and norms that set the
         /// precision of the activations become float32, and TF32 is off while the pass runs.
         private static func referenceLogits(of texts: [Text]) async throws -> [MLXArray] {
@@ -199,7 +216,8 @@ extension ModelLoadingSuite {
             defer { try? MLXSetting.tf32.set(true) }
             return texts.map { text in
                 let last = text.tokens.count - 1
-                let logits = model(batch(text.tokens), cache: nil)[0, (last - scoredSteps) ..< last]
+                let logits = model(batch(text.tokens), cache: nil)[
+                    0, (last - scoredSteps + 1) ..< last]
                 precondition(logits.dtype == .float32, "the reference runs in float32")
                 eval(logits)
                 return logits

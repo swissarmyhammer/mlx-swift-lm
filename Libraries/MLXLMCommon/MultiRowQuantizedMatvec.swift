@@ -864,9 +864,7 @@ public enum MultiRowQuantizedMatvec {
     /// - Returns: True when ``quantizedMatmulRows(_:_:)`` runs the kernel.
     public static func canRun(_ x: MLXArray, _ layer: Linear) -> Bool {
         guard Device.defaultDevice().deviceType == .gpu,
-            type(of: layer) == QuantizedLinear.self,
-            let quantized = layer as? QuantizedLinear,
-            quantized.globalScale == nil,
+            let quantized = layer.stockQuantized,
             readsFormat(quantized),
             inputTypes.contains(x.dtype),
             x.ndim >= 1
@@ -959,5 +957,17 @@ public enum MultiRowQuantizedMatvec {
         return kernel(
             inputs, template: template, grid: grid, threadGroup: threadGroup,
             outputShapes: [[rows, outputs]], outputDTypes: [x.dtype])[0]
+    }
+}
+
+extension Linear {
+    /// This layer when it is a `QuantizedLinear` itself, not a subclass with a call of its own
+    /// (a LoRA adapter, say), and has no global scale: a kernel may read its weights and run in
+    /// place of its call.
+    package var stockQuantized: QuantizedLinear? {
+        guard type(of: self) == QuantizedLinear.self, let quantized = self as? QuantizedLinear,
+            quantized.globalScale == nil
+        else { return nil }
+        return quantized
     }
 }
