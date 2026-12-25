@@ -456,13 +456,17 @@ struct MistralLarge5Tests {
         }
     }
 
-    @Test("The router kernel picks the experts and the weights of the op router")
-    func routerKernelMatchesTheOps() throws {
+    @Test(
+        "The router kernel picks the experts and the weights of the op router",
+        arguments: [false, true])
+    func routerKernelMatchesTheOps(tied: Bool) throws {
         MLXRandom.seed(5)
         let experts = 512
         let k = 10
-        let logits = MLXRandom.normal([3, 2, experts]).asType(.bfloat16)
-        let bias = MLXRandom.normal([experts]) * 0.1
+        // Whole logits and no bias tie many experts: the lowest index then comes first.
+        let normal = MLXRandom.normal([3, 2, experts])
+        let logits = (tied ? round(normal) : normal).asType(.bfloat16)
+        let bias = tied ? MLXArray.zeros([experts]) : MLXRandom.normal([experts]) * 0.1
         let scale: Float = 3.16
         let (indices, weights) = MistralLarge5RouterKernel.run(
             logits: logits, bias: bias, k: k, normalizes: true, scale: MLXArray([scale]))

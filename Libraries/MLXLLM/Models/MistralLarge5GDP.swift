@@ -286,12 +286,10 @@ enum MistralLarge5GDPRecurrence {
         let keyDim = q.dim(3)
         let householderSteps = k.dim(3)
         let valueDim = v.dim(-1)
-        var inputs = [
-            contiguous(q), contiguous(k), contiguous(v),
-            contiguous(g.asType(.float32)), contiguous(beta.asType(.float32)),
-            contiguous(state),
-        ]
-        if let mask { inputs.append(contiguous(mask.asType(.bool))) }
+        // The kernel copies an input that is not row contiguous. `contiguous` would also copy
+        // the queries, keys and values of one token, which are contiguous slices of one array.
+        var inputs = [q, k, v, g.asType(.float32), beta.asType(.float32), state]
+        if let mask { inputs.append(mask.asType(.bool)) }
         let kernel = kernels[Variant(hasMask: mask != nil, keepsAllStates: keepsAllStates)]!
         let stateShape =
             keepsAllStates

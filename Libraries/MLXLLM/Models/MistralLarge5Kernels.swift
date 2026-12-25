@@ -195,7 +195,11 @@ enum MistralLarge5StreamKernel {
                 template: template, grid: (rows * threads, 1, 1), threadGroup: (threads, 1, 1),
                 outputShapes: outputShapes, outputDTypes: outputDTypes)
         }
-        return (outputs[0], (0 ..< reads.count).map { outputs[1][$0] })
+        // An integer index gathers, a GPU pass for each read. A slice is a view.
+        return (
+            outputs[0],
+            (0 ..< reads.count).map { outputs[1][$0 ..< ($0 + 1)].squeezed(axis: 0) }
+        )
     }
 }
 
@@ -204,8 +208,8 @@ enum MistralLarge5StreamKernel {
 ///
 /// As MLX operations, the router after the gate projection is approximately six small
 /// dispatches (scores and keys, the partition, a slice, a gather, the normalization). The
-/// kernel is one SIMD group for each row: each lane keeps `EXPERTS / 32` keys, and each of the
-/// `K` rounds takes the largest key with a SIMD reduction.
+/// kernel is one threadgroup for each row, with one thread for each expert: a thread counts the
+/// experts before its own, and writes its expert when that rank is one of the first `K`.
 ///
 /// The kernel computes the sigmoid as MLX does. It gives the experts in the order of their
 /// keys, highest first, and the lowest index on a tie. `argPartition` gives the same set in
@@ -213,63 +217,41 @@ enum MistralLarge5StreamKernel {
 enum MistralLarge5RouterKernel {
     private static let simdWidth = 32
 
+    /// The most threads of a threadgroup.
+    private static let mostThreads = 1024
+
     private static let source = """
             const uint row = threadgroup_position_in_grid.x;
+            const uint expert = thread_position_in_threadgroup.x;
             const uint lane = thread_index_in_simdgroup;
-            constexpr uint PER_LANE = EXPERTS / \(simdWidth);
+            threadgroup float keys[EXPERTS];
+            threadgroup float chosen[TOP_K];
 
-            float score[PER_LANE];
-            float key[PER_LANE];
-            for (uint n = 0; n < PER_LANE; n++) {
-                const uint e = lane + n * \(simdWidth);
-                float x = float(logits[row * EXPERTS + e]);
-                float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
-                score[n] = (x < 0.0f) ? y : 1.0f - y;
-                key[n] = score[n] + bias[e];
+            const float x = float(logits[row * EXPERTS + expert]);
+            const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
+            const float score = (x < 0.0f) ? y : 1.0f - y;
+            const float key = score + bias[expert];
+            keys[expert] = key;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            uint rank = 0;
+            for (uint e = 0; e < EXPERTS && rank < TOP_K; e++) {
+                rank += uint(keys[e] > key || (keys[e] == key && e < expert));
             }
-
-            float chosen_score = 0.0f;
-            uint chosen_index = 0;
-            for (uint k = 0; k < TOP_K; k++) {
-                float best = -INFINITY;
-                uint best_index = 0xFFFFFFFF;
-                for (uint n = 0; n < PER_LANE; n++) {
-                    const uint e = lane + n * \(simdWidth);
-                    if (key[n] > best || (key[n] == best && e < best_index)) {
-                        best = key[n];
-                        best_index = e;
-                    }
-                }
-                const float top = simd_max(best);
-                const uint top_index = simd_min(best == top ? best_index : 0xFFFFFFFF);
-                if (best_index == top_index) {
-                    const uint n = top_index / \(simdWidth);
-                    for (uint m = 0; m < PER_LANE; m++) {
-                        if (m == n) {
-                            key[m] = -INFINITY;
-                        }
-                    }
-                }
-                const uint owner = top_index % \(simdWidth);
-                float owner_score = 0.0f;
-                for (uint m = 0; m < PER_LANE; m++) {
-                    if (m == top_index / \(simdWidth)) {
-                        owner_score = score[m];
-                    }
-                }
-                owner_score = simd_shuffle(owner_score, owner);
-                if (lane == k) {
-                    chosen_score = owner_score;
-                    chosen_index = top_index;
-                }
+            if (rank < TOP_K) {
+                indices[row * TOP_K + rank] = expert;
+                chosen[rank] = score;
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            float total = simd_sum(lane < TOP_K ? chosen_score : 0.0f);
-            if (lane < TOP_K) {
-                indices[row * TOP_K + lane] = chosen_index;
-                weights[row * TOP_K + lane] =
-                    NORMALIZE ? chosen_score / metal::max(total, 1e-20f) * scale[0]
-                              : chosen_score * scale[0];
+            if (simdgroup_index_in_threadgroup == 0) {
+                const float chosen_score = lane < TOP_K ? chosen[lane] : 0.0f;
+                const float total = simd_sum(chosen_score);
+                if (lane < TOP_K) {
+                    weights[row * TOP_K + lane] =
+                        NORMALIZE ? chosen_score / metal::max(total, 1e-20f) * scale[0]
+                                  : chosen_score * scale[0];
+                }
             }
         """
 
@@ -278,10 +260,10 @@ enum MistralLarge5RouterKernel {
         outputNames: ["indices", "weights"], source: source)
 
     /// Tells if the kernel can pick `k` of `experts`: on a GPU stream, with the experts in
-    /// whole SIMD widths and at most one pick for each lane.
+    /// whole SIMD widths of one threadgroup and at most one pick for each lane.
     static func canRun(experts: Int, k: Int) -> Bool {
         Device.defaultDevice().deviceType == .gpu && experts % simdWidth == 0
-            && k <= simdWidth && k >= 1
+            && experts <= mostThreads && k <= simdWidth && k >= 1
     }
 
     /// The experts and their weights for each row of `logits`.
@@ -304,7 +286,7 @@ enum MistralLarge5RouterKernel {
             template: [
                 ("EXPERTS", experts), ("TOP_K", k), ("NORMALIZE", normalizes),
             ],
-            grid: (rows * simdWidth, 1, 1), threadGroup: (simdWidth, 1, 1),
+            grid: (rows * experts, 1, 1), threadGroup: (experts, 1, 1),
             outputShapes: [shape, shape], outputDTypes: [.uint32, .float32])
         return (outputs[0], outputs[1])
     }
