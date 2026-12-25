@@ -10,7 +10,7 @@ extension SpeculativeDecodingTelemetry {
 
     /// The acceptance of each draft depth: element `k` is
     /// ``acceptanceRate(atDepth:)`` of depth `k + 1`.
-    var depthAcceptanceRates: [Double] {
+    public var depthAcceptanceRates: [Double] {
         draftedRoundCountsByDepth.indices.compactMap { acceptanceRate(atDepth: $0 + 1) }
     }
 }

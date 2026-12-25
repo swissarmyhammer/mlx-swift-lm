@@ -36,7 +36,7 @@ extension ModelLoadingSuite {
             let (target, drafter) = try await NemoChonkWorkload.loadWithDrafter()
             try await Self.bench.measureGeneration(
                 "MTP block \(blockSize) \(workload.name)",
-                prompt: workload.promptTokens(target.tokenizer)
+                prompt: workload.promptTokens(target.tokenizer), drafts: true
             ) { input, parameters in
                 try generateTokens(
                     input: input, parameters: parameters, context: target,
