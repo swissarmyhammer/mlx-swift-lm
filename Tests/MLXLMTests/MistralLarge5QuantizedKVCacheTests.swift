@@ -26,8 +26,10 @@ struct MistralLarge5QuantizedKVCacheTests {
         .replacingOccurrences(of: "\"index_head_dim\": 16", with: "\"index_head_dim\": 32")
         .replacingOccurrences(of: "\"head_dim\": 16,", with: "\"head_dim\": 32,")
 
-    static func model() throws -> MistralLarge5Model {
-        try MistralLarge5TinyFixture.model(json: json)
+    static func model(
+        precision: MistralLarge5TinyFixture.Precision = .float32
+    ) throws -> MistralLarge5Model {
+        try MistralLarge5TinyFixture.model(json: json, precision: precision)
     }
 
     /// The largest logit gap of an 8-bit cache from the float cache on the tiny model.
@@ -67,9 +69,13 @@ struct MistralLarge5QuantizedKVCacheTests {
         #expect(cache[0] is MambaCache && cache[1] is MambaCache && cache[3] is MambaCache)
     }
 
-    @Test("Dense, sparse, chunked and one-token steps over an 8-bit cache track the float cache")
-    func quantizedCacheTracksTheFloatCache() throws {
-        let model = try Self.model()
+    @Test(
+        "Dense, sparse, chunked and one-token steps over an 8-bit cache track the float cache",
+        arguments: MistralLarge5TinyFixture.Precision.allCases)
+    func quantizedCacheTracksTheFloatCache(
+        precision: MistralLarge5TinyFixture.Precision
+    ) throws {
+        let model = try Self.model(precision: precision)
         let floatCache = try model.newCache(parameters: nil)
         var quantizedCache = try model.newCache(parameters: Self.quantizedParameters)
         let promptTokens = MLXArray(Self.prompt)[.newAxis]
@@ -85,16 +91,20 @@ struct MistralLarge5QuantizedKVCacheTests {
             let got = model(tokens, cache: quantizedCache)
             #expect(got.shape == expected.shape, "step \(index)")
             #expect(
-                Self.maxDifference(got, expected) < Self.quantizedTolerance, "step \(index)")
+                Self.maxDifference(got, expected)
+                    < precision.tolerance(Self.quantizedTolerance, for: expected),
+                "step \(index)")
         }
         #expect(quantizedCache.map(\.offset) == floatCache.map(\.offset))
     }
 
     @Test(
-        "A verify over an 8-bit cache rewound by each count of rejected drafts holds the kept tokens"
-    )
-    func rewoundVerifyOverAQuantizedCache() throws {
-        let model = try Self.model()
+        "A verify over an 8-bit cache rewound by each count of rejected drafts holds the kept tokens",
+        arguments: MistralLarge5TinyFixture.Precision.allCases)
+    func rewoundVerifyOverAQuantizedCache(
+        precision: MistralLarge5TinyFixture.Precision
+    ) throws {
+        let model = try Self.model(precision: precision)
         let prompt: [Int32] = [1, 7, 3, 9, 2, 11]
         let verify: [Int32] = [4, 8, 6, 10]
 
@@ -118,9 +128,10 @@ struct MistralLarge5QuantizedKVCacheTests {
             let kept = try verifiedCache(verify.dropLast(rollback))
             #expect(rewound.map(\.offset) == kept.map(\.offset), "rollback \(rollback)")
             let next = MLXArray([Int32(12)])[.newAxis]
+            let expected = model(next, cache: kept)
             #expect(
-                Self.maxDifference(model(next, cache: rewound), model(next, cache: kept)) < 1e-4,
-                "rollback \(rollback)")
+                Self.maxDifference(model(next, cache: rewound), expected)
+                    < precision.tolerance(1e-4, for: expected), "rollback \(rollback)")
         }
     }
 

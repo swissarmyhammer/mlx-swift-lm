@@ -5,6 +5,7 @@
 
 import Foundation
 import MLX
+import MLXLMCommon
 
 /// The gated DeltaProduct recurrence of a Mistral Large 5 linear-attention layer.
 ///
@@ -33,7 +34,7 @@ enum MistralLarge5GDPRecurrence {
     /// - Returns: The outputs, `[B, T, H, Dv]` in the dtype of `q`, and the state.
     static func callAsFunction(
         q: MLXArray, k: MLXArray, v: MLXArray, g: MLXArray, beta: MLXArray,
-        state: MLXArray?, mask: MLXArray?, keepsAllStates: Bool, useKernel: Bool = true
+        state: MLXArray?, mask: MLXArray?, keepsAllStates: Bool, useKernel: Bool
     ) -> (MLXArray, MLXArray) {
         let state = state ?? zeroState(q: q, v: v)
         if useKernel, canRun(keyDim: q.dim(3), valueDim: v.dim(-1)) {
@@ -93,6 +94,7 @@ enum MistralLarge5GDPRecurrence {
     // MARK: - Metal kernel
 
     /// The body of the kernel: 8 lanes per value row, thus 4 rows per simdgroup of 32 lanes.
+    /// The 8 lanes read a key in chunks of 32 numbers, 4 side by side for each lane.
     /// One threadgroup takes the value rows of one head: grid `(32 * Dv / 4, 1, B * H)`,
     /// threadgroup `(32 * Dv / 4, 1, 1)`. The state is `[B, H, Dv, Dk]`.
     private static let source = """
@@ -254,10 +256,10 @@ enum MistralLarge5GDPRecurrence {
                 if (simdgroup_index_in_threadgroup == 0) {
                     const device T_IO* gate =
                         qkv_gate + (b * T + t) * GATE_ROW + GATE_ROW - HV * DV + h * DV;
-                    float gated[DV / 32];
+                    float gated[DV / SIMD_WIDTH];
                     float squares = 0.0f;
-                    for (uint n = 0; n < DV / 32; n++) {
-                        const uint i = lane + 32 * n;
+                    for (uint n = 0; n < DV / SIMD_WIDTH; n++) {
+                        const uint i = lane + SIMD_WIDTH * n;
                         const float x = float(gate[i]);
                         const float e = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
                         const float silu = x * (x < 0.0f ? e : 1.0f - e);
@@ -266,8 +268,8 @@ enum MistralLarge5GDPRecurrence {
                     }
                     squares = simd_sum(squares);
                     const float inv = metal::precise::rsqrt(squares / DV + norm_eps[0]);
-                    for (uint n = 0; n < DV / 32; n++) {
-                        const uint i = lane + 32 * n;
+                    for (uint n = 0; n < DV / SIMD_WIDTH; n++) {
+                        const uint i = lane + SIMD_WIDTH * n;
                         y[bth * DV + i] =
                             T_IO(float(gated[n] * inv) * float(norm_weight[h * DV + i]));
                     }
@@ -301,7 +303,8 @@ enum MistralLarge5GDPRecurrence {
                 name: name,
                 inputNames: ["q", "k", "v", "g", "beta", "state_in"] + (hasMask ? ["mask"] : [])
                     + (normalizes ? ["qkv_gate", "norm_weight", "norm_eps"] : []),
-                outputNames: ["y", "state_out"], source: body)
+                outputNames: ["y", "state_out"], source: body,
+                header: metalSimdWidthDeclaration)
         }
     }
 
@@ -326,11 +329,12 @@ enum MistralLarge5GDPRecurrence {
     /// Tells if ``normalized(q:k:v:g:beta:state:qkvGate:normWeight:normEps:keepsAllStates:)``
     /// takes keys of `keyDim` and values of `valueDim`.
     static func canNormalize(keyDim: Int, valueDim: Int) -> Bool {
-        canRun(keyDim: keyDim, valueDim: valueDim) && valueDim % 32 == 0
+        canRun(keyDim: keyDim, valueDim: valueDim) && valueDim % metalSimdWidth == 0
     }
 
-    /// The recurrence without a padding mask, with the gated RMSNorm of its output in the same
-    /// pass: `y * silu(gate)` in float32, divided by its RMS over each head, times `normWeight`.
+    /// The recurrence without a padding mask in evaluation mode, with the gated RMSNorm of its
+    /// output in the same pass: `y * silu(gate)` in float32, divided by its RMS over each head,
+    /// times `normWeight`.
     ///
     /// - Parameters:
     ///   - q, k, v, g, beta, state, keepsAllStates: See ``callAsFunction(q:k:v:g:beta:state:mask:keepsAllStates:useKernel:)``.
@@ -364,7 +368,7 @@ enum MistralLarge5GDPRecurrence {
         let heads = q.dim(2)
         let keyDim = q.dim(3)
         let valueDim = v.dim(-1)
-        let threads = 32 * valueDim / 4
+        let threads = metalSimdWidth * valueDim / 4
         // The kernel copies an input that is not row contiguous. `contiguous` would also copy
         // the queries, keys and values of one token, which are contiguous slices of one array.
         let outputs = kernels[variant]!(

@@ -40,21 +40,56 @@ enum MistralLarge5TinyFixture {
         }
         """
 
+    /// The number types of the tiny model.
+    enum Precision: CaseIterable {
+        /// float32, which the GDP kernels do not take: the recurrence and its norm are two steps.
+        case float32
+        /// bfloat16 with a value head of 64, as in the checkpoint: the GDP layers run their
+        /// kernels, with the norm in the pass of the recurrence.
+        case bfloat16
+
+        /// `json` with the value head of this precision.
+        func json(_ json: String) -> String {
+            guard self == .bfloat16 else { return json }
+            return json.replacingOccurrences(
+                of: "\"linear_value_head_dim\": 16", with: "\"linear_value_head_dim\": 64")
+        }
+
+        /// The largest gap from `expected`: the gap of the float32 model, and for bfloat16 the
+        /// rounding on top of it, two places of the largest value.
+        func tolerance(_ float32: Float, for expected: MLXArray) -> Float {
+            guard self == .bfloat16 else { return float32 }
+            return float32 + abs(expected.asType(.float32)).max().item(Float.self) / 64
+        }
+    }
+
     static func configuration(json: String = json) throws -> MistralLarge5Configuration {
         try JSONDecoder().decode(MistralLarge5Configuration.self, from: Data(json.utf8))
     }
 
     /// A model with seeded random weights; the router biases and the wide-residual logits are
     /// random too, so that no stream weight is the 0.5 of a zero logit.
-    static func model(json: String = json) throws -> MistralLarge5Model {
+    static func model(
+        json: String = json, precision: Precision = .float32
+    ) throws -> MistralLarge5Model {
         OwnRandomState.seed(7)
-        let model = MistralLarge5Model(try configuration(json: json))
+        let model = MistralLarge5Model(try configuration(json: precision.json(json)))
         var updates: [(String, MLXArray)] = []
         for (key, value) in model.parameters().flattened()
         where key.hasSuffix("_logit") || key.hasSuffix("router_biases") {
             updates.append((key, MLXRandom.normal(value.shape) * 0.5))
         }
         model.update(parameters: ModuleParameters.unflattened(updates))
+        if precision == .bfloat16 {
+            model.update(parameters: model.mapParameters { $0.asType(.bfloat16) })
+            for case let gdp as MistralLarge5GDPAttention in model.model.layers.map(\.selfAttn) {
+                #expect(
+                    MistralLarge5GDPKernel.canRun(dtype: .bfloat16, convWeight: gdp.conv1d.weight))
+                #expect(
+                    MistralLarge5GDPRecurrence.canNormalize(
+                        keyDim: gdp.keyHeadDim, valueDim: gdp.valueHeadDim))
+            }
+        }
         // A loaded model is in this mode. In training mode the model takes the ops, not the kernels.
         model.train(false)
         eval(model)
@@ -111,7 +146,7 @@ struct MistralLarge5Tests {
         for keepsAll in [false, true] {
             let (y, s) = MistralLarge5GDPRecurrence.callAsFunction(
                 q: q, k: k, v: v, g: g, beta: beta, state: state, mask: mask,
-                keepsAllStates: keepsAll)
+                keepsAllStates: keepsAll, useKernel: true)
             let (yRef, sRef) = MistralLarge5GDPRecurrence.reference(
                 q: q, k: k, v: v, g: g, beta: beta, state: state, mask: mask,
                 keepsAllStates: keepsAll)
@@ -281,8 +316,7 @@ struct MistralLarge5Tests {
 
     @Test("A model in training mode has a gradient, in the dtype that the kernels take")
     func trainingModeHasAGradient() throws {
-        let model = try MistralLarge5TinyFixture.model()
-        model.update(parameters: model.mapParameters { $0.asType(.bfloat16) })
+        let model = try MistralLarge5TinyFixture.model(precision: .bfloat16)
         model.train(true)
         let tokens = MLXArray([Int32(1), 7, 3, 9, 2, 11])[.newAxis]
         // An MLX array function with no gradient stops the process, thus a kernel on this path
@@ -300,10 +334,8 @@ struct MistralLarge5Tests {
 
     @Test("The GDP kernels give the output and the states of the op path, in bfloat16")
     func gdpKernelsMatchTheOps() throws {
-        let json = MistralLarge5TinyFixture.json.replacingOccurrences(
-            of: "\"linear_value_head_dim\": 16", with: "\"linear_value_head_dim\": 64")
-        let configuration = try JSONDecoder().decode(
-            MistralLarge5Configuration.self, from: Data(json.utf8))
+        let configuration = try MistralLarge5TinyFixture.configuration(
+            json: MistralLarge5TinyFixture.Precision.bfloat16.json(MistralLarge5TinyFixture.json))
         OwnRandomState.seed(23)
         let layer = MistralLarge5GDPAttention(configuration.textConfig)
         var updates: [(String, MLXArray)] = []
@@ -548,9 +580,43 @@ struct MistralLarge5Tests {
         #expect(maxDifference(weights, expectedWeights) < 1e-6)
     }
 
-    @Test("A prefill and a token-by-token decode give the same logits, over the sparse path")
-    func prefillMatchesDecode() throws {
-        let model = try MistralLarge5TinyFixture.model()
+    @Test(
+        "NaN router logits give experts that exist, and leave the other rows as they are",
+        arguments: [512, 64])
+    func routerKernelKeepsNaNInRange(experts: Int) throws {
+        OwnRandomState.seed(5)
+        let k = 10
+        let nan = MLXArray(Float.nan)
+        let finite = MLXRandom.normal([1, experts])
+        let positions = MLXArray(0 ..< experts)[.newAxis]
+        let logits = concatenated([
+            finite,
+            broadcast(nan, to: [1, experts]),  // each logit
+            MLX.where(positions .< 32, nan, finite),  // each logit of one SIMD group
+            MLX.where(positions % 3 .== 0, nan, finite),  // some logits of each SIMD group
+            MLX.where(positions .>= 4, nan, finite),  // fewer finite logits than chosen experts
+        ]).asType(.bfloat16)
+        let bias = MLXRandom.normal([experts]) * 0.1
+        let (indices, weights) = MistralLarge5RouterKernel.run(
+            logits: logits, bias: bias, k: k, normalizes: true, scale: MLXArray([Float(3.16)]))
+        eval(indices, weights)
+
+        for row in 0 ..< logits.dim(0) {
+            let chosen = indices[row].asArray(UInt32.self)
+            #expect(chosen.allSatisfy { $0 < experts }, "row \(row)")
+            #expect(Set(chosen).count == k, "row \(row)")
+        }
+        // The finite logits come first, as in a row without NaN.
+        #expect(Set(indices[4].asArray(UInt32.self).prefix(4)) == [0, 1, 2, 3])
+        #expect(weights[0].asArray(Float.self).allSatisfy { $0.isFinite })
+        #expect(weights[3].asArray(Float.self).allSatisfy { $0.isFinite })
+    }
+
+    @Test(
+        "A prefill and a token-by-token decode give the same logits, over the sparse path",
+        arguments: MistralLarge5TinyFixture.Precision.allCases)
+    func prefillMatchesDecode(precision: MistralLarge5TinyFixture.Precision) throws {
+        let model = try MistralLarge5TinyFixture.model(precision: precision)
         let tokens: [Int32] = [1, 7, 3, 9, 2, 11, 5, 13, 4, 8]
         let full = model(MLXArray(tokens)[.newAxis], cache: try model.newCache(parameters: nil))
 
@@ -566,12 +632,14 @@ struct MistralLarge5Tests {
         }
         let incremental = concatenated(stepped, axis: 1)
         #expect(full.shape == [1, tokens.count, 64])
-        #expect(maxDifference(full, incremental) < 1e-3)
+        #expect(maxDifference(full, incremental) < precision.tolerance(1e-3, for: full))
     }
 
-    @Test("A verify rewound by each count of rejected drafts holds the cache of the kept tokens")
-    func rewoundVerifyMatchesKeptTokens() throws {
-        let model = try MistralLarge5TinyFixture.model()
+    @Test(
+        "A verify rewound by each count of rejected drafts holds the cache of the kept tokens",
+        arguments: MistralLarge5TinyFixture.Precision.allCases)
+    func rewoundVerifyMatchesKeptTokens(precision: MistralLarge5TinyFixture.Precision) throws {
+        let model = try MistralLarge5TinyFixture.model(precision: precision)
         let prompt: [Int32] = [1, 7, 3, 9, 2, 11]
         let verify: [Int32] = [4, 8, 6, 10]
 
@@ -598,13 +666,17 @@ struct MistralLarge5Tests {
             for (layer, (got, expected)) in zip(rewound, kept).enumerated() {
                 try #require(got.state.count == expected.state.count, "layer \(layer)")
                 for (a, b) in zip(got.state, expected.state) {
-                    #expect(maxDifference(a, b) < 1e-5, "rollback \(rollback) layer \(layer)")
+                    #expect(
+                        maxDifference(a, b) < precision.tolerance(1e-5, for: b),
+                        "rollback \(rollback) layer \(layer)")
                 }
             }
             // The next token after the rewind gives the logits of the run of the kept tokens.
             let next = MLXArray([Int32(12)])[.newAxis]
+            let expected = model(next, cache: kept)
             #expect(
-                maxDifference(model(next, cache: rewound), model(next, cache: kept)) < 1e-4)
+                maxDifference(model(next, cache: rewound), expected)
+                    < precision.tolerance(1e-4, for: expected))
         }
     }
 

@@ -30,9 +30,6 @@ enum MistralLarge5StreamKernel {
     /// The number of threads of the threadgroup of one row.
     static let threads = 1024
 
-    /// The width of one SIMD group.
-    private static let simdWidth = 32
-
     /// The kernel source for a write of the sum of `addends` updates, or for reads only when
     /// `addends` is 0. The sum rounds to the dtype of the updates, as an MLX add does.
     private static func source(addends: Int) -> String {
@@ -61,7 +58,7 @@ enum MistralLarge5StreamKernel {
                 const uint tid = thread_position_in_threadgroup.x;
                 const uint lane = thread_index_in_simdgroup;
                 const uint group = simdgroup_index_in_threadgroup;
-                threadgroup float partial[\(simdWidth)];
+                threadgroup float partial[SIMD_WIDTH];
                 threadgroup float inverse_rms;
 
                 float s[STREAMS][PER_THREAD];
@@ -94,7 +91,7 @@ enum MistralLarge5StreamKernel {
                     }
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                     if (group == 0) {
-                        float total = lane < THREADS / \(simdWidth) ? partial[lane] : 0.0f;
+                        float total = lane < THREADS / SIMD_WIDTH ? partial[lane] : 0.0f;
                         total = simd_sum(total);
                         if (lane == 0) {
                             inverse_rms = metal::precise::rsqrt(total / HIDDEN + eps[0]);
@@ -120,13 +117,15 @@ enum MistralLarge5StreamKernel {
             name: "mistral_large5_stream_write\(addends)_read",
             inputNames: ["streams"] + (0 ..< addends).map { "update\($0)" }
                 + ["retention", "write_weight", "read_factor", "norm_weight", "eps"],
-            outputNames: ["streams_out", "reads"], source: source(addends: addends))
+            outputNames: ["streams_out", "reads"], source: source(addends: addends),
+            header: metalSimdWidthDeclaration)
     }
 
     private static let readKernel = MLXFast.metalKernel(
         name: "mistral_large5_stream_read",
         inputNames: ["streams", "read_factor", "norm_weight", "eps"],
-        outputNames: ["streams_out", "reads"], source: source(addends: 0))
+        outputNames: ["streams_out", "reads"], source: source(addends: 0),
+        header: metalSimdWidthDeclaration)
 
     /// The precomputed factors of one write.
     struct Write {
@@ -225,32 +224,34 @@ enum MistralLarge5StreamKernel {
 /// keys, highest first, and the lowest index on a tie. `argPartition` gives the same set in
 /// another order, thus the weighted sum of the expert outputs adds them in another order.
 enum MistralLarge5RouterKernel {
-    private static let simdWidth = 32
-
     /// The most threads of a threadgroup, thus at most 32 lists for the 32 lanes of the merge.
     private static let mostThreads = 1024
 
-    private static let header = """
-        inline float router_score(float x) {
-            const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
-            return x < 0.0f ? y : 1.0f - y;
-        }
+    private static let header =
+        metalSimdWidthDeclaration + """
+            inline float router_score(float x) {
+                const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
+                return x < 0.0f ? y : 1.0f - y;
+            }
 
-        """
+            """
 
     private static let source = """
             const uint row = threadgroup_position_in_grid.x;
             const uint group = simdgroup_index_in_threadgroup;
             const uint lane = thread_index_in_simdgroup;
-            const uint lists = EXPERTS / 32;
-            const uint expert = group * 32 + lane;
+            const uint lists = EXPERTS / SIMD_WIDTH;
+            const uint expert = group * SIMD_WIDTH + lane;
             const device T* x = logits + row * EXPERTS;
-            threadgroup float keys[EXPERTS / 32 * TOP_K];
-            threadgroup uint experts[EXPERTS / 32 * TOP_K];
+            threadgroup float keys[EXPERTS / SIMD_WIDTH * TOP_K];
+            threadgroup uint experts[EXPERTS / SIMD_WIDTH * TOP_K];
 
-            const float key = router_score(float(x[expert])) + bias[expert];
+            // A NaN compares false with each key. As the lowest key it has a rank of its own,
+            // thus each slot of the lists is written and each chosen expert exists.
+            const float sum = router_score(float(x[expert])) + bias[expert];
+            const float key = isnan(sum) ? -INFINITY : sum;
             uint rank = 0;
-            for (uint i = 0; i < 32; i++) {
+            for (uint i = 0; i < SIMD_WIDTH; i++) {
                 const float other = simd_shuffle(key, ushort(i));
                 rank += uint(other > key || (other == key && i < lane));
             }
@@ -268,7 +269,7 @@ enum MistralLarge5RouterKernel {
                     const uint slot = lane * TOP_K + taken;
                     const float head = has_list ? keys[slot] : -INFINITY;
                     const float best = simd_max(head);
-                    const bool wins = lane == simd_min(has_list && head == best ? lane : 32u);
+                    const bool wins = lane == simd_min(has_list && head == best ? lane : uint(SIMD_WIDTH));
                     const uint winner = simd_max(wins ? experts[slot] : 0u);
                     chosen = lane == k ? winner : chosen;
                     taken += uint(wins);
@@ -291,8 +292,8 @@ enum MistralLarge5RouterKernel {
     /// Tells if the kernel can pick `k` of `experts`: on a GPU stream, with the experts in
     /// whole SIMD widths of one threadgroup and at most one pick for each lane.
     static func canRun(experts: Int, k: Int) -> Bool {
-        Device.defaultDevice().deviceType == .gpu && experts % simdWidth == 0
-            && experts <= mostThreads && k <= simdWidth && k >= 1
+        Device.defaultDevice().deviceType == .gpu && experts % metalSimdWidth == 0
+            && experts <= mostThreads && k <= metalSimdWidth && k >= 1
     }
 
     /// The experts and their weights for each row of `logits`.
@@ -324,15 +325,16 @@ enum MistralLarge5RouterKernel {
 
 /// The Metal function `clamped_relu2(x, c)`: the tanh-clamped squared ReLU `relu(c tanh(x / c))^2`.
 /// It rounds the clamp and the square to the dtype of `x`, as the op path does.
-private let clampedReLU2Header = """
-    template <typename T>
-    inline T clamped_relu2(T x, float c) {
-        const T clamped = T(c * metal::precise::tanh(float(x) / c));
-        const T relu = clamped > T(0) ? clamped : T(0);
-        return relu * relu;
-    }
+private let clampedReLU2Header =
+    metalSimdWidthDeclaration + """
+        template <typename T>
+        inline T clamped_relu2(T x, float c) {
+            const T clamped = T(c * metal::precise::tanh(float(x) / c));
+            const T relu = clamped > T(0) ? clamped : T(0);
+            return relu * relu;
+        }
 
-    """
+        """
 
 /// The Metal kernels for the product of one row and a projection: an affine 8-bit projection
 /// with groups of 64, with the clamped squared ReLU of the product when a layer has one, or a
@@ -348,7 +350,6 @@ private let clampedReLU2Header = """
 ///   which fill only 32 threadgroups. A projection of 3072 or more output rows takes the same
 ///   time with both.
 enum MistralLarge5MatvecKernel {
-    private static let simdWidth = 32
     /// The SIMD groups, thus the output rows, of one threadgroup.
     private static let rowsPerThreadgroup = 2
     /// The values that one lane reads side by side.
@@ -359,14 +360,14 @@ enum MistralLarge5MatvecKernel {
     private static func source(output: String) -> String {
         """
             const uint lane = thread_index_in_simdgroup;
-            const uint row = thread_position_in_grid.x / \(simdWidth);
+            const uint row = thread_position_in_grid.x / SIMD_WIDTH;
             const uint first = lane * \(valuesPerLane);
             const device uchar* w = (const device uchar*)weight + size_t(row) * INPUTS + first;
             const device T* scale = scales + size_t(row) * (INPUTS / \(groupSize))
                 + first / \(groupSize);
             const device T* bias = biases + size_t(row) * (INPUTS / \(groupSize))
                 + first / \(groupSize);
-            const uint block = \(simdWidth * valuesPerLane);
+            const uint block = SIMD_WIDTH * \(valuesPerLane);
 
             float total = 0.0f;
             for (uint start = first; start < INPUTS; start += block) {
@@ -393,16 +394,16 @@ enum MistralLarge5MatvecKernel {
     /// the lanes are added as a tree, as in the MLX kernel.
     private static let denseSource = """
             const uint lane = thread_index_in_simdgroup;
-            const uint row = thread_position_in_grid.x / 32;
+            const uint row = thread_position_in_grid.x / SIMD_WIDTH;
             const device T* w = weight + size_t(row) * INPUTS;
 
             float total = 0.0f;
-            for (uint start = lane * 4; start < INPUTS; start += 128) {
+            for (uint start = lane * 4; start < INPUTS; start += SIMD_WIDTH * 4) {
                 for (uint i = 0; i < 4; i++) {
                     total += w[start + i] * float(x[start + i]);
                 }
             }
-            for (ushort distance = 16; distance >= 1; distance >>= 1) {
+            for (ushort distance = SIMD_WIDTH / 2; distance >= 1; distance >>= 1) {
                 total += simd_shuffle_down(total, distance);
             }
             if (lane == 0) {
@@ -412,13 +413,14 @@ enum MistralLarge5MatvecKernel {
 
     private static let denseKernel = MLXFast.metalKernel(
         name: "mistral_large5_matvec_dense", inputNames: ["x", "weight"], outputNames: ["out"],
-        source: denseSource)
+        source: denseSource, header: metalSimdWidthDeclaration)
 
     private static let inputNames = ["x", "weight", "scales", "biases"]
 
     private static let productKernel = MLXFast.metalKernel(
         name: "mistral_large5_matvec", inputNames: inputNames, outputNames: ["out"],
-        source: source(output: "T(total)"))
+        source: source(output: "T(total)"),
+        header: metalSimdWidthDeclaration)
 
     private static let activatedKernel = MLXFast.metalKernel(
         name: "mistral_large5_matvec_activated", inputNames: inputNames + ["clamp_scale"],
@@ -440,7 +442,7 @@ enum MistralLarge5MatvecKernel {
                 outputs: layer.weight.dim(0))
         }
         guard type(of: layer) == Linear.self, !layer.training, layer.bias == nil,
-            x.dim(-1) % 128 == 0,
+            x.dim(-1) % (metalSimdWidth * 4) == 0,
             canRun(x, outputs: layer.weight.dim(0)), layer.weight.dtype == x.dtype
         else { return nil }
         return run(denseKernel, [x, layer.weight], outputs: layer.weight.dim(0))
@@ -463,11 +465,10 @@ enum MistralLarge5MatvecKernel {
 
     /// `layer` when it is a plain affine projection that the kernels take for `x`.
     private static func affine(_ layer: Linear, for x: MLXArray) -> QuantizedLinear? {
-        guard type(of: layer) == QuantizedLinear.self, !layer.training,
-            let layer = layer as? QuantizedLinear,
+        guard !layer.training, let layer = layer.stockQuantized,
             layer.mode == .affine, layer.bits == 8, layer.groupSize == groupSize,
             layer.bias == nil, layer.scales.dtype == x.dtype, layer.biases?.dtype == x.dtype,
-            x.dim(-1) % (simdWidth * valuesPerLane) == 0,
+            x.dim(-1) % (metalSimdWidth * valuesPerLane) == 0,
             canRun(x, outputs: layer.weight.dim(0))
         else { return nil }
         return layer
@@ -485,8 +486,8 @@ enum MistralLarge5MatvecKernel {
         let x = inputs[0]
         return kernel(
             inputs, template: [("T", x.dtype), ("INPUTS", x.dim(-1))],
-            grid: (outputs * simdWidth, 1, 1),
-            threadGroup: (rowsPerThreadgroup * simdWidth, 1, 1),
+            grid: (outputs * metalSimdWidth, 1, 1),
+            threadGroup: (rowsPerThreadgroup * metalSimdWidth, 1, 1),
             outputShapes: [Array(x.shape.dropLast()) + [outputs]], outputDTypes: [x.dtype])[0]
     }
 }
@@ -508,7 +509,6 @@ enum MistralLarge5MatvecKernel {
 /// add the products of a dot product in another order than MLX, thus their answer can differ
 /// from the op path by one unit of the last place of the activation dtype.
 enum MistralLarge5ExpertKernel {
-    private static let simdWidth = 32
     /// The output rows of one SIMD group of the `w1` kernel.
     private static let rowsPerSIMDGroup = 4
     /// The output rows of one threadgroup of the `w2` kernel. Few rows give more threadgroups
@@ -527,8 +527,8 @@ enum MistralLarge5ExpertKernel {
             for (uint r = 0; r < ROWS; r++) {
                 acc[r] = 0.0f;
             }
-            for (uint i = 0; i < IN_WORDS / 32; i++) {
-                const uint word = lane + 32 * i;
+            for (uint i = 0; i < IN_WORDS / SIMD_WIDTH; i++) {
+                const uint word = lane + SIMD_WIDTH * i;
                 float xv[8];
                 for (uint k = 0; k < 8; k++) {
                     xv[k] = float(x_row[8 * word + k]);
@@ -614,7 +614,7 @@ enum MistralLarge5ExpertKernel {
     private static let downKernel = MLXFast.metalKernel(
         name: "mistral_large5_experts_down",
         inputNames: ["hidden", "indices", "weights", "weight", "scales"],
-        outputNames: ["out"], source: downSource)
+        outputNames: ["out"], source: downSource, header: metalSimdWidthDeclaration)
 
     /// The packed weights of one MXFP4 switch projection.
     struct Projection {
@@ -626,9 +626,11 @@ enum MistralLarge5ExpertKernel {
         var outputs: Int { weight.dim(1) }
 
         /// The packed weights of `layer`, or `nil` when it is not an MXFP4 projection with
-        /// groups of 32 in the shapes the kernels take.
+        /// groups of 32 in the shapes the kernels take, or is a subclass, which can add to the
+        /// product.
         init?(_ layer: SwitchLinear) {
-            guard let layer = layer as? QuantizedSwitchLinear, layer.mode == .mxfp4,
+            guard type(of: layer) == QuantizedSwitchLinear.self,
+                let layer = layer as? QuantizedSwitchLinear, layer.mode == .mxfp4,
                 layer.groupSize == 32, layer.bits == 4, layer.expertBias == nil
             else { return nil }
             let weight = layer.packedWeight
@@ -639,7 +641,7 @@ enum MistralLarge5ExpertKernel {
             self.weight = weight
             self.scales = scales
             // Whole words for each lane, and whole threadgroups of output rows.
-            guard inputs % (simdWidth * 8) == 0,
+            guard inputs % (metalSimdWidth * 8) == 0,
                 outputs % (rowsPerSIMDGroup * upGroups) == 0
             else {
                 return nil
@@ -650,7 +652,7 @@ enum MistralLarge5ExpertKernel {
     /// Tells if the kernels take `routes` routes of `k` experts each, of rows of `dtype`. The
     /// `w2` kernel gives one SIMD group to each chosen expert, thus at most 32.
     static func canRun(routes: Int, k: Int, dtype: DType) -> Bool {
-        Device.defaultDevice().deviceType == .gpu && routes <= mostRoutes && k <= simdWidth
+        Device.defaultDevice().deviceType == .gpu && routes <= mostRoutes && k <= metalSimdWidth
             && (dtype == .bfloat16 || dtype == .float16)
     }
 
@@ -691,8 +693,8 @@ enum MistralLarge5ExpertKernel {
                 ("T", x.dtype), ("IN_WORDS", up.inputs / 8), ("OUT_ROWS", hiddenDims),
                 ("ROWS", rowsPerSIMDGroup), ("GROUPS", upGroups), ("TOP_K", k),
             ],
-            grid: (routes * hiddenDims / rowsPerSIMDGroup * simdWidth, 1, 1),
-            threadGroup: (simdWidth * upGroups, 1, 1),
+            grid: (routes * hiddenDims / rowsPerSIMDGroup * metalSimdWidth, 1, 1),
+            threadGroup: (metalSimdWidth * upGroups, 1, 1),
             outputShapes: [[routes, hiddenDims]], outputDTypes: [x.dtype])[0]
     }
 
@@ -711,8 +713,8 @@ enum MistralLarge5ExpertKernel {
                 ("T", hidden.dtype), ("IN_WORDS", down.inputs / 8), ("OUT_ROWS", down.outputs),
                 ("ROWS", downRows), ("TOP_K", k),
             ],
-            grid: (rows * down.outputs / downRows * simdWidth * k, 1, 1),
-            threadGroup: (simdWidth * k, 1, 1),
+            grid: (rows * down.outputs / downRows * metalSimdWidth * k, 1, 1),
+            threadGroup: (metalSimdWidth * k, 1, 1),
             outputShapes: [[rows, down.outputs]], outputDTypes: [hidden.dtype]
         )[0].reshaped(shape)
     }
@@ -895,8 +897,6 @@ enum MistralLarge5SparseKernel {
     /// The most query rows of one call.
     static let mostRows = 8
 
-    private static let simdWidth = 32
-
     // MARK: Indexer scores
 
     /// The keys of one threadgroup of the scores kernel: 8 SIMD groups of 8 keys.
@@ -987,8 +987,8 @@ enum MistralLarge5SparseKernel {
             template: [
                 ("T", q.dtype), ("H", q.dim(2)), ("D", q.dim(3)), ("ROWS", rows),
             ],
-            grid: (groups * 8 * simdWidth, batch, 1),
-            threadGroup: (8 * simdWidth, 1, 1),
+            grid: (groups * 8 * metalSimdWidth, batch, 1),
+            threadGroup: (8 * metalSimdWidth, 1, 1),
             outputShapes: [[batch, rows, keyCount]], outputDTypes: [.float32])[0]
     }
 
@@ -996,6 +996,8 @@ enum MistralLarge5SparseKernel {
 
     /// The selected keys of one threadgroup of the attention kernel.
     private static let keysPerBlock = 32
+    /// The most heads: one SIMD group each in a threadgroup of 1024 threads.
+    private static let mostHeads = 1024 / metalSimdWidth
 
     /// One threadgroup takes one query row and a block of 32 selected keys; its SIMD group `h`
     /// takes head `h`. Each lane holds 8 dimensions of the query and of the output. The kernel
@@ -1008,13 +1010,13 @@ enum MistralLarge5SparseKernel {
             const uint r = threadgroup_position_in_grid.y;
             const uint b = threadgroup_position_in_grid.z;
             const uint blocks = threadgroups_per_grid.x;
-            const uint dim0 = lane * (D / 32);
+            const uint dim0 = lane * (D / SIMD_WIDTH);
             const uint main_count = keys_shape[2];
             const int last_visible = offset[0] + int(r);
 
-            float qv[D / 32];
+            float qv[D / SIMD_WIDTH];
             const device T* q_row = queries + ((size_t(b) * ROWS + r) * HEADS + h) * D + dim0;
-            for (uint i = 0; i < D / 32; i++) {
+            for (uint i = 0; i < D / SIMD_WIDTH; i++) {
                 qv[i] = float(q_row[i]) * scale[0];
             }
 
@@ -1030,7 +1032,7 @@ enum MistralLarge5SparseKernel {
                         : tail_keys + (size_t(b) * tail_keys_shape[2] + (idx - main_count)) * D
                             + dim0;
                     float dot = 0.0f;
-                    for (uint i = 0; i < D / 32; i++) {
+                    for (uint i = 0; i < D / SIMD_WIDTH; i++) {
                         dot += qv[i] * float(k_row[i]);
                     }
                     score = simd_sum(dot);
@@ -1039,13 +1041,13 @@ enum MistralLarge5SparseKernel {
                 block_max = max(block_max, score);
             }
 
-            float acc[DV / 32];
-            for (uint i = 0; i < DV / 32; i++) {
+            float acc[DV / SIMD_WIDTH];
+            for (uint i = 0; i < DV / SIMD_WIDTH; i++) {
                 acc[i] = 0.0f;
             }
             float sum = 0.0f;
             if (block_max > -INFINITY) {
-                const uint vdim0 = lane * (DV / 32);
+                const uint vdim0 = lane * (DV / SIMD_WIDTH);
                 for (uint j = 0; j < BLOCK; j++) {
                     if (s[j] == -INFINITY) {
                         continue;
@@ -1057,15 +1059,15 @@ enum MistralLarge5SparseKernel {
                         ? values + (size_t(b) * main_count + idx) * DV + vdim0
                         : tail_values + (size_t(b) * tail_values_shape[2] + (idx - main_count)) * DV
                             + vdim0;
-                    for (uint i = 0; i < DV / 32; i++) {
+                    for (uint i = 0; i < DV / SIMD_WIDTH; i++) {
                         acc[i] += p * float(v_row[i]);
                     }
                 }
             }
 
             const size_t slot = ((size_t(b) * ROWS + r) * HEADS + h) * blocks + block;
-            for (uint i = 0; i < DV / 32; i++) {
-                partial_out[slot * DV + lane * (DV / 32) + i] = acc[i];
+            for (uint i = 0; i < DV / SIMD_WIDTH; i++) {
+                partial_out[slot * DV + lane * (DV / SIMD_WIDTH) + i] = acc[i];
             }
             if (lane == 0) {
                 partial_max[slot] = block_max;
@@ -1085,8 +1087,8 @@ enum MistralLarge5SparseKernel {
                 m = max(m, partial_max[slot * BLOCKS + k]);
             }
             float total = 0.0f;
-            float acc[DV / 32];
-            for (uint i = 0; i < DV / 32; i++) {
+            float acc[DV / SIMD_WIDTH];
+            for (uint i = 0; i < DV / SIMD_WIDTH; i++) {
                 acc[i] = 0.0f;
             }
             for (uint k = 0; k < BLOCKS; k++) {
@@ -1096,14 +1098,14 @@ enum MistralLarge5SparseKernel {
                 }
                 const float f = fast::exp(bm - m);
                 total += f * partial_sum[slot * BLOCKS + k];
-                const device float* part = partial_out + (slot * BLOCKS + k) * DV + lane * (DV / 32);
-                for (uint i = 0; i < DV / 32; i++) {
+                const device float* part = partial_out + (slot * BLOCKS + k) * DV + lane * (DV / SIMD_WIDTH);
+                for (uint i = 0; i < DV / SIMD_WIDTH; i++) {
                     acc[i] += f * part[i];
                 }
             }
             const float inv = 1.0f / total;
-            for (uint i = 0; i < DV / 32; i++) {
-                out[slot * DV + lane * (DV / 32) + i] = T(acc[i] * inv);
+            for (uint i = 0; i < DV / SIMD_WIDTH; i++) {
+                out[slot * DV + lane * (DV / SIMD_WIDTH) + i] = T(acc[i] * inv);
             }
         """
 
@@ -1112,23 +1114,24 @@ enum MistralLarge5SparseKernel {
         inputNames: [
             "queries", "keys", "values", "tail_keys", "tail_values", "selected", "offset", "scale",
         ],
-        outputNames: ["partial_out", "partial_max", "partial_sum"], source: attendSource)
+        outputNames: ["partial_out", "partial_max", "partial_sum"], source: attendSource,
+        header: metalSimdWidthDeclaration)
 
     private static let combineKernel = MLXFast.metalKernel(
         name: "mistral_large5_sparse_combine",
         inputNames: ["partial_out", "partial_max", "partial_sum"], outputNames: ["out"],
-        source: combineSource)
+        source: combineSource, header: metalSimdWidthDeclaration)
 
     /// Whether ``attend(queries:keys:values:tailKeys:tailValues:selected:offset:scale:)`` takes
     /// these arrays.
     static func canAttend(
         queries: MLXArray, keys: MLXArray, values: MLXArray, selected: MLXArray
     ) -> Bool {
-        queries.ndim == 4 && queries.dim(1) <= mostRows && queries.dim(2) <= 32
-            && queries.dim(-1) % 32 == 0 && queries.dim(-1) / 32 <= 16
+        queries.ndim == 4 && queries.dim(1) <= mostRows && queries.dim(2) <= mostHeads
+            && queries.dim(-1) % metalSimdWidth == 0 && queries.dim(-1) / metalSimdWidth <= 16
             && keys.ndim == 4 && keys.dim(1) == 1 && keys.dim(-1) == queries.dim(-1)
             && values.ndim == 4 && values.dim(1) == 1 && values.dim(2) == keys.dim(2)
-            && values.dim(-1) % 32 == 0 && values.dim(-1) / 32 <= 16
+            && values.dim(-1) % metalSimdWidth == 0 && values.dim(-1) / metalSimdWidth <= 16
             && selected.dim(-1) % keysPerBlock == 0
             && (queries.dtype == .bfloat16 || queries.dtype == .float16)
             && keys.dtype == queries.dtype && values.dtype == queries.dtype
@@ -1169,8 +1172,8 @@ enum MistralLarge5SparseKernel {
                 ("T", queries.dtype), ("D", queries.dim(-1)), ("DV", valueDim),
                 ("HEADS", heads), ("ROWS", rows), ("TOP_K", topK), ("BLOCK", keysPerBlock),
             ],
-            grid: (blocks * heads * simdWidth, rows, batch),
-            threadGroup: (heads * simdWidth, 1, 1),
+            grid: (blocks * heads * metalSimdWidth, rows, batch),
+            threadGroup: (heads * metalSimdWidth, 1, 1),
             outputShapes: [
                 [batch, rows, heads, blocks, valueDim], [batch, rows, heads, blocks],
                 [batch, rows, heads, blocks],
@@ -1184,8 +1187,8 @@ enum MistralLarge5SparseKernel {
                 ("T", queries.dtype), ("DV", valueDim), ("BLOCKS", blocks), ("SLOTS", slots),
                 ("GROUPS", groups),
             ],
-            grid: ((slots + groups - 1) / groups * groups * simdWidth, 1, 1),
-            threadGroup: (groups * simdWidth, 1, 1),
+            grid: ((slots + groups - 1) / groups * groups * metalSimdWidth, 1, 1),
+            threadGroup: (groups * metalSimdWidth, 1, 1),
             outputShapes: [[batch, rows, heads, valueDim]],
             outputDTypes: [queries.dtype])[0]
     }
