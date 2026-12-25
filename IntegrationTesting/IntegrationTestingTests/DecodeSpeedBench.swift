@@ -22,7 +22,8 @@ struct DecodeSpeedBench {
     /// The timed runs, after one warm-up run; the median counts.
     var timedRuns = 5
 
-    /// Prints the decode rate, the prompt time and the peak memory of `generate` over `prompt`.
+    /// Prints the decode rate, the accepted drafts of the last run, the prompt time and the peak
+    /// memory of `generate` over `prompt`.
     ///
     /// - Parameters:
     ///   - name: The name of the workload in the printed lines.
@@ -35,6 +36,7 @@ struct DecodeSpeedBench {
         var tokens = [Int]()
         var rates = [Double]()
         var promptTimes = [Double]()
+        var drafts = "none"
         for run in 0 ... timedRuns {
             var completion: GenerateCompletionInfo?
             tokens = []
@@ -49,10 +51,14 @@ struct DecodeSpeedBench {
             // The first token belongs to the prompt time.
             rates.append(Double(info.generationTokenCount - 1) / info.generateTime)
             promptTimes.append(Self.milliseconds(.seconds(info.promptTime)))
+            if let accepted = info.acceptedDraftTokens, let proposed = info.proposedDraftTokens {
+                drafts = "\(accepted) of \(proposed) accepted"
+            }
         }
         print(
             "\(label): \(name) prompt \(prompt.count) tokens, decoded \(tokens.count), "
                 + "median \(BenchmarkStats(times: rates).median) tok/s of \(rates), "
+                + "drafts \(drafts), "
                 + "prompt \(BenchmarkStats(times: promptTimes).median) ms, "
                 + "peak process footprint since launch \(Self.gibibytes(ProcessFootprint.peak)) GiB, "
                 + "peak MLX memory since launch \(Self.gibibytes(Memory.peakMemory)) GiB")

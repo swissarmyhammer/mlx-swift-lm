@@ -9,22 +9,12 @@
 // affine 8-bit or 4-bit.
 
 import Foundation
-import HuggingFace
 import IntegrationTestHelpers
 import MLX
-import MLXHuggingFace
 import MLXLMCommon
 import Testing
-import Tokenizers
 
 @testable import MLXLLM
-
-/// The revision of `mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp` the tests pin.
-private let nemoChonkRevision = "764746fac552478b10594a3bd6989e3b6e26b608"
-
-/// `mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp`, pinned.
-private let nemoChonk = ModelConfiguration(
-    id: "mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp", revision: nemoChonkRevision)
 
 /// The most tokens of the plain greedy answer.
 private let nemoChonkMaxTokens = 48
@@ -59,16 +49,13 @@ private enum NemoChonkReference {
 }
 
 extension ModelLoadingSuite {
-    @Suite(.serialized) struct NemoChonkCheckpointIntegrationTests {
-        private let downloader = #hubDownloader()
-        private let tokenizerLoader = #huggingFaceTokenizerLoader()
-    }
+    @Suite(.serialized) struct NemoChonkCheckpointIntegrationTests {}
 }
 
 extension ModelLoadingSuite.NemoChonkCheckpointIntegrationTests {
     @Test("The greedy continuation matches the Python reference")
     func greedyMatchesTheReference() async throws {
-        let context = try await loadLLMContext(nemoChonk)
+        let context = try await loadLLMContext(NemoChonkWorkload.checkpoint)
         #expect(context.model is MistralLarge5Model)
         let model = try #require(context.model as? MistralLarge5Model)
         let cache = try model.newCache(parameters: nil)
@@ -85,7 +72,7 @@ extension ModelLoadingSuite.NemoChonkCheckpointIntegrationTests {
 
     @Test("The checkpoint loads as the mistral_large5 text model and answers greedily")
     func answersGreedily() async throws {
-        let context = try await loadLLMContext(nemoChonk)
+        let context = try await loadLLMContext(NemoChonkWorkload.checkpoint)
         let input = try await context.processor.prepare(input: Self.capitalQuestion)
         let result = await Self.collect(
             try generateTokens(
@@ -104,16 +91,7 @@ extension ModelLoadingSuite.NemoChonkCheckpointIntegrationTests {
     /// near tie.
     @Test("The MTP head drafts tokens the greedy target accepts")
     func mtpMatchesTheGreedyTarget() async throws {
-        let (target, drafter) = try await TestModelManager.shared.load(
-            TestModelManager.key("llm-context", nemoChonk) + "+mtp"
-        ) {
-            await MistralLarge5MTPRegistration.register()
-            let target = try await LLMModelFactory.shared.load(
-                from: downloader, using: tokenizerLoader, configuration: nemoChonk)
-            let drafter = try await MTPDrafterModelFactory.shared.load(
-                from: downloader, using: tokenizerLoader, configuration: nemoChonk)
-            return (target, drafter)
-        }
+        let (target, drafter) = try await NemoChonkWorkload.loadWithDrafter()
         #expect(target.model is MistralLarge5Model)
         #expect(drafter.model is MistralLarge5MTPDraftModel)
 
@@ -155,7 +133,7 @@ extension ModelLoadingSuite.NemoChonkCheckpointIntegrationTests {
 
     @Test("The chat conventions are [THINK] reasoning and the Mistral tool-call format")
     func chatConventions() async throws {
-        let context = try await loadLLMContext(nemoChonk)
+        let context = try await loadLLMContext(NemoChonkWorkload.checkpoint)
         let reasoning = try #require(context.configuration.reasoningConfig)
         #expect(reasoning.startDelimiter == "[THINK]")
         #expect(reasoning.endDelimiter == "[/THINK]")
@@ -166,7 +144,7 @@ extension ModelLoadingSuite.NemoChonkCheckpointIntegrationTests {
         "A generation routes the [THINK] block to reasoning and keeps it out of the answer",
         arguments: [nil, "low"] as [String?])
     func reasoningLeavesTheAnswer(effort: String?) async throws {
-        let context = try await loadLLMContext(nemoChonk)
+        let context = try await loadLLMContext(NemoChonkWorkload.checkpoint)
         var additionalContext: [String: any Sendable] = [:]
         if let effort { additionalContext["reasoning_effort"] = effort }
         let input = try await context.processor.prepare(
@@ -198,7 +176,7 @@ extension ModelLoadingSuite.NemoChonkCheckpointIntegrationTests {
         "A tool call after a [THINK] block, closed or not, parses through the real tokenizer",
         arguments: ["[/THINK]", ""])
     func toolCallAfterReasoning(close: String) async throws {
-        let context = try await loadLLMContext(nemoChonk)
+        let context = try await loadLLMContext(NemoChonkWorkload.checkpoint)
         let reasoningConfig = try #require(context.configuration.reasoningConfig)
         let format = context.configuration.toolCallFormat ?? .json
         let tools: [[String: any Sendable]] = [
