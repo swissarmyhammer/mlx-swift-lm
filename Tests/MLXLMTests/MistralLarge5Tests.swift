@@ -47,7 +47,7 @@ enum MistralLarge5TinyFixture {
     /// A model with seeded random weights; the router biases and the wide-residual logits are
     /// random too, so that no stream weight is the 0.5 of a zero logit.
     static func model(json: String = json) throws -> MistralLarge5Model {
-        MLXRandom.seed(7)
+        OwnRandomState.seed(7)
         let model = MistralLarge5Model(try configuration(json: json))
         var updates: [(String, MLXArray)] = []
         for (key, value) in model.parameters().flattened()
@@ -64,7 +64,7 @@ private func maxDifference(_ a: MLXArray, _ b: MLXArray) -> Float {
     abs(a.asType(.float32) - b.asType(.float32)).max().item(Float.self)
 }
 
-@Suite("mistral_large5", .serialized)
+@Suite("mistral_large5", .serialized, .ownRandomState)
 struct MistralLarge5Tests {
     @Test("The hybrid layer pattern splits into the mixer and the FFN of each block")
     func layerPattern() throws {
@@ -94,7 +94,7 @@ struct MistralLarge5Tests {
 
     @Test("The GDP kernel matches the ops recurrence", arguments: [false, true])
     func gdpKernelMatchesReference(masked: Bool) {
-        MLXRandom.seed(3)
+        OwnRandomState.seed(3)
         let (b, t, h, dk, dv, m) = (2, 5, 3, 64, 16, 3)
         let q = MLXRandom.normal([b, t, h, dk])
         let k = MLXRandom.normal([b, t, h, m, dk])
@@ -149,7 +149,7 @@ struct MistralLarge5Tests {
         "The MXFP4 expert kernels give the weighted expert sum of the op path",
         arguments: [(1, false), (2, false), (4, false), (6, false), (3, true), (6, true)])
     func expertKernelsMatchTheOps(rows: Int, sameExperts: Bool) throws {
-        MLXRandom.seed(UInt64(17 + rows))
+        OwnRandomState.seed(UInt64(17 + rows))
         let experts = 64
         let k = 10
         let inputs = 256
@@ -194,7 +194,7 @@ struct MistralLarge5Tests {
         "The stream kernel writes one update or the sum of two, and reads, as the ops do",
         arguments: [DType.float32, .bfloat16, .float16], [1, 2])
     func streamKernelMatchesTheOpsInEachDType(_ dtype: DType, addends: Int) throws {
-        MLXRandom.seed(11)
+        OwnRandomState.seed(11)
         let hidden = 3072
         let streams = MLXRandom.normal([2, 3, 3, hidden]).asType(dtype)
         let updates = (0 ..< addends).map { _ in MLXRandom.normal([2, 3, hidden]).asType(dtype) }
@@ -240,7 +240,7 @@ struct MistralLarge5Tests {
 
     @Test("The matvec kernels give the bits of a projection of one row", arguments: [512, 3072])
     func matvecKernelsMatchTheOps(outputs: Int) throws {
-        MLXRandom.seed(31)
+        OwnRandomState.seed(31)
         let dense = Linear(
             weight: (MLXRandom.normal([outputs, 3072]) * 0.05).asType(.bfloat16), bias: nil)
         let quantized = QuantizedLinear(dense, groupSize: 64, bits: 8)
@@ -277,7 +277,7 @@ struct MistralLarge5Tests {
             of: "\"linear_value_head_dim\": 16", with: "\"linear_value_head_dim\": 64")
         let configuration = try JSONDecoder().decode(
             MistralLarge5Configuration.self, from: Data(json.utf8))
-        MLXRandom.seed(23)
+        OwnRandomState.seed(23)
         let layer = MistralLarge5GDPAttention(configuration.textConfig)
         var updates: [(String, MLXArray)] = []
         for (key, value) in layer.parameters().flattened() {
@@ -287,8 +287,7 @@ struct MistralLarge5Tests {
         }
         layer.update(parameters: ModuleParameters.unflattened(updates))
 
-        // Both paths read the same arrays: a test of another suite can draw from the global
-        // random state between two draws of this one.
+        // Both paths read the same arrays.
         let blocks = [(3, false), (1, false), (3, true)].map { steps, keeps in
             let x = (MLXRandom.normal([1, steps, 64]) * 0.5).asType(.bfloat16)
             eval(x)
@@ -336,7 +335,7 @@ struct MistralLarge5Tests {
         "The indexer score kernel gives the scores of the ops, from one or two key buffers",
         arguments: [1, 3, 8], [false, true])
     func indexerScoreKernelMatchesTheOps(rows: Int, splitsKeys: Bool) throws {
-        MLXRandom.seed(UInt64(rows))
+        OwnRandomState.seed(UInt64(rows))
         let keyCount = 3000
         let q = MLXRandom.normal([1, rows, 4, 128]).asType(.bfloat16)
         let keys = MLXRandom.normal([1, 1, keyCount, 128]).asType(.bfloat16)
@@ -381,7 +380,7 @@ struct MistralLarge5Tests {
         throws
     {
         let (rows, topK) = shape
-        MLXRandom.seed(UInt64(rows * topK))
+        OwnRandomState.seed(UInt64(rows * topK))
         let keyCount = 5000
         let heads = 16
         let queries = MLXRandom.normal([1, rows, heads, 256]).asType(.bfloat16)
@@ -436,7 +435,7 @@ struct MistralLarge5Tests {
     func tailCacheMatchesSimpleCache() throws {
         let cache = MistralLarge5KVCache()
         let simple = KVCacheSimple()
-        MLXRandom.seed(41)
+        OwnRandomState.seed(41)
         func check() throws {
             #expect(cache.offset == simple.offset)
             let actual = try #require(cache.currentKeyValues())
@@ -498,7 +497,7 @@ struct MistralLarge5Tests {
         "The router kernel picks the experts and the weights of the op router",
         arguments: [false, true])
     func routerKernelMatchesTheOps(tied: Bool) throws {
-        MLXRandom.seed(5)
+        OwnRandomState.seed(5)
         let experts = 512
         let k = 10
         // Whole logits and no bias tie many experts: the lowest index then comes first.

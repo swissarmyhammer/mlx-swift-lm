@@ -11,7 +11,7 @@ import Testing
 /// `kvBits` on a `mistral_large5` model: the plan turns the K/V cache and the indexer key cache
 /// of each attention block into `QuantizedKVCache`s, and the attention and the indexer read them
 /// through the quantized paths.
-@Suite("mistral_large5 quantized KV cache", .serialized)
+@Suite("mistral_large5 quantized KV cache", .serialized, .ownRandomState)
 struct MistralLarge5QuantizedKVCacheTests {
     /// The KV bits of the profile that stopped the process.
     static let kvBits = 8
@@ -129,7 +129,7 @@ struct MistralLarge5QuantizedKVCacheTests {
         let target = try Self.model()
         let drafter = MistralLarge5MTPDraftModel(
             try MistralLarge5TinyFixture.configuration(json: Self.json))
-        MLXRandom.seed(11)
+        OwnRandomState.seed(11)
         drafter.update(
             parameters: ModuleParameters.unflattened(
                 drafter.parameters().flattened().map { ($0.0, MLXRandom.normal($0.1.shape) * 0.1) }
