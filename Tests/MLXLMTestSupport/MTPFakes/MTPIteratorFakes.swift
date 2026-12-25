@@ -104,8 +104,11 @@ public final class MockDrafter: Module, MTPDistributionDrafterModel {
     public private(set) var draftBlockWithLogitsCallCount = 0
     /// Calls through the token-only entry point of the base protocol.
     public private(set) var legacyDraftBlockCallCount = 0
+    /// The tokens of the last draft, which no code has evaluated yet.
+    public private(set) var lastDraft: MLXArray?
     public var draftedTokenValue: Int32
     public let requiresGreedySampling: Bool
+    public let requiresSharedTargetKV: Bool
     /// Per-call record of what the iterator handed the drafter: the
     /// sequence-axis span of each sharedKV entry, the query offset, and
     /// the position delta. Lets tests assert the state the drafter
@@ -116,10 +119,12 @@ public final class MockDrafter: Module, MTPDistributionDrafterModel {
 
     public init(
         draftedTokenValue: Int32 = SyntheticMTPValues.draftedToken,
-        requiresGreedySampling: Bool = false
+        requiresGreedySampling: Bool = false,
+        requiresSharedTargetKV: Bool = true
     ) {
         self.draftedTokenValue = draftedTokenValue
         self.requiresGreedySampling = requiresGreedySampling
+        self.requiresSharedTargetKV = requiresSharedTargetKV
         super.init()
     }
 
@@ -177,8 +182,10 @@ public final class MockDrafter: Module, MTPDistributionDrafterModel {
             tokens.append(token.expandedDimensions(axis: 1))
             logitsRows.append(logits.expandedDimensions(axis: 1))
         }
+        let draft = concatenated(tokens, axis: 1)
+        lastDraft = draft
         return MTPDraftBlockOutput(
-            tokens: concatenated(tokens, axis: 1),
+            tokens: draft,
             processedLogits: concatenated(logitsRows, axis: 1)
         )
     }
@@ -207,6 +214,8 @@ public final class MockMainModel: Module, LanguageModel, KVCacheDimensionProvide
     public var returnPreservedStateWhenOmittingDrafterState: Bool = false
     public var prepareLogitsStateValue: Int?
     public var emittedPositionDelta: Int?
+    /// Runs at the start of each forward call that takes a state.
+    public var onForward: (() -> Void)?
 
     public private(set) var callCount: Int = 0
     public private(set) var lastIncomingEmitFlag: Bool? = nil
@@ -251,6 +260,7 @@ public final class MockMainModel: Module, LanguageModel, KVCacheDimensionProvide
     public func callAsFunction(
         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
     ) -> LMOutput {
+        onForward?()
         callCount += 1
         lastIncomingEmitFlag = state?[mtpEmitFlagKey]
         incomingPreservedStateValues.append(state?[preservedStateKey])

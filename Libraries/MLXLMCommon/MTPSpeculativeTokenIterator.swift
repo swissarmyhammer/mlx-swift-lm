@@ -1156,6 +1156,13 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProcessing {
         let draftCount = draftTokens.dim(-1)
         // draftTokens shape [B, draftCount] -> flatten to [draftCount].
         let flatDraftTokens = draftTokens.flattened()
+        // The GPU drafts while the CPU builds the verify graph. With shared K/V the draft stays
+        // lazy: its command buffers would hold views of the buffers the verify writes, and the
+        // write would copy them. This asks what the target emits, not what the drafter reads:
+        // a Qwen 3.5 target emits K/V its drafter ignores, and its draft stays lazy too.
+        if sharedKV.isEmpty {
+            asyncEval(flatDraftTokens)
+        }
 
         // Verify pass: main model evaluates [bonus, draft_1, ..., draft_numDraft]
         // in one forward call, emitting state for next round.
