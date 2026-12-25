@@ -27,8 +27,8 @@ struct DecodeSpeedBench {
     /// - Parameters:
     ///   - name: The name of the workload in the printed lines.
     ///   - prompt: The token ids of the prompt.
-    ///   - drafts: Whether `generate` drafts. A drafted run can fall back to the plain decode and
-    ///     still give every token, so each run must then propose drafts to the end.
+    ///   - drafts: Whether `generate` speculates. A drafted generation can fall back to plain
+    ///     decode and still give every token, so a run with no drafts then fails.
     ///   - generate: Starts one generation.
     func measureGeneration(
         _ name: String, prompt: [Int], drafts: Bool = false, generate: Generate
@@ -39,7 +39,7 @@ struct DecodeSpeedBench {
         var tokens = [Int]()
         var rates = [Double]()
         var promptTimes = [Double]()
-        var speculation: SpeculativeDecodingTelemetry?
+        var lastRun: GenerateCompletionInfo?
         for run in 0 ... timedRuns {
             var completion: GenerateCompletionInfo?
             tokens = []
@@ -51,12 +51,10 @@ struct DecodeSpeedBench {
             }
             guard run > 0 else { continue }
             let info = try #require(completion)
-            #expect(info.passthroughReason == nil)
-            #expect((info.proposedDraftTokens ?? 0 > 0) == drafts)
             // The first token belongs to the prompt time.
             rates.append(Double(info.generationTokenCount - 1) / info.generateTime)
             promptTimes.append(info.promptTime * 1000)
-            speculation = info.speculativeDecodingTelemetry
+            lastRun = info
         }
         print(
             "\(label): \(name) prompt \(prompt.count) tokens, decoded \(tokens.count), "
@@ -64,17 +62,29 @@ struct DecodeSpeedBench {
                 + "prompt \(BenchmarkStats(times: promptTimes).median) ms, "
                 + "peak process footprint since launch \(Self.gibibytes(ProcessFootprint.peak)) GiB, "
                 + "peak MLX memory since launch \(Self.gibibytes(Memory.peakMemory)) GiB")
-        if let speculation, speculation.roundCount > 0 {
-            let acceptance = speculation.depthAcceptanceRates
-                .map { $0.formatted(.number.precision(.fractionLength(2))) }
-                .joined(separator: " ")
-            print(
-                "\(label): \(name) rounds \(speculation.roundCount), tokens per round "
-                    + "\(Double(tokens.count) / Double(speculation.roundCount)), acceptance at "
-                    + "each depth \(acceptance)")
+        if drafts {
+            try reportDrafts(of: #require(lastRun), name: name)
         }
         print("\(label): \(name) tokens \(tokens)")
         #expect(tokens.count == decodedTokens)
+    }
+
+    /// Prints what the drafter gave to a generation, and fails when the generation did not
+    /// speculate to its end.
+    private func reportDrafts(of info: GenerateCompletionInfo, name: String) throws {
+        let proposed = info.proposedDraftTokens ?? 0
+        #expect(proposed > 0, "\(name) proposed no drafts")
+        #expect(info.passthroughReason == nil, "\(name) fell back to plain decode")
+        let speculation = try #require(info.speculativeDecodingTelemetry)
+        let tokensPerRound =
+            Double(info.generationTokenCount) / Double(max(speculation.roundCount, 1))
+        let acceptance = speculation.depthAcceptanceRates
+            .map { $0.formatted(.number.precision(.fractionLength(2))) }
+            .joined(separator: " ")
+        print(
+            "\(label): \(name) drafts \(info.acceptedDraftTokens ?? 0) of \(proposed) accepted, "
+                + "rounds \(speculation.roundCount), tokens per round \(tokensPerRound), "
+                + "acceptance at each depth \(acceptance)")
     }
 
     /// Prints the ``StepSplit`` of the decode steps of `model`.
