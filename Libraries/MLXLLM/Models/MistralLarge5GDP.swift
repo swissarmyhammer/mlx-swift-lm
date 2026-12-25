@@ -29,13 +29,14 @@ enum MistralLarge5GDPRecurrence {
     ///     token leaves the state as it is and gives a zero output.
     ///   - keepsAllStates: True to return the state after each token, `[B, T, H, Dv, Dk]`,
     ///     in place of the state after the last token.
+    ///   - useKernel: False to take the MLX ops, which have a gradient; the Metal kernel has none.
     /// - Returns: The outputs, `[B, T, H, Dv]` in the dtype of `q`, and the state.
     static func callAsFunction(
         q: MLXArray, k: MLXArray, v: MLXArray, g: MLXArray, beta: MLXArray,
-        state: MLXArray?, mask: MLXArray?, keepsAllStates: Bool
+        state: MLXArray?, mask: MLXArray?, keepsAllStates: Bool, useKernel: Bool = true
     ) -> (MLXArray, MLXArray) {
         let state = state ?? zeroState(q: q, v: v)
-        if canRun(keyDim: q.dim(3), valueDim: v.dim(-1)) {
+        if useKernel, canRun(keyDim: q.dim(3), valueDim: v.dim(-1)) {
             return run(
                 Variant(hasMask: mask != nil, keepsAllStates: keepsAllStates),
                 q: q, k: k, v: v, g: g, beta: beta, state: state,
@@ -332,7 +333,7 @@ enum MistralLarge5GDPRecurrence {
     /// pass: `y * silu(gate)` in float32, divided by its RMS over each head, times `normWeight`.
     ///
     /// - Parameters:
-    ///   - q, k, v, g, beta, state, keepsAllStates: See ``callAsFunction(q:k:v:g:beta:state:mask:keepsAllStates:)``.
+    ///   - q, k, v, g, beta, state, keepsAllStates: See ``callAsFunction(q:k:v:g:beta:state:mask:keepsAllStates:useKernel:)``.
     ///   - qkvGate: The `wqkv_gate` output, `[B, T, width]`; the gate is its last `H * Dv` values.
     ///   - normWeight: The norm weight, `[H * Dv]`.
     ///   - normEps: The epsilon of the norm, float32 `[1]`.

@@ -129,6 +129,7 @@ struct MistralLarge5QuantizedKVCacheTests {
         let target = try Self.model()
         let drafter = MistralLarge5MTPDraftModel(
             try MistralLarge5TinyFixture.configuration(json: Self.json))
+        drafter.train(false)
         OwnRandomState.seed(11)
         drafter.update(
             parameters: ModuleParameters.unflattened(

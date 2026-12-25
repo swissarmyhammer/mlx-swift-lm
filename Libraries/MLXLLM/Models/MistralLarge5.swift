@@ -343,7 +343,7 @@ final class MistralLarge5MoE: Module {
     /// - Returns: The experts `[B, L, k]` and their weights `[B, L, k]`, float32.
     func route(_ routerInput: MLXArray) -> (MLXArray, MLXArray) {
         let logits = MistralLarge5MatvecKernel.run(routerInput, gate) ?? gate(routerInput)
-        if sigmoidScores, !biasOnLogits, let routerBiases,
+        if !training, sigmoidScores, !biasOnLogits, let routerBiases,
             MistralLarge5RouterKernel.canRun(experts: logits.dim(-1), k: expertsPerToken)
         {
             return MistralLarge5RouterKernel.run(
@@ -365,7 +365,8 @@ final class MistralLarge5MoE: Module {
             negatedKeys = -keys
         }
         let k = expertsPerToken
-        let indices = argPartition(negatedKeys, kth: k - 1, axis: -1)[.ellipsis, ..<k]
+        let indices = stopGradient(
+            argPartition(negatedKeys, kth: k - 1, axis: -1)[.ellipsis, ..<k])
         let weights = takeAlong(scores, indices, axis: -1)
         if normalizesWeights {
             return (
@@ -397,7 +398,7 @@ final class MistralLarge5MoE: Module {
             MistralLarge5MatvecKernel.run(shortcutInput, routedExpertDownProj)
             ?? routedExpertDownProj(shortcutInput)
         var routed: MLXArray
-        if let (up, down) = switchMLP.expertKernelProjections,
+        if !training, let (up, down) = switchMLP.expertKernelProjections,
             MistralLarge5ExpertKernel.canRun(
                 routes: indices.size, k: indices.dim(-1), dtype: latent.dtype)
         {
@@ -462,9 +463,6 @@ final class MistralLarge5GDPAttention: Module {
     let convDim: Int
     let outputDim: Int
 
-    /// Run ``MistralLarge5GDPKernel`` and the output norm in the pass of the recurrence when the
-    /// block has no padding mask. Tests turn it off to compare the kernels with the op path.
-    var usesKernels = true
     /// `rmsNormEps` of the output norm as a float32 `[1]` array.
     let _normEps: MLXArray
 
@@ -578,7 +576,7 @@ final class MistralLarge5GDPAttention: Module {
         let convState =
             cache?[Self.convStateSlot]
             ?? MLXArray.zeros([batch, convKernelSize - 1, convDim], dtype: x.dtype)
-        if mask == nil, usesKernels,
+        if mask == nil, !training,
             MistralLarge5GDPKernel.canRun(dtype: qkvGate.dtype, convWeight: conv1d.weight),
             MistralLarge5GDPRecurrence.canNormalize(keyDim: keyHeadDim, valueDim: valueHeadDim),
             conv1d.bias == nil
@@ -609,7 +607,8 @@ final class MistralLarge5GDPAttention: Module {
 
         let (output, states) = MistralLarge5GDPRecurrence.callAsFunction(
             q: q, k: k, v: v, g: g, beta: beta,
-            state: cache?[Self.recurrentStateSlot], mask: mask, keepsAllStates: keepsSnapshots)
+            state: cache?[Self.recurrentStateSlot], mask: mask, keepsAllStates: keepsSnapshots,
+            useKernel: !training)
 
         if let cache {
             storeStates(
@@ -815,9 +814,6 @@ final class MistralLarge5Indexer: Module {
     /// step stays small.
     static let scoredRowsPerChunk = 256
 
-    /// Whether a step of few rows scores the keys with ``MistralLarge5SparseKernel``.
-    var usesKernels = true
-
     init(hiddenSize: Int, heads: Int, headDim: Int, topK: Int, normEps: Float) {
         self.heads = heads
         self.headDim = headDim
@@ -850,7 +846,7 @@ final class MistralLarge5Indexer: Module {
         guard topK < keyCount else { return nil }
 
         let offset = keyCount - length
-        if usesKernels, length <= MistralLarge5SparseKernel.mostRows,
+        if !training, length <= MistralLarge5SparseKernel.mostRows,
             let parts = keys.kernelParts,
             MistralLarge5SparseKernel.canScore(q: q, keys: parts.main)
         {
@@ -882,7 +878,7 @@ final class MistralLarge5Indexer: Module {
                     .asType(.int32))
             start = end
         }
-        return picks.count == 1 ? picks[0] : concatenated(picks, axis: 1)
+        return stopGradient(picks.count == 1 ? picks[0] : concatenated(picks, axis: 1))
     }
 }
 
@@ -903,9 +899,6 @@ final class MistralLarge5Attention: Module {
 
     /// The query rows of one gather of the selected keys.
     static let sparseRowsPerChunk = 16
-
-    /// Whether a step of few rows attends with ``MistralLarge5SparseKernel``.
-    var usesKernels = true
 
     init(
         _ c: MistralLarge5TextConfiguration, indexerTopK: Int?, indexerHeads: Int,
@@ -970,7 +963,7 @@ final class MistralLarge5Attention: Module {
         let cached = MistralLarge5CachedRows.update(kvCache, keys: keys, values: values)
         let selected = indexer?(x, cache: list?[1])
 
-        if let selected, usesKernels, length <= MistralLarge5SparseKernel.mostRows {
+        if let selected, !training, length <= MistralLarge5SparseKernel.mostRows {
             let rowQueries = qkv[.ellipsis, ..<querySize].reshaped(batch, length, heads, headDim)
             if let keyParts = cached.keys.kernelParts, let valueParts = cached.values.kernelParts,
                 MistralLarge5SparseKernel.canAttend(
@@ -1244,9 +1237,6 @@ public final class MistralLarge5ModelInner: Module {
     @ModuleInfo(key: "norm") var norm: RMSNorm
 
     let streamCount: Int
-    /// Run the blocks through ``MistralLarge5StreamKernel``. Tests turn it off to compare the
-    /// kernel with the op path.
-    var usesStreamKernel = true
     /// The read of the readout for the stream kernel, kept until its parameters change.
     private var _readoutReads = MistralLarge5DerivedValue<MistralLarge5StreamKernel.Reads>()
 
@@ -1300,7 +1290,7 @@ public final class MistralLarge5ModelInner: Module {
 
         var streams = broadcast(
             h[0..., 0..., .newAxis, 0...], to: [h.dim(0), h.dim(1), streamCount, h.dim(2)])
-        if usesStreamKernel, MistralLarge5StreamKernel.canRun(streams) {
+        if !training, MistralLarge5StreamKernel.canRun(streams) {
             var pending: MistralLarge5PendingWrite?
             for (i, layer) in layers.enumerated() {
                 (streams, pending) = layer.fused(

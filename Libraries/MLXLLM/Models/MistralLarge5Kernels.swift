@@ -1,7 +1,11 @@
 // Copyright © 2026 Apple Inc.
 //
 // The fused Metal kernels of the mistral_large5 decode step: the write and the reads of the
-// wide residual streams, and the router of the latent shortcut MoE.
+// wide residual streams, the router and the experts of the latent shortcut MoE, and the
+// linear and the sparse attention.
+//
+// A Metal kernel has no gradient, thus a module in training mode takes the MLX operations in
+// place of each kernel here.
 
 import Foundation
 @_spi(UpdateCount) import MLX
@@ -423,7 +427,7 @@ enum MistralLarge5MatvecKernel {
 
     /// The product of `x` and `layer`, or `nil` when the kernels do not take them: they take one
     /// row, and a plain `Linear` or `QuantizedLinear` (not another subclass, which can add to
-    /// the product).
+    /// the product) that is not in training mode.
     ///
     /// - Parameters:
     ///   - x: One row, `[..., inputs]`.
@@ -435,14 +439,15 @@ enum MistralLarge5MatvecKernel {
                 productKernel, [x, layer.weight, layer.scales, layer.biases!],
                 outputs: layer.weight.dim(0))
         }
-        guard type(of: layer) == Linear.self, layer.bias == nil, x.dim(-1) % 128 == 0,
+        guard type(of: layer) == Linear.self, !layer.training, layer.bias == nil,
+            x.dim(-1) % 128 == 0,
             canRun(x, outputs: layer.weight.dim(0)), layer.weight.dtype == x.dtype
         else { return nil }
         return run(denseKernel, [x, layer.weight], outputs: layer.weight.dim(0))
     }
 
     /// The clamped squared ReLU of the product of `x` and `layer`, or `nil` when the kernel does
-    /// not take them: it takes one row and a plain `QuantizedLinear`.
+    /// not take them: it takes one row and a plain `QuantizedLinear` that is not in training mode.
     ///
     /// - Parameters:
     ///   - x: One row, `[..., inputs]`.
@@ -458,7 +463,8 @@ enum MistralLarge5MatvecKernel {
 
     /// `layer` when it is a plain affine projection that the kernels take for `x`.
     private static func affine(_ layer: Linear, for x: MLXArray) -> QuantizedLinear? {
-        guard type(of: layer) == QuantizedLinear.self, let layer = layer as? QuantizedLinear,
+        guard type(of: layer) == QuantizedLinear.self, !layer.training,
+            let layer = layer as? QuantizedLinear,
             layer.mode == .affine, layer.bits == 8, layer.groupSize == groupSize,
             layer.bias == nil, layer.scales.dtype == x.dtype, layer.biases?.dtype == x.dtype,
             x.dim(-1) % (simdWidth * valuesPerLane) == 0,

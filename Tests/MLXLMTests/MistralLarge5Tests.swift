@@ -55,6 +55,8 @@ enum MistralLarge5TinyFixture {
             updates.append((key, MLXRandom.normal(value.shape) * 0.5))
         }
         model.update(parameters: ModuleParameters.unflattened(updates))
+        // A loaded model is in this mode. In training mode the model takes the ops, not the kernels.
+        model.train(false)
         eval(model)
         return model
     }
@@ -118,16 +120,15 @@ struct MistralLarge5Tests {
         }
     }
 
-    @Test("The stream kernel path of the trunk gives the logits of the op path")
-    func streamKernelMatchesTheOps() throws {
+    @Test("The kernel path of the model gives the logits of the op path of training mode")
+    func kernelsMatchTheOpsOfTrainingMode() throws {
         let model = try MistralLarge5TinyFixture.model()
         let tokens = MLXArray([Int32(1), 7, 3, 9, 2, 11])[.newAxis]
-        model.model.usesStreamKernel = true
         let fused = model(tokens, cache: try model.newCache(parameters: nil))
-        model.model.usesStreamKernel = false
+        model.train(true)
         let ops = model(tokens, cache: try model.newCache(parameters: nil))
-        model.model.usesStreamKernel = true
-        // float32: the kernel and `MLXFast.rmsNorm` add the squares in another order.
+        model.train(false)
+        // float32: the kernels and the ops add the squares of the norms in another order.
         #expect(maxDifference(fused, ops) < 1e-4)
 
         // The kernel keeps its factors; an update of the logits after the first call must
@@ -138,9 +139,9 @@ struct MistralLarge5Tests {
         }
         model.update(parameters: ModuleParameters.unflattened(updates))
         let fusedAfter = model(tokens, cache: try model.newCache(parameters: nil))
-        model.model.usesStreamKernel = false
+        model.train(true)
         let opsAfter = model(tokens, cache: try model.newCache(parameters: nil))
-        model.model.usesStreamKernel = true
+        model.train(false)
         #expect(maxDifference(fusedAfter, opsAfter) < 1e-4)
         #expect(maxDifference(fusedAfter, fused) > 1e-3)
     }
@@ -244,6 +245,8 @@ struct MistralLarge5Tests {
         let dense = Linear(
             weight: (MLXRandom.normal([outputs, 3072]) * 0.05).asType(.bfloat16), bias: nil)
         let quantized = QuantizedLinear(dense, groupSize: 64, bits: 8)
+        let fourBits = QuantizedLinear(dense, groupSize: 64, bits: 4)
+        for layer in [dense, quantized, fourBits] { layer.train(false) }
         let x = MLXRandom.normal([1, 1, 3072]).asType(.bfloat16)
         let clampScale: Float = 2
         let clamped = (clampScale * tanh(quantized(x).asType(.float32) / clampScale))
@@ -265,10 +268,34 @@ struct MistralLarge5Tests {
             #expect(maxDifference(kernel, ops) == 0)
         }
 
-        // A block of rows, and a layer with another weight layout, stay on the MLX path.
+        // A block of rows, a layer with another weight layout and a layer in training mode stay
+        // on the MLX path.
         #expect(MistralLarge5MatvecKernel.run(broadcast(x, to: [1, 2, 3072]), quantized) == nil)
         #expect(
-            MistralLarge5MatvecKernel.run(x, QuantizedLinear(dense, groupSize: 64, bits: 4)) == nil)
+            MistralLarge5MatvecKernel.run(x, fourBits) == nil)
+        for layer in [dense, quantized] {
+            layer.train(true)
+            #expect(MistralLarge5MatvecKernel.run(x, layer) == nil)
+        }
+    }
+
+    @Test("A model in training mode has a gradient, in the dtype that the kernels take")
+    func trainingModeHasAGradient() throws {
+        let model = try MistralLarge5TinyFixture.model()
+        model.update(parameters: model.mapParameters { $0.asType(.bfloat16) })
+        model.train(true)
+        let tokens = MLXArray([Int32(1), 7, 3, 9, 2, 11])[.newAxis]
+        // An MLX array function with no gradient stops the process, thus a kernel on this path
+        // fails the run.
+        let gradient = valueAndGrad(model: model) { model, tokens in
+            [logSoftmax(model(tokens, cache: nil).asType(.float32), axis: -1)[.ellipsis, 5].sum()]
+        }(model, tokens).1
+        let sizes = gradient.flattened().map { key, value in
+            (key, abs(value.asType(.float32)).max().item(Float.self))
+        }
+        #expect(sizes.allSatisfy { $0.1.isFinite })
+        #expect(sizes.contains { $0.0.contains("wqkv_gate") && $0.1 > 0 })
+        #expect(sizes.contains { $0.0.contains("switch_mlp") && $0.1 > 0 })
     }
 
     @Test("The GDP kernels give the output and the states of the op path, in bfloat16")
@@ -294,7 +321,7 @@ struct MistralLarge5Tests {
             return (x, keeps)
         }
         func run(_ kernels: Bool) -> (outputs: [MLXArray], cache: MambaCache) {
-            layer.usesKernels = kernels
+            layer.train(!kernels)
             let cache = MambaCache()
             let outputs = blocks.map { x, keeps in
                 layer(x, mask: nil, cache: cache, keepsSnapshots: keeps)
@@ -303,7 +330,6 @@ struct MistralLarge5Tests {
         }
         let fused = run(true)
         let ops = run(false)
-        layer.usesKernels = true
 
         for (actual, wanted) in zip(fused.outputs, ops.outputs) {
             #expect(actual.dtype == .bfloat16)
@@ -612,6 +638,7 @@ struct MistralLarge5Tests {
     func drafter() throws {
         let configuration = try MistralLarge5TinyFixture.configuration()
         let drafter = MistralLarge5MTPDraftModel(configuration)
+        drafter.train(false)
         let sanitized = try drafter.sanitize(weights: [
             "language_model.mtp.norm.weight": MLXArray.ones([64]),
             "language_model.model.norm.weight": MLXArray.ones([64]),
