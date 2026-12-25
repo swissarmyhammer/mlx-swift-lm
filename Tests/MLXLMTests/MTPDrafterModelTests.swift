@@ -5,6 +5,7 @@ import MLX
 import MLXNN
 import Testing
 
+@testable import MLXLLM
 @testable import MLXLMCommon
 
 /// Minimal `MTPDrafterModel` conformance for shape-testing.
@@ -65,6 +66,18 @@ func testMTPDrafterContextRoundtrip() {
     let ctx = MTPDrafterContext(configuration: config, model: drafter)
     #expect(ctx.configuration.name == "test/mock-drafter")
     #expect(ctx.model is MockMTPDrafter)
+}
+
+/// A module starts in training mode, where layers leave out the Metal kernels.
+@Test
+func testMTPDrafterContextPutsTheWholeDrafterInEvaluationMode() throws {
+    let drafter = Qwen4ExpMTPDraftModel(try Qwen4ExpTinyFixture.configuration())
+    #expect(drafter.training)
+
+    _ = MTPDrafterContext(
+        configuration: ModelConfiguration(id: "test/drafter", defaultPrompt: ""), model: drafter)
+
+    #expect(drafter.modules().allSatisfy { !$0.training })
 }
 
 @Test

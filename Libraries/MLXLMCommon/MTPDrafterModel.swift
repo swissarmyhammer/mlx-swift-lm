@@ -713,7 +713,10 @@ public struct MTPDrafterContext {
     public var configuration: ModelConfiguration
     public var model: any MTPDrafterModel
 
+    /// Puts `model` in evaluation mode, as `ModelContext` does for the target: a module starts in
+    /// training mode, where layers leave out the Metal kernels that have no gradient.
     public init(configuration: ModelConfiguration, model: any MTPDrafterModel) {
+        model.train(false)
         self.configuration = configuration
         self.model = model
     }
