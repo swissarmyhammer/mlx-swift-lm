@@ -49,7 +49,7 @@ struct Inkling2LevelKernelTests {
         }
         let matrix = try #require(
             Inkling2LevelMatrix(
-                rows: rows, columns: columns,
+                columns: columns,
                 payload: MLXArray(Data(bytes), [bytes.count / 4], dtype: .uint32),
                 scales: MLXArray(scales)))
         return (matrix, MLXArray(weights, [rows, columns]))
@@ -62,6 +62,7 @@ struct Inkling2LevelKernelTests {
         var generator = SeededGenerator(seed: 5)
         let (matrix, decoded) = try Self.matrix(format, using: &generator)
         #expect(matrix.format == format)
+        #expect(matrix.rows == Self.rows)
         let x = randomArray([3, Self.columns], using: &generator)
         let factor = randomArray([Self.rows, 32], using: &generator).asType(.float16)
         let inputs = randomArray([3, 32], using: &generator)
@@ -76,6 +77,14 @@ struct Inkling2LevelKernelTests {
             codedError(
                 matrix.products(x, correction: (factor, inputs), outputDType: .float32), corrected)
                 < 1e-3)
+    }
+
+    @Test("A level matrix unpacks to its decoded weights", arguments: Inkling2LevelFormat.allCases)
+    func unpacked(format: Inkling2LevelFormat) throws {
+        var generator = SeededGenerator(seed: 6)
+        let (matrix, decoded) = try Self.matrix(format, using: &generator)
+        #expect(matrix.unpacked().shape == decoded.shape)
+        #expect(codedError(matrix.unpacked(), decoded) < 1e-3)
     }
 
     @Test(
@@ -99,7 +108,7 @@ struct Inkling2LevelKernelTests {
     func unknownPayload() {
         #expect(
             Inkling2LevelMatrix(
-                rows: 32, columns: 256, payload: MLXArray.zeros([512], dtype: .uint32),
+                columns: 256, payload: MLXArray.zeros([512], dtype: .uint32),
                 scales: MLXArray.zeros([64], dtype: .float16)) == nil)
     }
 }

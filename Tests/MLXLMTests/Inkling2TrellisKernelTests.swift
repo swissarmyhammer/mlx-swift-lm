@@ -8,6 +8,24 @@ import Testing
 
 @testable import MLXVLM
 
+/// The weights of a ring of tiles, from its bits in the order of the steps.
+func decodeTrellisRing(_ bits: [Int], rate: Int, codebook: [Int8]) -> [Float] {
+    stride(from: rate, through: bits.count, by: rate).flatMap { end in
+        let state = (end - 16 ..< end).reduce(0) {
+            $0 << 1 | bits[($1 + bits.count) % bits.count]
+        }
+        var h = state ^ (state >> 8)
+        h = h * 0x88b5 & 0xffff
+        h ^= h >> 7
+        h = h * 0xdb2d & 0xffff
+        h ^= h >> 9
+        return (0 ..< 4).map { c in
+            let entry = Float(codebook[(h & 1023) * 4 + (c + h >> 14) % 4]) / 36
+            return h >> (10 + c) & 1 == 1 ? -entry : entry
+        }
+    }
+}
+
 /// The trellis kernels against a decoder that follows the format one weight at a time.
 ///
 /// Every byte string is a valid matrix, so random bytes and a random codebook cover the format
@@ -29,7 +47,7 @@ struct Inkling2TrellisKernelTests {
 
     /// Made-up matrices of one projection: one expert of each rate.
     private struct Projection {
-        let tensors: Inkling2TrellisExpertTensors
+        let tensors: Inkling2TrellisMatrices
         /// float32 `[E, rows, columns]`, decoded on the CPU.
         let decoded: MLXArray
 
@@ -58,7 +76,7 @@ struct Inkling2TrellisKernelTests {
                     ).map { $0 * scales[expert * rows + row] }
                 }
             }
-            tensors = Inkling2TrellisExpertTensors(
+            tensors = Inkling2TrellisMatrices(
                 payload: MLXArray(Data(bytes), [bytes.count / 4], dtype: .uint32),
                 layout: MLXArray(layout, [rates.count, 2]),
                 scales: MLXArray(scales, [rates.count, rows]).asType(.float16),
@@ -91,20 +109,7 @@ struct Inkling2TrellisKernelTests {
                     plane += 32 * width
                 }
             }
-            for end in stride(from: rate, through: bits.count, by: rate) {
-                let state = (end - 16 ..< end).reduce(0) {
-                    $0 << 1 | bits[($1 + bits.count) % bits.count]
-                }
-                var h = state ^ (state >> 8)
-                h = h * 0x88b5 & 0xffff
-                h ^= h >> 7
-                h = h * 0xdb2d & 0xffff
-                h ^= h >> 9
-                weights += (0 ..< 4).map { c in
-                    let entry = Float(codebook[(h & 1023) * 4 + (c + h >> 14) % 4]) / 36
-                    return h >> (10 + c) & 1 == 1 ? -entry : entry
-                }
-            }
+            weights += decodeTrellisRing(bits, rate: rate, codebook: codebook)
         }
         return weights
     }
@@ -128,6 +133,27 @@ struct Inkling2TrellisKernelTests {
             * tanh(up / Self.softcaps[1]) * Self.softcaps[1]
         #expect(activations.dtype == dtype)
         #expect(codedError(activations, expected) < tolerance)
+    }
+
+    @Test("The matrices of every rate unpack to their decoded weights")
+    func unpacked() {
+        var generator = SeededGenerator(seed: 8)
+        let experts = Projection(rows: Self.rows, columns: Self.columns, using: &generator)
+        let chosen = MLXArray([4, 0, 3, 1, 2] as [UInt32])
+        let unpacked = experts.tensors.unpacked(chosen, columns: Self.columns)
+        #expect(unpacked.shape == [5, Self.rows, Self.columns])
+        #expect(codedError(unpacked, experts.decoded[chosen]) < 1e-3)
+    }
+
+    @Test("The products are those of the first decoded matrix", arguments: precisions)
+    func products(dtype: DType, tolerance: Float) {
+        var generator = SeededGenerator(seed: 10)
+        let matrices = Projection(rows: Self.rows, columns: Self.columns, using: &generator)
+        let x = randomArray([3, Self.columns], using: &generator)
+        #expect(
+            codedError(
+                matrices.tensors.products(x.asType(dtype), outputDType: dtype),
+                matmul(x, matrices.decoded[0].T)) < tolerance)
     }
 
     @Test(

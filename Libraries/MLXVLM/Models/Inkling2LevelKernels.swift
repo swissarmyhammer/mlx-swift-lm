@@ -3,6 +3,7 @@
 import Foundation
 import MLX
 import MLXLMCommon
+import MLXNN
 
 // MARK: - Format
 
@@ -69,7 +70,7 @@ enum Inkling2LevelFormat: Int, CaseIterable, Sendable {
 }
 
 /// A matrix in an ``Inkling2LevelFormat``, read in place.
-struct Inkling2LevelMatrix {
+final class Inkling2LevelMatrix: Module {
     let format: Inkling2LevelFormat
     let rows: Int
     let columns: Int
@@ -80,21 +81,24 @@ struct Inkling2LevelMatrix {
 
     private let pairs: Inkling2ConstantBox
 
-    /// The matrix of `payload`, whose size tells the format, or `nil` when no format has it.
-    init?(rows: Int, columns: Int, payload: MLXArray, scales: MLXArray) {
-        let bits = payload.nbytes * 8
-        guard rows.isMultiple(of: Inkling2LevelFormat.bandRows),
+    /// The matrix of `payload`. The bits for each scale tell the format, and so the rows. It is
+    /// `nil` when no format has them.
+    init?(columns: Int, payload: MLXArray, scales: MLXArray) {
+        guard
+            let format = Inkling2LevelFormat.allCases.first(where: {
+                $0.bits * $0.scaleColumns * scales.size == payload.nbytes * 8
+            }),
             columns.isMultiple(of: Inkling2LevelKernels.simdgroupColumns),
-            bits.isMultiple(of: rows * columns),
-            let format = Inkling2LevelFormat(rawValue: bits / (rows * columns)),
-            scales.size * format.scaleColumns == rows * columns
+            (scales.size * format.scaleColumns).isMultiple(
+                of: columns * Inkling2LevelFormat.bandRows)
         else { return nil }
         self.format = format
-        self.rows = rows
+        rows = scales.size * format.scaleColumns / columns
         self.columns = columns
         self.payload = payload
         self.scales = scales
         pairs = Inkling2LevelKernels.pairs(format)
+        super.init()
     }
 
     /// `x · Mᵀ` for the rows of `x`, `[B, columns]`, in the basis of the coded weights.
@@ -125,6 +129,22 @@ struct Inkling2LevelMatrix {
             threadGroup: (threads, 1, 1),
             outputShapes: [[batch, rows]], outputDTypes: [outputDType])[0]
     }
+
+    /// The decoded matrix, float16 `[rows, columns]`.
+    func unpacked() -> MLXArray {
+        Inkling2LevelKernels.unpack(
+            [payload, scales, pairs.value],
+            template: [
+                ("BITS", format.bits), ("SCALE_COLUMNS", format.scaleColumns),
+                ("COLUMNS", columns),
+            ],
+            grid: (
+                columns / Inkling2LevelKernels.simdgroupColumns * metalSimdWidth,
+                rows / Inkling2LevelFormat.bandRows, 1
+            ),
+            threadGroup: (metalSimdWidth, 1, 1),
+            outputShapes: [[rows, columns]], outputDTypes: [.float16])[0]
+    }
 }
 
 // MARK: - Kernels
@@ -138,12 +158,11 @@ let inkling2CodedScalarHeader = """
 
 private let levelHeader =
     inkling2CodedScalarHeader + """
-        // The dot product of `row` of a band with 256 columns of x, scaled.
-        template <int BITS, int SCALE_COLUMNS, typename T>
-        inline float level_dot(
-            const device uint* planes, const device half* scales, const device T* x, uint row,
-            const device uint* pairs) {
-            using A = typename coded_scalar<T>::type;
+        // Decodes 256 columns of `row` of a band: take(pair, levels) for each two neighbours in
+        // order, and take.run_end(run) after each run of columns that shares a scale.
+        template <int BITS, int SCALE_COLUMNS, typename Take>
+        inline void level_walk(
+            const device uint* planes, uint row, const device uint* pairs, thread Take& take) {
             constexpr bool SPLIT = BITS != 4;
             constexpr int LOW = SPLIT ? BITS - 1 : BITS;
             constexpr int PLANE_COLUMNS = 128 / LOW;
@@ -151,11 +170,8 @@ private let levelHeader =
             // Two planes of 32 rows of four words, and the high bits of both.
             constexpr int TILE_WORDS = 2 * 32 * (4 + HIGH_WORDS);
             constexpr int PAIRS_PER_WORD = 16 / LOW;
-            const device vec<T, 2>* v = (const device vec<T, 2>*)x;
-            float sum = 0.0f;
             #pragma clang loop unroll(full)
             for (int run = 0; run < 256 / SCALE_COLUMNS; run++) {
-                A run_sum = 0;
                 #pragma clang loop unroll(full)
                 for (int p = 0; p < SCALE_COLUMNS / PLANE_COLUMNS; p++) {
                     const int plane = run * (SCALE_COLUMNS / PLANE_COLUMNS) + p;
@@ -163,7 +179,6 @@ private let levelHeader =
                     const uint4 low = ((const device uint4*)(tile + plane % 2 * 128))[row];
                     #pragma clang loop unroll(full)
                     for (int w = 0; w < 4; w++) {
-                        const int column_pair = (plane * 4 + w) * PAIRS_PER_WORD;
                         uint high = 0;
                         if (SPLIT) {
                             const int bit = (plane % 2 * 4 + w) * 2 * PAIRS_PER_WORD;
@@ -175,16 +190,45 @@ private let levelHeader =
                             if (SPLIT) {
                                 index |= ((high >> (2 * i)) & 3) << (2 * LOW);
                             }
-                            run_sum += dot(
-                                vec<A, 2>(as_type<half2>(pairs[index])),
-                                vec<A, 2>(v[column_pair + i]));
+                            take((plane * 4 + w) * PAIRS_PER_WORD + i, as_type<half2>(pairs[index]));
                         }
                     }
                 }
-                sum += float(run_sum) * float(scales[run * 32 + row]);
+                take.run_end(run);
             }
-            return sum;
         }
+
+        // Adds up the products of the weights with x.
+        template <typename T>
+        struct level_dot {
+            using A = typename coded_scalar<T>::type;
+            const device vec<T, 2>* x;
+            const device half* scales;
+            uint row;
+            float sum;
+            A run_sum;
+
+            void operator()(int pair, half2 levels) thread {
+                run_sum += dot(vec<A, 2>(levels), vec<A, 2>(x[pair]));
+            }
+            void run_end(int run) thread {
+                sum += float(run_sum) * float(scales[run * 32 + row]);
+                run_sum = 0;
+            }
+        };
+
+        // Writes the weights.
+        template <int SCALE_COLUMNS>
+        struct level_store {
+            device half2* out;
+            const device half* scales;
+            uint row;
+
+            void operator()(int pair, half2 levels) thread {
+                out[pair] = levels * scales[2 * pair / SCALE_COLUMNS * 32 + row];
+            }
+            void run_end(int) thread {}
+        };
 
         """
 
@@ -196,10 +240,12 @@ private let levelProductsSource = """
         const uint band = threadgroup_position_in_grid.x;
         const size_t input = threadgroup_position_in_grid.y;
         threadgroup float sums[GROUPS * 32];
-        sums[sg * 32 + lane] = level_dot<BITS, SCALE_COLUMNS>(
-            payload + size_t(band * GROUPS + sg) * 256 * BITS,
-            scales + (band * GROUPS + sg) * (256 / SCALE_COLUMNS) * 32,
-            x + input * COLUMNS + sg * 256, lane, pairs);
+        level_dot<T> take = {
+            (const device vec<T, 2>*)(x + input * COLUMNS + sg * 256),
+            scales + (band * GROUPS + sg) * (256 / SCALE_COLUMNS) * 32, lane, 0.0f, 0};
+        level_walk<BITS, SCALE_COLUMNS>(
+            payload + size_t(band * GROUPS + sg) * 256 * BITS, lane, pairs, take);
+        sums[sg * 32 + lane] = take.sum;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0) {
             const uint row = band * 32 + lane;
@@ -214,6 +260,19 @@ private let levelProductsSource = """
         }
     """
 
+/// One simdgroup per 256 columns of a band of rows, one lane a row.
+private let levelUnpackSource = """
+        constexpr int GROUPS = COLUMNS / 256;
+        const uint lane = thread_index_in_simdgroup;
+        const uint group = threadgroup_position_in_grid.x;
+        const uint band = threadgroup_position_in_grid.y;
+        level_store<SCALE_COLUMNS> take = {
+            (device half2*)(out + size_t(band * 32 + lane) * COLUMNS + group * 256),
+            scales + (band * GROUPS + group) * (256 / SCALE_COLUMNS) * 32, lane};
+        level_walk<BITS, SCALE_COLUMNS>(
+            payload + size_t(band * GROUPS + group) * 256 * BITS, lane, pairs, take);
+    """
+
 private enum Inkling2LevelKernels {
     /// Columns one simdgroup multiplies.
     static let simdgroupColumns = 256
@@ -222,6 +281,10 @@ private enum Inkling2LevelKernels {
         name: "inkling2_level_products",
         inputNames: ["x", "payload", "scales", "pairs", "factor", "inputs"],
         outputNames: ["out"], source: levelProductsSource, header: levelHeader)
+
+    static let unpack = MLXFast.metalKernel(
+        name: "inkling2_level_unpack", inputNames: ["payload", "scales", "pairs"],
+        outputNames: ["out"], source: levelUnpackSource, header: levelHeader)
 
     private static let pairTables = Dictionary(
         uniqueKeysWithValues: Inkling2LevelFormat.allCases.map {

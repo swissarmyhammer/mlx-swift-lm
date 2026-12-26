@@ -47,6 +47,7 @@ struct Inkling2CodedRotationTests {
         let restored = SignedBlockHadamard(blockSize: size).inverse(mixed, signs: rotation.signs)
 
         #expect(codedError(matmul(rotation(x), coded.T), matmul(x, restored.T)) < 1e-5)
+        #expect(codedError(rotation.inverse(coded, outputDType: .float32), restored) < 1e-5)
         #expect(rotation(x.asType(.bfloat16)).dtype == .float16)
     }
 }
