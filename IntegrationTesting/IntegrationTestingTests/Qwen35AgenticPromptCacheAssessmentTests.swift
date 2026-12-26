@@ -5,6 +5,12 @@
 // shape an agent uses: one long user turn, then one tool call and one tool
 // result for each round, with thinking on and tools enabled on every round.
 //
+// Each tool round must give one tool call. The control model is too small to
+// choose the call every time, and its choice is no property of the prompt
+// cache, thus its rounds require the call (`GenerationOptions.toolCallingMode`).
+// The hybrid model chooses its calls: with a required call it loses its cache
+// position in some rounds (^0xxx4v8).
+//
 // The path under measurement is `MLXLanguageModel.Executor.respond`, thus the
 // numbers come from the CHANNEL (`updateUsage`) and from the executor's test
 // mirror (`GenerationEvent.completion`, which carries the prefill seconds the
@@ -106,10 +112,9 @@ private let queriedBayStride = 4
 /// `queriedBayStride`th bay from `firstQueriedBay`.
 private let queriedBays = (0 ..< queriedBayCount).map { firstQueriedBay + queriedBayStride * $0 }
 
-/// How many rounds the driver runs. Round 1 is the user turn; every round
-/// after it continues from a tool result, thus five rounds give four tool
-/// rounds.
-private let roundCount = 5
+/// How many rounds the driver runs: one tool round for each queried bay, and
+/// the round that answers from the last tool result.
+private let roundCount = queriedBayCount + 1
 
 /// Tokens the transcript must reach by the last round.
 private let minimumTranscriptTokenCount = 20_000
@@ -138,6 +143,9 @@ private let generatedTokenBudget = 2_048
 
 /// Divergent tokens decoded from each side of a ledger seam.
 private let divergenceReportTokenCount = 12
+
+/// The markup that opens a tool call of a Qwen model.
+private let toolCallOpener = "<tool_call>"
 
 /// Greedy decoding keeps a cached round and its cold control comparable.
 private let greedyTemperature = 0.0
@@ -192,7 +200,7 @@ private func makeStockTool() -> Transcript.ToolDefinition {
 /// - Parameter roundIndex: the zero-based round the call came from.
 /// - Returns: the tool result as JSON text.
 private func stockToolResult(roundIndex: Int) -> String {
-    let bay = queriedBays[min(roundIndex, queriedBays.count - 1)]
+    let bay = queriedBays[roundIndex]
     return #"{"bay":"bay \#(bay)","pallets":\#(palletCount),"status":"sealed"}"#
 }
 
@@ -217,16 +225,6 @@ private func makeStockReportPrompt() -> String {
         + "get_stock_level tool, one bay for each call, in that order. After the last "
         + "result, list the four stock levels in one sentence.\n"
         + makeStockReportRows()
-}
-
-/// The user turn that follows a round which answered in text instead of a
-/// tool call, thus the transcript still grows by one round.
-///
-/// - Parameter roundIndex: the zero-based round that answered.
-/// - Returns: the user turn.
-private func makeNextBayPrompt(roundIndex: Int) -> String {
-    let bay = queriedBays[min(roundIndex, queriedBays.count - 1)]
-    return "Now call get_stock_level for bay \(bay)."
 }
 
 /// A text segment entry helper.
@@ -375,25 +373,36 @@ private struct SessionDriver {
     let container: ModelContainer
     /// The greppable label of every line.
     let label: String
+    /// How a tool round comes to its call.
+    let toolCallingMode: GenerationOptions.ToolCallingMode
 
-    /// Greedy options with the round budget.
-    private var options: GenerationOptions {
-        GenerationOptions(
+    /// Greedy options with the round budget. A tool round calls in
+    /// `toolCallingMode`; the last round answers from the results.
+    ///
+    /// - Parameter roundIndex: the zero-based index of the round.
+    /// - Returns: the options.
+    private func options(roundIndex: Int) -> GenerationOptions {
+        var options = GenerationOptions(
             samplingMode: .greedy, temperature: greedyTemperature,
             maximumResponseTokens: generatedTokenBudget)
+        if queriedBays.indices.contains(roundIndex) {
+            options.toolCallingMode = toolCallingMode
+        }
+        return options
     }
 
     /// Runs one round on `entries` and measures it.
     ///
     /// - Parameters:
     ///   - entries: the transcript of the round.
-    ///   - number: the one-based round number.
+    ///   - roundIndex: the zero-based index of the round.
     /// - Returns: the measurement.
-    func runRound(entries: [Transcript.Entry], number: Int) async throws -> RoundMeasurement {
+    func runRound(entries: [Transcript.Entry], roundIndex: Int) async throws -> RoundMeasurement {
+        let number = roundIndex + 1
         let request = makeExecutorRequest(
             transcript: Transcript(entries: entries),
             enabledTools: [makeStockTool()],
-            generationOptions: options,
+            generationOptions: options(roundIndex: roundIndex),
             contextOptions: ContextOptions(reasoningLevel: .moderate))
         let key = try #require(
             MLXLanguageModel.Executor.sessionCacheKey(
@@ -446,35 +455,28 @@ private struct SessionDriver {
             sharedPrefixLength: shared, renderTail: renderTail, ledgerTail: ledgerTail)
     }
 
-    /// The entries the round adds to the transcript: its reasoning, then its
-    /// tool call and the tool's answer, or its text and the next user turn.
+    /// The entries a tool round adds to the transcript: its reasoning, its
+    /// tool call and the tool's answer.
     ///
     /// - Parameters:
     ///   - round: the finished round.
     ///   - roundIndex: the zero-based index of the round.
     /// - Returns: the entries to append.
     func entriesAdded(by round: RoundMeasurement, roundIndex: Int) throws -> [Transcript.Entry] {
-        var added: [Transcript.Entry] = []
-        if !round.reasoning.isEmpty {
-            added.append(.reasoning(Transcript.Reasoning(segments: [textSegment(round.reasoning)])))
-        }
-        if let call = round.toolCall {
-            let toolCall = Transcript.ToolCall(
-                id: call.id, toolName: call.name,
-                arguments: try GeneratedContent(json: call.arguments))
-            added.append(
-                .toolCalls(Transcript.ToolCalls(id: "toolcalls_\(roundIndex)", [toolCall])))
-            added.append(
-                .toolOutput(
-                    Transcript.ToolOutput(
-                        id: call.id, toolName: call.name,
-                        segments: [textSegment(stockToolResult(roundIndex: roundIndex))])))
-            return added
-        }
-        let text = round.text.isEmpty ? "(no answer)" : round.text
-        added.append(.response(Transcript.Response(assetIDs: [], segments: [textSegment(text)])))
-        added.append(promptEntry(makeNextBayPrompt(roundIndex: roundIndex)))
-        return added
+        let call = try #require(
+            round.toolCall, "\(label): round \(round.number) gave no tool call")
+        let reasoning: [Transcript.Entry] =
+            round.reasoning.isEmpty
+            ? [] : [.reasoning(Transcript.Reasoning(segments: [textSegment(round.reasoning)]))]
+        let toolCall = Transcript.ToolCall(
+            id: call.id, toolName: call.name, arguments: try GeneratedContent(json: call.arguments))
+        return reasoning + [
+            .toolCalls(Transcript.ToolCalls(id: "toolcalls_\(roundIndex)", [toolCall])),
+            .toolOutput(
+                Transcript.ToolOutput(
+                    id: call.id, toolName: call.name,
+                    segments: [textSegment(stockToolResult(roundIndex: roundIndex))])),
+        ]
     }
 
     /// Runs every round of one session.
@@ -484,18 +486,19 @@ private struct SessionDriver {
     {
         var entries = [instructionsEntry(), promptEntry(makeStockReportPrompt())]
         var rounds: [RoundMeasurement] = []
-        var lastEntries = entries
         for roundIndex in 0 ..< roundCount {
-            lastEntries = entries
-            let round = try await runRound(entries: entries, number: roundIndex + 1)
+            let round = try await runRound(entries: entries, roundIndex: roundIndex)
             report(round)
             rounds.append(round)
-            entries += try entriesAdded(by: round, roundIndex: roundIndex)
+            if queriedBays.indices.contains(roundIndex) {
+                entries += try entriesAdded(by: round, roundIndex: roundIndex)
+            }
         }
-        return (rounds, lastEntries)
+        return (rounds, entries)
     }
 
-    /// Runs `entries` once more in a session the store has never seen.
+    /// Runs `entries`, the transcript of the last round, once more in a session
+    /// the store has never seen.
     ///
     /// - Parameter entries: the transcript to run cold. Its first entry is
     ///   replaced by a new instructions entry with the same content, thus the
@@ -503,7 +506,7 @@ private struct SessionDriver {
     /// - Returns: the measurement.
     func runCold(entries: [Transcript.Entry]) async throws -> RoundMeasurement {
         let cold = [instructionsEntry()] + entries.dropFirst()
-        let round = try await runRound(entries: cold, number: 0)
+        let round = try await runRound(entries: cold, roundIndex: coldControlRoundIndex)
         report(round, name: "cold control")
         return round
     }
@@ -550,7 +553,9 @@ struct Qwen35AgenticPromptCacheAssessmentTests {
     /// same tokens as a cold one.
     @Test func hybridModelCarriesThePromptCacheAcrossToolRounds() async throws {
         guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
-        try await measure(label: hybridLabel) { makeReasoningTestModel(hybridModel) }
+        try await measure(label: hybridLabel, toolCallingMode: .allowed) {
+            makeReasoningTestModel(hybridModel)
+        }
     }
 
     /// Five rounds on the hybrid model with a spill to disk after each round:
@@ -567,7 +572,7 @@ struct Qwen35AgenticPromptCacheAssessmentTests {
     /// The same driver on the pure-attention control.
     @Test func controlModelCarriesThePromptCacheAcrossToolRounds() async throws {
         guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
-        try await measure(label: "qwen3-4b") {
+        try await measure(label: "qwen3-4b", toolCallingMode: .required) {
             // Built from the registry configuration, the way
             // `MultiTurnToolCallingTests` builds it, thus it carries the
             // family's `extraEOSTokens`. The configuration names
@@ -584,14 +589,19 @@ struct Qwen35AgenticPromptCacheAssessmentTests {
     ///
     /// - Parameters:
     ///   - label: the greppable label of every line.
+    ///   - toolCallingMode: how a tool round comes to its call.
     ///   - makeModel: builds the model under measurement.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    private func measure(label: String, makeModel: () -> MLXLanguageModel) async throws {
+    private func measure(
+        label: String, toolCallingMode: GenerationOptions.ToolCallingMode,
+        makeModel: () -> MLXLanguageModel
+    ) async throws {
         await releaseAllGPUMemory()
         let model = makeModel()
         let driver = SessionDriver(
             model: model, executor: try makeMLXExecutor(for: model),
-            container: try await model.loadContainer(), label: label)
+            container: try await model.loadContainer(), label: label,
+            toolCallingMode: toolCallingMode)
 
         let session = try await driver.runSession()
         let cachedRound = session.rounds[coldControlRoundIndex]
@@ -629,10 +639,11 @@ struct Qwen35AgenticPromptCacheAssessmentTests {
         let executor = try makeMLXExecutor(for: model)
         let container = try await model.loadContainer()
         let diskDriver = SessionDriver(
-            model: model, executor: executor, container: container, label: "\(hybridLabel) disk")
+            model: model, executor: executor, container: container, label: "\(hybridLabel) disk",
+            toolCallingMode: .allowed)
         let memoryDriver = SessionDriver(
             model: model, executor: executor, container: container,
-            label: "\(hybridLabel) memory")
+            label: "\(hybridLabel) memory", toolCallingMode: .allowed)
 
         let diskRounds = try await runSession(
             diskDriver, memoryBudgetBytes: diskOnlyMemoryBudgetBytes)
@@ -750,11 +761,15 @@ struct Qwen35AgenticPromptCacheAssessmentTests {
             """)
     }
 
-    /// Holds that the rounds emitted one tool call for each queried bay.
+    /// Holds that each tool round gave a call of the stock tool, with none of
+    /// its markup left in the text.
     private func expectToolRounds(_ rounds: [RoundMeasurement], label: String) {
-        #expect(
-            rounds.filter { $0.toolCall != nil }.count >= queriedBays.count,
-            "\(label): fewer than \(queriedBays.count) rounds emitted a tool call")
+        for round in rounds.prefix(queriedBays.count) {
+            #expect(round.toolCall?.name == stockToolName, "\(label): round \(round.number)")
+            #expect(
+                !round.text.contains(toolCallOpener),
+                "\(label): round \(round.number) left <<<\(round.text)>>> beside its call")
+        }
     }
 
     /// Holds that each round after the first found the cache of the round
