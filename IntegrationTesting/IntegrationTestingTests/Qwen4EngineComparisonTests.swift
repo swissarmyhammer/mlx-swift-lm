@@ -43,6 +43,10 @@ extension ModelLoadingSuite {
         /// Tokens enough for a rate of drafts that one easy passage does not set.
         private static let draftingBench = DecodeSpeedBench(label: bench.label, decodedTokens: 256)
 
+        /// The prompts the draft settings are compared on.
+        private static let draftedWorkloads =
+            Qwen4Workload.all + Qwen4Workload.heldOut + [.longCode]
+
         /// Plain decode, the MTP head in short rounds and in the longest the target verifies, and
         /// the DFlash 2 draft in those, without and with the confidence floor of its fewest
         /// wasted drafts on ``Qwen4Workload/all``.
@@ -62,7 +66,7 @@ extension ModelLoadingSuite {
 
         @Test(
             "Greedy decode speed of the oQ4e checkpoint, plain, with its MTP head and with DFlash 2",
-            arguments: Qwen4Workload.all + Qwen4Workload.heldOut + [.longCode])
+            arguments: draftedWorkloads)
         func oQ4eDecode(workload: Qwen4Workload) async throws {
             try await Self.compare(Self.draftings, .oQ4e, workload)
         }
@@ -146,7 +150,7 @@ extension ModelLoadingSuite {
 
         @Test(
             "Confidence of each drafter and accepted length at each position",
-            arguments: Qwen4Workload.all)
+            arguments: draftedWorkloads)
         func draftConfidence(workload: Qwen4Workload) async throws {
             for (name, profile, tokenizer) in try await Self.draftProfiles() {
                 try profile.traceConfidence(
