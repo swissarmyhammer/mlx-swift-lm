@@ -44,37 +44,6 @@ import Tokenizers
 @testable import MLXLLM
 @testable import MLXLMCommon
 
-/// The agreement of next-token logits with reference logits, row by row.
-struct LogitAgreement: CustomStringConvertible {
-    /// The KL divergence of each row from its reference row, in nats.
-    let divergences: [Float]
-    /// The share of the rows whose best token is the best token of the reference.
-    let topTokenAgreement: Double
-
-    var meanDivergence: Float { divergences.reduce(0, +) / Float(divergences.count) }
-    /// The geometric mean of the divergences. A smaller one than the floor is rounding of the
-    /// float32 comparison itself.
-    var typicalDivergence: Float {
-        exp(divergences.map { log(max($0, 1e-6)) }.reduce(0, +) / Float(divergences.count))
-    }
-    var largestDivergence: Float { divergences.max() ?? 0 }
-
-    /// Compares `logits` with `reference`, both `[rows, vocabulary]`.
-    init(of logits: MLXArray, reference: MLXArray) {
-        let expected = logSoftmax(reference.asType(.float32), axis: -1)
-        let actual = logSoftmax(logits.asType(.float32), axis: -1)
-        divergences = (exp(expected) * (expected - actual)).sum(axis: -1).asArray(Float.self)
-        topTokenAgreement = Double(
-            (argMax(expected, axis: -1) .== argMax(actual, axis: -1))
-                .asType(.float32).mean().item(Float.self))
-    }
-
-    var description: String {
-        "typical KL \(typicalDivergence), mean KL \(meanDivergence), largest KL "
-            + "\(largestDivergence), same best token \(topTokenAgreement)"
-    }
-}
-
 extension ModelLoadingSuite {
     @Suite(.serialized)
     struct Qwen4DecodeAccuracyTests {
@@ -97,19 +66,12 @@ extension ModelLoadingSuite {
         /// near the scored steps, so that they miss it after a long context too.
         private static let omittedTokenFromEnd = 10
 
-        /// A measure of the divergence of a text, and the most a decode may have of it over the
-        /// decode it is held to, on the same tokens, as the geometric mean over the texts. The
-        /// compiled paths stay below the limit over the operations, and the damaged one goes
-        /// above it over the compiled decode.
-        private struct Measure {
-            let name: String
-            let value: (LogitAgreement) -> Float
-            let limit: Float
-        }
-
+        /// The most a decode may have of each measure over the decode it is held to, on the same
+        /// tokens. The compiled paths stay below the limit over the operations, and the damaged one
+        /// goes above it over the compiled decode.
         private static let measures = [
-            Measure(name: "typical", value: \.typicalDivergence, limit: 1.14),
-            Measure(name: "mean", value: \.meanDivergence, limit: 1.35),
+            DivergenceMeasure(name: "typical", value: \.typicalDivergence, limit: 1.14),
+            DivergenceMeasure(name: "mean", value: \.meanDivergence, limit: 1.35),
         ]
 
         /// The decodes the suite compares.
@@ -214,18 +176,15 @@ extension ModelLoadingSuite {
                     agreements[path, default: []].append(agreement)
                 }
             }
-            /// The ratio of the divergences of two paths, as the geometric mean over the texts.
-            func ratio(_ measure: Measure, of path: Path, over baseline: Path) throws -> Float {
-                let pairs = zip(try #require(agreements[path]), try #require(agreements[baseline]))
-                let logs = pairs.map { log(measure.value($0) / measure.value($1)) }
-                let count = Float(logs.count)
-                let mean = logs.reduce(0, +) / count
-                let deviation = sqrt(
-                    logs.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / (count - 1))
+            func ratio(_ measure: DivergenceMeasure, of path: Path, over baseline: Path) throws
+                -> Float
+            {
+                let ratio = measure.ratio(
+                    of: try #require(agreements[path]), over: try #require(agreements[baseline]))
                 print(
                     "QWEN4 ACCURACY: \(measure.name) divergence of \(path) over \(baseline): "
-                        + "\(exp(mean)), deviation of the logarithm between texts \(deviation)")
-                return exp(mean)
+                        + "\(ratio)")
+                return ratio.mean
             }
             for measure in measures {
                 #expect(try ratio(measure, of: .compiled, over: .operations) < measure.limit)
@@ -352,26 +311,20 @@ extension ModelLoadingSuite {
         }
 
         /// The logits after each scored token but the last, of an uncached forward pass with float32 activations.
-        /// The quantized weights stay as they are; the scales, biases and norms that set the
-        /// precision of the activations become float32, and TF32 is off while the pass runs.
         private static func referenceLogits(of texts: [Text], _ checkpoint: ModelConfiguration)
             async throws -> [MLXArray]
         {
             // Not the shared model: this one changes its weights.
             let model = try await load(checkpoint).model
-            model.update(
-                parameters: model.mapParameters { $0.dtype == .bfloat16 ? $0.asType(.float32) : $0 }
-            )
-            eval(model)
-            try MLXSetting.tf32.set(false)
-            defer { try? MLXSetting.tf32.set(true) }
-            return texts.map { text in
-                let last = text.tokens.count - 1
-                let logits = model(batch(text.tokens), cache: nil)[
-                    0, (last - scoredSteps + 1) ..< last]
-                precondition(logits.dtype == .float32, "the reference runs in float32")
-                eval(logits)
-                return logits
+            return try withFloat32Activations(of: model) {
+                texts.map { text in
+                    let last = text.tokens.count - 1
+                    let logits = model(batch(text.tokens), cache: nil)[
+                        0, (last - scoredSteps + 1) ..< last]
+                    precondition(logits.dtype == .float32, "the reference runs in float32")
+                    eval(logits)
+                    return logits
+                }
             }
         }
 
