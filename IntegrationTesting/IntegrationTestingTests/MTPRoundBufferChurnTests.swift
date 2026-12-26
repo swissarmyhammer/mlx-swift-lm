@@ -1,8 +1,7 @@
 // Copyright © 2026 Apple Inc.
 //
-// Measures the MLX buffers that one MTP round of Qwen3.8-27B-4bit with its 4-bit MTP head
-// allocates and gives back, at 2k, 32k and 100k context tokens, on the text load path
-// (`LLMModelFactory`). The cadence that clears the buffer pool is off, and the pool is cleared
+// Measures the MLX buffers that one MTP round of Qwen4-35B-A3B-affine8-mtp with its MTP
+// head allocates and gives back, at 2k, 32k and 100k context tokens. The cadence that clears the buffer pool is off, and the pool is cleared
 // before each step, so the pool after a step holds the bytes the step freed and did not take
 // back. Each round line also states the bytes of the sources the cache shapes predict: the
 // recurrent snapshot slots of the gated delta net layers, their states after the verify, the
@@ -15,14 +14,8 @@
 // `MTP ROUND CHURN:` prefix.
 
 import Foundation
-import HuggingFace
-import IntegrationTestHelpers
 import MLX
-import MLXHuggingFace
-import MLXLLM
-import MLXVLM
 import Testing
-import Tokenizers
 import os
 
 @testable import MLXLMCommon
@@ -34,16 +27,10 @@ private let churnLog = Logger(
 /// The prefix of every measurement line.
 private let churnPrefix = "MTP ROUND CHURN:"
 
-private let churnTargetID = "mlx-community/Qwen3.8-27B-4bit"
-private let churnDrafterID = "mlx-community/Qwen3.8-27B-MTP-4bit"
-
-/// Whether the target and the drafter are local. Asking loads nothing.
-private let churnPairIsLocal =
-    hfSnapshotDir(modelId: churnTargetID) != nil && hfSnapshotDir(modelId: churnDrafterID) != nil
-
 private let bytesPerMebibyte = 1_048_576.0
 
-/// The arrays of a gated delta net layer's `MambaCache`: its conv state, then its recurrent state.
+/// The arrays of a gated delta net layer's `MambaCache` that a verify snapshots: its conv state,
+/// then its recurrent state. A layer with an n-gram embedding keeps its own slots after them.
 private enum GatedDeltaStateSlot {
     static let conv = 0
     static let recurrent = 1
@@ -76,12 +63,12 @@ private struct PredictedBytes {
         var states = 0
         var keyValueBuffers = 0
         var largest = 0
-        for layer in cache {
+        for layer in cache.map(attentionCache) {
             if let mamba = layer as? MambaCache {
                 let arrays = mamba.innerState()
                 let stateBytes = arrays.reduce(0) { $0 + $1.nbytes }
                 states += stateBytes
-                if arrays.count == GatedDeltaStateSlot.count {
+                if arrays.count >= GatedDeltaStateSlot.count {
                     let conv = arrays[GatedDeltaStateSlot.conv]
                     let recurrent = arrays[GatedDeltaStateSlot.recurrent]
                     let convRowBytes = conv.nbytes / max(conv.dim(1), 1)
@@ -149,16 +136,9 @@ struct MTPRoundBufferChurnTests {
         return text + "\n\nContinue the list with the next forty items, in the same format."
     }
 
-    @Test(.enabled(if: churnPairIsLocal), arguments: contextTokenCounts)
+    @Test(.enabled(if: qwen4MoEAffine8MTP.isLocal), arguments: contextTokenCounts)
     func bytesOfEachRound(contextTokenCount: Int) async throws {
-        let context = try await LLMModelFactory.shared.load(
-            from: #hubDownloader(), using: #huggingFaceTokenizerLoader(),
-            configuration: ModelConfiguration(id: churnTargetID))
-        await Qwen35TextMTPRegistration.register()
-        let drafter = try await MTPDrafterModelFactory.shared.load(
-            from: #hubDownloader(), using: #huggingFaceTokenizerLoader(),
-            configuration: ModelConfiguration(id: churnDrafterID)
-        ).model
+        let (context, drafter) = try await loadQwen4MoEAffine8MTP()
         let tokenizer: any MLXLMCommon.Tokenizer = context.tokenizer
         let text = Self.prompt(
             tokenCount: contextTokenCount,
@@ -244,15 +224,6 @@ struct MTPRoundBufferChurnTests {
 
     // MARK: - Decode rate and resident memory
 
-    /// The load paths of the decode rate measurement.
-    enum LoadPath: String, CaseIterable, Sendable {
-        /// `LLMModelFactory` and the text `Qwen35` target, with the text drafter.
-        case text
-        /// `VLMModelFactory` and the vision-language `Qwen35` target the FoundationModels router
-        /// loads, with the vision-language drafter.
-        case router
-    }
-
     /// The tokens each decode of the rate measurement writes.
     private static let rateDecodeTokenCount = 512
 
@@ -286,39 +257,12 @@ struct MTPRoundBufferChurnTests {
             peakBytes: Memory.peakMemory, activeBytes: Memory.activeMemory)
     }
 
-    /// Loads the target and the drafter of `path`.
-    private static func load(_ path: LoadPath) async throws -> (
-        context: ModelContext, drafter: any MTPDrafterModel
-    ) {
-        let configuration = ModelConfiguration(id: churnTargetID)
-        let context: ModelContext
-        let drafterFactory: MTPDrafterModelFactory
-        switch path {
-        case .text:
-            context = try await LLMModelFactory.shared.load(
-                from: #hubDownloader(), using: #huggingFaceTokenizerLoader(),
-                configuration: configuration)
-            await Qwen35TextMTPRegistration.register()
-            drafterFactory = .shared
-        case .router:
-            context = try await VLMModelFactory.shared.load(
-                from: #hubDownloader(), using: #huggingFaceTokenizerLoader(),
-                configuration: configuration)
-            await Qwen35VLMMTPRegistration.register()
-            drafterFactory = .visionLanguage
-        }
-        let drafter = try await drafterFactory.load(
-            from: #hubDownloader(), using: #huggingFaceTokenizerLoader(),
-            configuration: ModelConfiguration(id: churnDrafterID)
-        ).model
-        return (context, drafter)
-    }
-
     /// Greedy MTP and plain decode rates and resident memory at each context of
-    /// ``contextTokenCounts``, on `path`. Plain decode is the noise floor of a comparison of two
+    /// ``contextTokenCounts``. Plain decode is the noise floor of a comparison of two
     /// builds.
-    private func measureDecodeRates(on path: LoadPath) async throws {
-        let (context, drafter) = try await Self.load(path)
+    @Test(.enabled(if: qwen4MoEAffine8MTP.isLocal))
+    func decodeRates() async throws {
+        let (context, drafter) = try await loadQwen4MoEAffine8MTP()
         let tokenizer: any MLXLMCommon.Tokenizer = context.tokenizer
         let countTokens = { (text: String) in
             tokenizer.encode(text: text, addSpecialTokens: false).count
@@ -363,7 +307,7 @@ struct MTPRoundBufferChurnTests {
                 .offset
             log(
                 """
-                rate \(path) context \(contextTokenCount): MTP \(String(format: "%.2f", mtp.tokensPerSecond)) \
+                rate context \(contextTokenCount): MTP \(String(format: "%.2f", mtp.tokensPerSecond)) \
                 tok/s, plain \(String(format: "%.2f", plain.tokensPerSecond)) tok/s; MTP peak \
                 \(mebibytes(mtp.peakBytes)) MiB active \(mebibytes(mtp.activeBytes)) MiB, plain \
                 peak \(mebibytes(plain.peakBytes)) MiB active \(mebibytes(plain.activeBytes)) MiB; \
@@ -374,15 +318,5 @@ struct MTPRoundBufferChurnTests {
             #expect(mtp.tokens.count == Self.rateDecodeTokenCount)
             #expect(plain.tokens.count == Self.rateDecodeTokenCount)
         }
-    }
-
-    @Test(.enabled(if: churnPairIsLocal))
-    func textPathDecodeRate() async throws {
-        try await measureDecodeRates(on: .text)
-    }
-
-    @Test(.enabled(if: churnPairIsLocal))
-    func routerPathDecodeRate() async throws {
-        try await measureDecodeRates(on: .router)
     }
 }

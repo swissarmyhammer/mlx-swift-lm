@@ -1,7 +1,7 @@
 // Copyright © 2026 Apple Inc.
 //
 // Real-weights measurement of the executor prompt cache across TOOL ROUNDS on
-// a Qwen 3.5 hybrid checkpoint, `mlx-community/Qwen3.8-27B-mxfp4`, in the
+// a Qwen 3.5 hybrid checkpoint, `mlx-community/Qwen3.5-9B-4bit`, in the
 // shape an agent uses: one long user turn, then one tool call and one tool
 // result for each round, with thinking on and tools enabled on every round.
 //
@@ -77,13 +77,13 @@ private let measurementLog = Logger(
 
 /// The hybrid checkpoint under measurement. It must already stand in the
 /// local Hugging Face cache; this suite downloads nothing.
-private let hybridModelID = "mlx-community/Qwen3.8-27B-mxfp4"
+private let hybridModel = qwen35NineBillionFourBit
 
 /// The pure-attention control.
 private let controlModelID = TestFixtures.qwen3ModelID
 
 /// The per-test time limit, in minutes. One measurement runs five rounds of
-/// a 27B model over a prompt of twenty thousand tokens, and then one cold
+/// a 9B model over a prompt of twenty thousand tokens, and then one cold
 /// control of the last round. The disk test runs the five rounds two times,
 /// and each prefill after round 1 feeds the new tail alone.
 private let suiteTimeLimitMinutes = 90
@@ -159,7 +159,7 @@ private let diskOnlyMemoryBudgetBytes = 0
 private let unlimitedMemoryBudgetBytes = Int.max
 
 /// The label of the hybrid model in every measurement line.
-private let hybridLabel = "qwen3.8-27b"
+private let hybridLabel = "qwen3.5-9b"
 
 /// The system turn of the agent. The tool name is `stockToolName`, which
 /// `DeepseekV4IntegrationTests.swift` declares for the whole target.
@@ -553,7 +553,7 @@ struct Qwen35AgenticPromptCacheAssessmentTests {
     /// same tokens as a cold one.
     @Test func hybridModelCarriesThePromptCacheAcrossToolRounds() async throws {
         guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
-        try await measure(label: hybridLabel) { makeReasoningTestModel(hybridModelID) }
+        try await measure(label: hybridLabel) { makeReasoningTestModel(hybridModel) }
     }
 
     /// Five rounds on the hybrid model with a spill to disk after each round:
@@ -627,7 +627,7 @@ struct Qwen35AgenticPromptCacheAssessmentTests {
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     private func compareDiskRunWithMemoryRun() async throws {
         await releaseAllGPUMemory()
-        let model = makeReasoningTestModel(hybridModelID)
+        let model = makeReasoningTestModel(hybridModel)
         try model.requireLocalWeights()
         let executor = try makeMLXExecutor(for: model)
         let container = try await model.loadContainer()

@@ -6,6 +6,30 @@ import MLXLMCommon
 import MLXNN
 import MLXVLM
 
+/// How the chat template of a Qwen generation writes a think block, and the protocol that reads it.
+public struct QwenThinkFormat: Sendable {
+    /// The text that opens a think block, which also ends a generation prompt with thinking on.
+    public let open: String
+    /// The text between the reasoning and the answer, which the model writes too.
+    public let close: String
+    /// The protocol the models of the generation declare.
+    public let reasoningProtocol: ReasoningConfig
+
+    /// The closed, empty block that ends a generation prompt with thinking off.
+    public var closedBlock: String { open + close }
+
+    /// A think block that holds `reasoning`.
+    public func block(_ reasoning: String) -> String { open + reasoning + close }
+
+    /// Qwen 3.5 to 3.8: each tag stands on its own line.
+    public static let qwen35 = QwenThinkFormat(
+        open: "<think>\n", close: "\n</think>\n\n", reasoningProtocol: QwenReasoningProtocol.qwen35)
+
+    /// Qwen4: no text stands between the tags, the reasoning and the answer.
+    public static let qwen4 = QwenThinkFormat(
+        open: "<think>", close: "</think>", reasoningProtocol: QwenReasoningProtocol.qwen4)
+}
+
 /// Exercises Qwen's real templates with scripted tokens and no model weights.
 public enum QwenReasoningTemplateTests {
     public enum Continuation: Sendable, CaseIterable {
@@ -15,7 +39,7 @@ public enum QwenReasoningTemplateTests {
     private static let reasoning = "Read the requested line."
     private static let result = "Qwen structured continuation fixture."
     private static let context: [String: any Sendable] = [
-        "enable_thinking": true, "preserve_thinking": true, "reasoning_effort": "medium",
+        "enable_thinking": true, "preserve_thinking": true, "reasoning_effort": "low",
     ]
     private static let call = ToolCall(
         function: .init(
@@ -52,9 +76,9 @@ public enum QwenReasoningTemplateTests {
         guard condition else { throw IntegrationTestFailure(message) }
     }
 
-    public static func importedHistory(tokenizer: any Tokenizer, supportsInlineReasoning: Bool)
-        throws
-    {
+    public static func importedHistory(
+        tokenizer: any Tokenizer, format: QwenThinkFormat, supportsInlineReasoning: Bool
+    ) throws {
         let generator = Qwen3VLMessageGenerator()
         let assistant = Chat.Message.assistant(
             "<think>\n\(reasoning)\n</think>\n\n", toolCalls: [call])
@@ -66,7 +90,7 @@ public enum QwenReasoningTemplateTests {
             messages: normalized, tools: tools, additionalContext: context)
         let text = tokenizer.decode(tokenIds: tokens, skipSpecialTokens: false)
         try check(
-            text.contains("<think>\n\(reasoning)\n</think>\n\n" + wireCall()),
+            text.contains(format.block(reasoning) + wireCall()),
             "The real Qwen template did not reconstruct completed reasoning and all arguments")
 
         let inlineTokens = try tokenizer.applyChatTemplate(
@@ -78,14 +102,14 @@ public enum QwenReasoningTemplateTests {
         } else {
             try check(
                 tokens != inlineTokens,
-                "The Qwen 3.8 fixture no longer reproduces inline reasoning loss")
+                "The Qwen4 fixture no longer reproduces inline reasoning loss")
         }
 
         let userOnly = try tokenizer.applyChatTemplate(
             messages: generator.generate(messages: [.user("Read README.md.")]),
             tools: tools, additionalContext: context)
         let generated = tokenizer.encode(
-            text: reasoning + "\n</think>\n\n" + wireCall() + "<|im_end|>",
+            text: reasoning + format.close + wireCall() + "<|im_end|>",
             addSpecialTokens: false)
         try check(
             tokens.starts(with: userOnly + generated),
@@ -93,7 +117,7 @@ public enum QwenReasoningTemplateTests {
         if !supportsInlineReasoning {
             try check(
                 !inlineTokens.starts(with: userOnly + generated),
-                "The inline Qwen 3.8 assistant mapping unexpectedly preserved the cached prefix")
+                "The inline Qwen4 assistant mapping unexpectedly preserved the cached prefix")
         }
 
         // ChatSession records a turn of a prompt-primed generation with its
@@ -127,7 +151,7 @@ public enum QwenReasoningTemplateTests {
             ]), tools: nil, additionalContext: context)
         try check(
             tokenizer.decode(tokenIds: empty, skipSpecialTokens: false)
-                .contains("<think>\n\n</think>\n\nAnswer<|im_end|>"),
+                .contains(format.closedBlock + "Answer<|im_end|>"),
             "An empty completed reasoning block changed the template's history")
 
         let completed: [Chat.Message] = [
@@ -146,17 +170,19 @@ public enum QwenReasoningTemplateTests {
 
         var disabledContext = context
         disabledContext["enable_thinking"] = false
+        // Qwen4 refuses a named level beside thinking off.
+        disabledContext["reasoning_effort"] = nil
         let disabled = try tokenizer.applyChatTemplate(
             messages: generator.generate(messages: [.user("First")]), tools: nil,
             additionalContext: disabledContext)
         try check(
             tokenizer.decode(tokenIds: disabled, skipSpecialTokens: false)
-                .hasSuffix("<think>\n\n</think>\n\n"),
+                .hasSuffix(format.closedBlock),
             "enable_thinking=false changed the model's generation prompt")
     }
 
     public static func liveContinuation(
-        tokenizer: any Tokenizer, variant: Continuation
+        tokenizer: any Tokenizer, format: QwenThinkFormat, variant: Continuation
     ) async throws {
         guard let eos = tokenizer.convertTokenToId("<|im_end|>") else {
             throw IntegrationTestFailure("Missing Qwen end-of-message token")
@@ -165,18 +191,18 @@ public enum QwenReasoningTemplateTests {
         switch variant {
         case .canonical, .reorderedParameters:
             firstOutput =
-                reasoning + "\n</think>\n\n"
+                reasoning + format.close
                 + wireCall(reordered: variant == .reorderedParameters)
         case .noncanonicalWhitespace:
-            firstOutput = reasoning + "  \n</think>\n\n" + wireCall()
+            firstOutput = reasoning + "  " + format.close + wireCall()
         case .implicitEnd:
             firstOutput = reasoning + "\n" + wireCall()
         case .incomplete:
             firstOutput = "Unfinished reasoning"
         }
         let scriptedText = [
-            firstOutput, firstOutput, "Done.\n</think>\n\n" + result,
-            "Done.\n</think>\n\nSecond answer.",
+            firstOutput, firstOutput, "Done." + format.close + result,
+            "Done." + format.close + "Second answer.",
         ]
         let scripts = scriptedText.map {
             tokenizer.encode(text: $0, addSpecialTokens: false) + [eos]
@@ -186,9 +212,9 @@ public enum QwenReasoningTemplateTests {
         let processor = RecordingProcessor(tokenizer: tokenizer)
         let configuration = ModelConfiguration(
             id: "qwen-reasoning-template-test", eosTokenIds: [eos], toolCallFormat: .qwen35,
-            // The protocol that the Qwen 3.8 model declares: ChatSession
-            // records the reasoning of each turn apart from its content.
-            reasoningConfig: QwenReasoningProtocol.qwen35)
+            // The protocol that the model declares: ChatSession records the
+            // reasoning of each turn apart from its content.
+            reasoningConfig: format.reasoningProtocol)
         let session = ChatSession(
             ModelContext(
                 configuration: configuration, model: model, processor: processor,
@@ -244,9 +270,18 @@ public enum QwenReasoningTemplateTests {
             let endOfTurn = secondPrompt.indices.dropFirst(firstPrompt.count)
                 .first { secondPrompt[$0] == eos }
             let renderedTail = endOfTurn.map { Array(secondPrompt[($0 + 1)...]) } ?? []
+            // The second turn writes the tokens of the first again, thus the
+            // caches end at the kept turn, the tail and those tokens. The
+            // render can be shorter than the kept turn, because it trims the
+            // whitespace of the reasoning, so its counts cannot show this.
+            let written = firstCachedCount - firstPrompt.count
             try check(
-                second.info?.cachedPromptTokenCount == firstCachedCount,
-                "The session did not keep the tokens of the committed turn")
+                model.lastOffset == firstCachedCount + renderedTail.count + written,
+                """
+                The session did not keep the tokens of the committed turn: the caches end at \
+                \(model.lastOffset), after \(firstCachedCount) kept, \(renderedTail.count) fed and \
+                \(written) written
+                """)
             try check(
                 !renderedTail.isEmpty && second.info?.promptTokenCount == renderedTail.count,
                 "The model did not receive only the render after the committed turn")

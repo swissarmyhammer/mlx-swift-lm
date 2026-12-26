@@ -7,12 +7,13 @@
 // `speculation`. Run it in Release:
 // `xcodebuild test -project IntegrationTesting/IntegrationTesting.xcodeproj -scheme IntegrationTesting -destination 'platform=macOS,arch=arm64' -configuration Release ENABLE_TESTABILITY=YES ONLY_ACTIVE_ARCH=YES -only-testing:IntegrationTestingTests/Qwen4MoEGuidedMTPParityTests`
 //
-// Measured on 2026-12-19 at revision 8a329cce: the two turns write the same 37 tokens, then
-// plain writes " data" and MTP " and", where plain's two best constrained logits lie 0.25 apart.
-// A replay of plain decode, which prefills the render in one forward, puts the same two tokens
-// 0.75 apart, and every verify shape a round can run (row 0 to 5 of a forward of 2 to 6 tokens)
-// puts them 0.625 to 1.0 apart: the history of the cache alone moves this gap by more than
-// plain's margin. MTP output equals plain greedy guided output only up to such near ties.
+// Measured on 2026-12-19 at revision 8a329cce, before the suites shared one pin: the two turns
+// write the same 37 tokens, then plain writes " data" and MTP " and", where plain's two best
+// constrained logits lie 0.25 apart. A replay of plain decode, which prefills the render in one
+// forward, puts the same two tokens 0.75 apart, and every verify shape a round can run (row 0
+// to 5 of a forward of 2 to 6 tokens) puts them 0.625 to 1.0 apart: the history of the cache
+// alone moves this gap by more than plain's margin. MTP output equals plain greedy guided
+// output only up to such near ties.
 //
 // The measurement lines go to the unified log under the `QWEN4 GUIDED MTP:` prefix:
 // `log show --info --start <time> --predicate 'subsystem == "com.apple.FoundationModels-MLX" AND category == "Qwen4GuidedMTP"'`
@@ -22,14 +23,9 @@
 import BenchmarkHelpers
 import Foundation
 import FoundationModels
-import HuggingFace
 import IntegrationTestHelpers
-import MLX
-import MLXHuggingFace
-import MLXLLM
 import MLXLMCommon
 import Testing
-import Tokenizers
 
 @testable import MLXFoundationModels
 @testable import MLXGuidedGeneration
@@ -55,12 +51,6 @@ private let qwen4GuidedMTPTimeLimitMinutes = 30
 /// other, and MTP wrote one of them.
 @Suite(.serialized, .timeLimit(.minutes(qwen4GuidedMTPTimeLimitMinutes)))
 struct Qwen4MoEGuidedMTPParityTests {
-
-    /// The checkpoint, with its MTP head in its own shards.
-    private static let modelID = LLMRegistry.qwen4_35B_A3B_affine8_mtp.name
-
-    /// The revision `main` named when the Extras pool measured the request.
-    private static let revision = "8a329cce47cb8964a92678c2a71e89c736d92356"
 
     /// The instructions of the judge.
     private static let instructions =
@@ -106,20 +96,8 @@ struct Qwen4MoEGuidedMTPParityTests {
     /// The model, as the Extras pool makes it, with the MTP head or without it.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     private static func makeModel(speculates: Bool) throws -> MLXLanguageModel {
-        // The checkpoint ships no `tokenizer.json`; it takes the tokenizer the registry names.
-        let configuration = ModelConfiguration(
-            id: modelID, revision: revision,
-            tokenizerSource: LLMRegistry.qwen4_35B_A3B_affine8_mtp.tokenizerSource)
-        return MLXLanguageModel(
-            configuration: configuration,
-            capabilities: [.guidedGeneration, .toolCalling, .reasoning],
-            speculativeDecoding: speculates
-                ? try MLXSpeculativeDecoding(
-                    drafterConfiguration: configuration, from: #hubDownloader(),
-                    using: #huggingFaceTokenizerLoader(), registration: .qwen4Exp)
-                : nil,
-            weightsLocation: { testWeightsLocation(modelID: $0, revision: revision) },
-            load: testLoad())
+        try Qwen4MTPModel.make(
+            speculates: speculates, reasons: true, guides: true, callsTools: true)
     }
 
     /// One greedy judge turn of `model` in a new session, which records its decisions and

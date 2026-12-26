@@ -71,8 +71,8 @@ struct MTPDivergenceRows {
             let verifyRow = forward(
                 [ledger[lastShared], mtpToken], cache.map { $0.copy() }, state)
             return MTPDivergenceRows(
-                plain: Qwen38FourBitMTPModel.topCandidates(of: plainRow.logits[0, -1]),
-                verify: Qwen38FourBitMTPModel.topCandidates(of: verifyRow.logits[0, 0]))
+                plain: Qwen4MTPModel.topCandidates(of: plainRow.logits[0, -1]),
+                verify: Qwen4MTPModel.topCandidates(of: verifyRow.logits[0, 0]))
         }
     }
 }

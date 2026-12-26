@@ -1,6 +1,6 @@
 // Copyright © 2026 Apple Inc.
 //
-// A greedy FoundationModels session on Qwen3.8-27B-4bit, with its 4-bit MTP head and without
+// A greedy FoundationModels session on Qwen4-35B-A3B-affine8-mtp, with its MTP head and without
 // it. Run it in Release, or the throughput measures the debug build:
 // `xcodebuild test -project IntegrationTesting/IntegrationTesting.xcodeproj -scheme IntegrationTesting -destination 'platform=macOS,arch=arm64' -configuration Release ENABLE_TESTABILITY=YES ONLY_ACTIVE_ARCH=YES -only-testing:IntegrationTestingTests/MTPGenerationTests`
 
@@ -92,11 +92,11 @@ struct MTPGenerationTests {
     }
 
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    @Test(.enabled(if: Qwen38FourBitMTPModel.isLocal))
+    @Test(.enabled(if: Qwen4MTPModel.isLocal))
     func greedySessionWritesThePlainTokensFaster() async throws {
         let prompt = try #require(Self.mathPrompt).text
-        let plainModel = try Qwen38FourBitMTPModel.make(speculates: false)
-        let mtpModel = try Qwen38FourBitMTPModel.make(speculates: true)
+        let plainModel = try Qwen4MTPModel.make(speculates: false)
+        let mtpModel = try Qwen4MTPModel.make(speculates: true)
         _ = try await respond(plainModel, to: prompt, tokens: Self.warmUpTokenCount)
         _ = try await respond(mtpModel, to: prompt, tokens: Self.warmUpTokenCount)
 
@@ -130,18 +130,18 @@ struct MTPGenerationTests {
     }
 
     /// Expects `mtp` to write the tokens of `plain`, or to part from them only where plain
-    /// decode's two best logits are within ``Qwen38FourBitMTPModel/nearTieLogitGap`` and MTP
+    /// decode's two best logits are within ``Qwen4MoEMTPCheckpoint/defaultNearTieLogitGap`` and MTP
     /// took the second.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     private func expectPlainTokens(mtp: String, plain: String, prompt: String) async throws {
         guard mtp != plain else { return }
-        let container = try await Qwen38FourBitMTPModel.make(speculates: false).loadContainer()
+        let container = try await Qwen4MTPModel.make(speculates: false).loadContainer()
         let tokenizer = await container.tokenizer
         let context = try await container.perform { context in
             try await context.processor.prepare(input: UserInput(chat: [.user(prompt)]))
                 .text.tokens.reshaped(-1).asArray(Int.self)
         }
-        let divergence = try await Qwen38FourBitMTPModel.divergence(
+        let divergence = try await Qwen4MTPModel.divergence(
             mtp: tokenizer.encode(text: mtp, addSpecialTokens: false),
             plain: tokenizer.encode(text: plain, addSpecialTokens: false), context: context)
         #expect(divergence?.mtpWroteANearTie ?? true, "\(divergence.map(String.init) ?? "")")

@@ -1,6 +1,6 @@
 // Copyright © 2026 Apple Inc.
 //
-// A two-turn greedy FoundationModels session on Qwen3.8-27B-4bit, with its 4-bit MTP head and
+// A two-turn greedy FoundationModels session on Qwen4-35B-A3B-affine8-mtp, with its MTP head and
 // without it, that reuses its prompt cache. Run it in Release:
 // `xcodebuild test -project IntegrationTesting/IntegrationTesting.xcodeproj -scheme IntegrationTesting -destination 'platform=macOS,arch=arm64' -configuration Release ENABLE_TESTABILITY=YES ONLY_ACTIVE_ARCH=YES -only-testing:IntegrationTestingTests/MTPPromptCacheTests`
 
@@ -170,7 +170,7 @@ struct MTPPromptCacheTests {
     }
 
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    @Test(.enabled(if: Qwen38FourBitMTPModel.isLocal))
+    @Test(.enabled(if: Qwen4MTPModel.isLocal))
     func aSecondTurnReusesThePromptCacheAndTheDrafterState() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("MTPPromptCacheTests-\(UUID().uuidString)")
@@ -189,8 +189,8 @@ struct MTPPromptCacheTests {
     /// - Throws: The error of a turn.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     private func expectTheSecondTurnToReuseTheFirst() async throws {
-        let plainModel = try Qwen38FourBitMTPModel.make(speculates: false, reasons: true)
-        let mtpModel = try Qwen38FourBitMTPModel.make(speculates: true, reasons: true)
+        let plainModel = try Qwen4MTPModel.make(speculates: false, reasons: true)
+        let mtpModel = try Qwen4MTPModel.make(speculates: true, reasons: true)
 
         let plain = try await converse(plainModel)
         let mtp = try await converse(mtpModel)
@@ -210,7 +210,7 @@ struct MTPPromptCacheTests {
                 mtp.turns[index].recomputedTokenCount == plain.turns[index].recomputedTokenCount)
         }
         if let divergentTurn,
-            let divergence = try await Qwen38FourBitMTPModel.divergence(
+            let divergence = try await Qwen4MTPModel.divergence(
                 mtp: mtp.turns[divergentTurn].ledger, plain: plain.turns[divergentTurn].ledger,
                 context: [])
         {

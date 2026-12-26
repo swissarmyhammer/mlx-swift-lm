@@ -1,10 +1,9 @@
 // Copyright © 2026 Apple Inc.
 //
-// What the verify forward of Qwen3.8-27B-4bit costs on the router's load path at 32k and 100k tokens
-// of context: the host time that builds its graph, while the GPU idles, against the whole forward.
+// What the verify forward of Qwen4-35B-A3B-affine8-mtp costs at 32k and 100k tokens of context: the host time that builds its graph, while the GPU idles, against the whole forward.
 // The rates of MTP and plain decode at the same contexts go with it. Each test is short enough for
 // several runs of each arm of a comparison. Run them in Release:
-// `xcodebuild test -project IntegrationTesting/IntegrationTesting.xcodeproj -scheme IntegrationTesting -destination 'platform=macOS,arch=arm64' -configuration Release ENABLE_TESTABILITY=YES ONLY_ACTIVE_ARCH=YES -only-testing:IntegrationTestingTests/MTPVerifyGraphBuildTests -only-testing:'IntegrationTestingTests/MTPSWEBenchScaleTests/routerDecodeRateAtLongContexts()'`
+// `xcodebuild test -project IntegrationTesting/IntegrationTesting.xcodeproj -scheme IntegrationTesting -destination 'platform=macOS,arch=arm64' -configuration Release ENABLE_TESTABILITY=YES ONLY_ACTIVE_ARCH=YES -only-testing:IntegrationTestingTests/MTPVerifyGraphBuildTests -only-testing:'IntegrationTestingTests/MTPSWEBenchScaleTests/decodeRateAtLongContexts()'`
 //
 // Every measurement line goes to the unified log under the `MTP VERIFY BUILD:` and
 // `MTP SWE-BENCH SCALE:` prefixes:
@@ -40,7 +39,7 @@ private struct VerifyBuildCost: Sendable {
     let forward: Double
 }
 
-/// Times the host graph build of each verify forward of a round on the router's load path.
+/// Times the host graph build of each verify forward of a round.
 ///
 /// The cache holds the context, as the iterator's prefill leaves it, and each forward appends to
 /// it, as a round without a rollback does. The forwards start with the GPU idle, as a verify does
@@ -81,10 +80,10 @@ struct MTPVerifyGraphBuildTests {
         subsystem: "com.apple.FoundationModels-MLX", category: "MTPVerifyBuild")
 
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    @Test(.enabled(if: Qwen38FourBitMTPModel.isLocal))
-    func verifyGraphBuildOnTheRouterPath() async throws {
+    @Test(.enabled(if: Qwen4MTPModel.isLocal))
+    func verifyGraphBuild() async throws {
         await releaseAllGPUMemory()
-        let loaded = try await Qwen38FourBitMTPModel.loadWithDrafter(path: .router)
+        let loaded = try await Qwen4MTPModel.loadWithDrafter()
         let tokenizer = await loaded.container.tokenizer
         let historyTokens = (0 ..< Self.maximumHistoryRoundCount).flatMap {
             tokenizer.encode(text: SWEBenchTranscript.exchangeText($0), addSpecialTokens: false)
@@ -218,17 +217,17 @@ struct MTPVerifyGraphBuildTests {
 
 extension MTPSWEBenchScaleTests {
 
-    /// The context lengths of the short router rate, in tokens of content.
-    private static let routerLongContextTokenCounts = [32_768, 100_000]
+    /// The long context lengths of the decode rate, in tokens of content.
+    private static let longContextTokenCounts = [32_768, 100_000]
 
-    /// Decodes at each context of ``routerLongContextTokenCounts`` with MTP and plain decode on
-    /// the router's load path. Each sweep point holds what
+    /// Decodes at each context of ``longContextTokenCounts`` with MTP and plain decode.
+    /// Each sweep point holds what
     /// ``measureSweepPoint(_:runners:countTokens:)`` holds.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    @Test(.enabled(if: Qwen38FourBitMTPModel.isLocal))
-    func routerDecodeRateAtLongContexts() async throws {
-        let (runners, countTokens) = try await makeSweepRunners(on: .router)
-        for contextTokenCount in Self.routerLongContextTokenCounts {
+    @Test(.enabled(if: Qwen4MTPModel.isLocal))
+    func decodeRateAtLongContexts() async throws {
+        let (runners, countTokens) = try await makeSweepRunners()
+        for contextTokenCount in Self.longContextTokenCounts {
             _ = try await measureSweepPoint(
                 contextTokenCount, runners: runners, countTokens: countTokens)
         }

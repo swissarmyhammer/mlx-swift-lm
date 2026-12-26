@@ -43,7 +43,7 @@ private let measurementLog = Logger(
     subsystem: "com.apple.FoundationModels-MLX", category: "Qwen35SessionPromptCache")
 
 /// The hybrid checkpoint under measurement.
-private let hybridModelID = "mlx-community/Qwen3.8-27B-mxfp4"
+private let hybridModel = qwen35NineBillionFourBit
 
 /// The per-test time limit, in minutes.
 private let suiteTimeLimitMinutes = 30
@@ -123,7 +123,7 @@ struct Qwen35SessionPromptCacheTests {
         guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
         await releaseAllGPUMemory()
 
-        let model = makeReasoningTestModel(hybridModelID)
+        let model = makeReasoningTestModel(hybridModel)
         let container = try await model.loadContainer()
         let session = LanguageModelSession(
             model: model, tools: [], instructions: sessionInstructions)
@@ -192,7 +192,7 @@ struct Qwen35SessionPromptCacheTests {
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     private func expectTurnsWithThinkingOffAndOnAgainReuseTheTurnBefore() async throws {
         await releaseAllGPUMemory()
-        let model = makeReasoningTestModel(hybridModelID)
+        let model = makeReasoningTestModel(hybridModel)
         try model.requireLocalWeights()
         let session = LanguageModelSession(
             model: model, tools: [], instructions: sessionInstructions)
@@ -240,7 +240,7 @@ struct Qwen35SessionPromptCacheTests {
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     private func expectChatSessionTurnsWithTheThinkingSwitchReuseTheTurnBefore() async throws {
         await releaseAllGPUMemory()
-        let model = makeReasoningTestModel(hybridModelID)
+        let model = makeReasoningTestModel(hybridModel)
         try model.requireLocalWeights()
         let session = ChatSession(
             try await model.loadContainer(), instructions: sessionInstructions,
@@ -319,7 +319,7 @@ struct Qwen35SessionPromptCacheTests {
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     private func expectATurnThatDropsTheGeneratedTurnRestoresTheCheckpoint() async throws {
         await releaseAllGPUMemory()
-        let model = makeReasoningTestModel(hybridModelID)
+        let model = makeReasoningTestModel(hybridModel)
         try model.requireLocalWeights()
         let session = LanguageModelSession(
             model: model, tools: [], instructions: sessionInstructions)
@@ -375,7 +375,7 @@ struct Qwen35SessionPromptCacheTests {
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     private func expectASecondTurnComesBackWarmFromDisk() async throws {
         await releaseAllGPUMemory()
-        let model = makeReasoningTestModel(hybridModelID)
+        let model = makeReasoningTestModel(hybridModel)
         let options = GenerationOptions(
             samplingMode: .greedy, temperature: 0, maximumResponseTokens: generatedTokenBudget)
 
@@ -428,7 +428,7 @@ struct Qwen35SessionPromptCacheTests {
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     private func expectARestoredTurnMatchesAnUncachedTurn() async throws {
         await releaseAllGPUMemory()
-        let model = makeReasoningTestModel(hybridModelID)
+        let model = makeReasoningTestModel(hybridModel)
         try model.requireLocalWeights()
         let container = try await model.loadContainer()
         let options = GenerationOptions(
@@ -489,7 +489,7 @@ struct Qwen35SessionPromptCacheTests {
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     private func expectAForkWithACopyGivesTheUncachedText() async throws {
         await releaseAllGPUMemory()
-        let model = makeReasoningTestModel(hybridModelID)
+        let model = makeReasoningTestModel(hybridModel)
         try model.requireLocalWeights()
         _ = try await model.loadContainer()
         let options = GenerationOptions(

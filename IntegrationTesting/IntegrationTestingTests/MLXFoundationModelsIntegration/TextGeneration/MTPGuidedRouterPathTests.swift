@@ -1,8 +1,8 @@
 // Copyright © 2026 Apple Inc.
 //
-// One schema turn of Qwen3.8-27B-4bit with its 4-bit MTP head after 8k tokens of an agent
-// transcript, on the text load path and on the FoundationModels router's load path, beside the
-// same turn without the head. The turn speculates, reports no fallback, and writes the plain tokens
+// One schema turn of Qwen4-35B-A3B-affine8-mtp with its MTP head after 8k tokens of an agent
+// transcript, on the FoundationModels router's load path, beside the same turn without the head.
+// The turn speculates, reports no fallback, and writes the plain tokens
 // up to a near tie: plain's two best constrained logits lie within
 // ``MTPChatTokenMatch/nearTieLogitTolerance`` of each other where the two first part. A batched
 // verify row and a one-token forward over the same cache round the bf16 logits apart by such gaps,
@@ -19,7 +19,6 @@ import Foundation
 import FoundationModels
 import MLX
 import MLXLMCommon
-import MLXVLM
 import Testing
 import os
 
@@ -54,7 +53,7 @@ private struct GuidedRouterInventory {
     var items: [GuidedRouterItem]
 }
 
-/// A schema turn on each load path speculates, and writes the plain tokens up to a near tie.
+/// A schema turn speculates, and writes the plain tokens up to a near tie.
 @Suite(.serialized, .timeLimit(.minutes(guidedRouterTimeLimitMinutes)))
 struct MTPGuidedRouterPathTests {
 
@@ -93,16 +92,13 @@ struct MTPGuidedRouterPathTests {
     }
 
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    @Test(
-        .enabled(if: Qwen38FourBitMTPModel.isLocal),
-        arguments: Qwen38FourBitMTPModel.LoadPath.allCases)
-    func aSchemaTurnSpeculatesToThePlainTokens(path: Qwen38FourBitMTPModel.LoadPath) async throws {
+    @Test(.enabled(if: Qwen4MTPModel.isLocal))
+    func aSchemaTurnSpeculatesToThePlainTokens() async throws {
         await releaseAllGPUMemory()
-        let plainModel = try Qwen38FourBitMTPModel.make(speculates: false, guides: true, path: path)
-        let speculativeModel = try Qwen38FourBitMTPModel.make(
-            speculates: true, guides: true, path: path)
+        let plainModel = try Qwen4MTPModel.make(speculates: false, guides: true)
+        let speculativeModel = try Qwen4MTPModel.make(
+            speculates: true, guides: true)
         let container = try await plainModel.loadContainer()
-        let isVisionTarget = await container.perform { $0.model is MLXVLM.Qwen35 }
         let tokenizer = await container.tokenizer
         let prompt = try Self.prompt(
             countTokens: { tokenizer.encode(text: $0, addSpecialTokens: false).count })
@@ -111,8 +107,7 @@ struct MTPGuidedRouterPathTests {
         let speculative = try await Self.respond(to: prompt, model: speculativeModel)
 
         let divergence = Self.firstDivergence(of: speculative.sink, from: plain.sink)
-        Self.log(path: path, plain: plain, speculative: speculative, divergence: divergence)
-        #expect(isVisionTarget == (path == .router))
+        Self.log(plain: plain, speculative: speculative, divergence: divergence)
         #expect(speculative.sink.draftedTokenCount > 0)
         #expect(speculative.sink.speculationFallbacks.isEmpty)
         #expect(
@@ -177,14 +172,14 @@ struct MTPGuidedRouterPathTests {
     /// Logs the two turns.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     private static func log(
-        path: Qwen38FourBitMTPModel.LoadPath, plain: Turn, speculative: Turn,
+        plain: Turn, speculative: Turn,
         divergence: (index: Int, margin: Float?)?
     ) {
         let nearTies = plain.sink.decisionMargins.filter {
             $0 <= MTPChatTokenMatch.nearTieLogitTolerance
         }.count
         let line = """
-            \(measurementPrefix) \(path) plain \(plain.sink.generatedTokenCount) tokens in \
+            \(measurementPrefix) plain \(plain.sink.generatedTokenCount) tokens in \
             \(plain.seconds) s (\(plain.tokensPerSecond) tok/s); MTP \
             \(speculative.sink.generatedTokenCount) tokens in \(speculative.seconds) s \
             (\(speculative.tokensPerSecond) tok/s), drafted \(speculative.sink.draftedTokenCount), \

@@ -1,7 +1,6 @@
 // Copyright © 2026 Apple Inc.
 //
-// MTP against plain decode of Qwen3.8-27B-4bit while busy
-// threads keep a share of the CPU cores loaded, as the CPU-heavy work beside the ACP agent's
+// MTP against plain decode of Qwen4-35B-A3B-affine8-mtp while busy threads keep a share of the CPU cores loaded, as the CPU-heavy work beside the ACP agent's
 // generation does (test runs, indexing, other sessions' builds). Each round of MTP syncs the host
 // with the GPU more often than plain decode, so CPU contention may cost it more. Run it in
 // Release, or the throughput measures the debug build:
@@ -60,12 +59,12 @@ extension MTPSWEBenchScaleTests {
     /// ``measureSweepPoint(_:runners:countTokens:)`` holds.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     @Test(
-        .enabled(if: Qwen38FourBitMTPModel.isLocal),
+        .enabled(if: Qwen4MTPModel.isLocal),
         arguments: MTPSWEBenchScaleTests.busyCorePercents)
     func decodeRateUnderSyntheticCPULoad(busyCorePercent: Int) async throws {
         let busyThreadCount =
             ProcessInfo.processInfo.activeProcessorCount * busyCorePercent / Self.percentPerWhole
-        let (runners, countTokens) = try await makeSweepRunners(on: .router)
+        let (runners, countTokens) = try await makeSweepRunners()
         for contextTokenCount in Self.cpuLoadContextTokenCounts {
             let load = BusyThreads()
             load.start(count: busyThreadCount)

@@ -5,7 +5,7 @@
 // turns: the second turn reuses the first, a turn that drops the generated turn
 // restores the checkpoint, and a cache that went to disk comes back warm.
 //
-// The checkpoints under measurement are the Qwen 3.8 hybrid (16 full-attention
+// The checkpoints under measurement are the Qwen4 hybrid (full-attention
 // layers beside its linear layers) and Flint (full-attention layers beside
 // sliding-window layers). Generation compresses each full-attention cache after the
 // prefill, in a new cache object, thus the executor must carry the compressed
@@ -38,11 +38,8 @@ private let measurementPrefix = "KV8 SESSION:"
 private let measurementLog = Logger(
     subsystem: "com.apple.FoundationModels-MLX", category: "KVCacheSessionPromptCache")
 
-/// The Qwen 3.8 hybrid checkpoint under measurement.
-private let qwenModelID = "mlx-community/Qwen3.8-27B-mxfp4"
-
 /// The Flint checkpoint under measurement.
-private let flintModelID = "mlx-community/flint-oQ4e"
+private let flint = ModelConfiguration(id: "mlx-community/flint-oQ4e")
 
 /// The per-test time limit, in minutes.
 private let suiteTimeLimitMinutes = 30
@@ -70,11 +67,11 @@ private let expectedColor = "teal"
 @Suite(.serialized, .timeLimit(.minutes(suiteTimeLimitMinutes)))
 struct KVCacheSessionPromptCacheTests {
 
-    /// The second turn of an 8-bit Qwen 3.8 session reuses the whole first turn and names
+    /// The second turn of an 8-bit Qwen4 session reuses the whole first turn and names
     /// the color.
     @Test func aSecondEightBitTurnOfQwenReusesTheFirstTurn() async throws {
         if #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) {
-            try await expectASecondEightBitTurnReusesTheFirstTurn(qwenModelID)
+            try await expectASecondEightBitTurnReusesTheFirstTurn(qwen4MoEFourBit)
         } else {
             Issue.record(.unsupportedSystem)
         }
@@ -84,13 +81,13 @@ struct KVCacheSessionPromptCacheTests {
     /// color.
     @Test func aSecondEightBitTurnOfFlintReusesTheFirstTurn() async throws {
         if #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) {
-            try await expectASecondEightBitTurnReusesTheFirstTurn(flintModelID)
+            try await expectASecondEightBitTurnReusesTheFirstTurn(flint)
         } else {
             Issue.record(.unsupportedSystem)
         }
     }
 
-    /// An 8-bit Qwen 3.8 turn that drops the generated turn reuses the first turn up to the
+    /// An 8-bit Qwen4 turn that drops the generated turn reuses the first turn up to the
     /// checkpoint the executor took at the end of its last message.
     @Test func anEightBitQwenTurnThatDropsTheGeneratedTurnRestoresTheCheckpoint() async throws {
         if #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) {
@@ -100,7 +97,7 @@ struct KVCacheSessionPromptCacheTests {
         }
     }
 
-    /// An 8-bit Qwen 3.8 session whose cache went to disk between its turns comes back
+    /// An 8-bit Qwen4 session whose cache went to disk between its turns comes back
     /// warm: the compressed caches read back from the file.
     @Test func anEightBitQwenSessionComesBackWarmFromDisk() async throws {
         if #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) {
@@ -112,24 +109,26 @@ struct KVCacheSessionPromptCacheTests {
 
     // MARK: - Scenarios
 
-    /// Runs two turns of one 8-bit framework session of `modelID`, and records an issue
+    /// Runs two turns of one 8-bit framework session of `checkpoint`, and records an issue
     /// unless the second turn reuses the whole render of the first, carries compressed
     /// caches, and names the color.
     ///
-    /// - Parameter modelID: the checkpoint under measurement.
+    /// - Parameter checkpoint: the checkpoint under measurement.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    private func expectASecondEightBitTurnReusesTheFirstTurn(_ modelID: String) async throws {
+    private func expectASecondEightBitTurnReusesTheFirstTurn(_ checkpoint: ModelConfiguration)
+        async throws
+    {
         await releaseAllGPUMemory()
-        let model = try makeEightBitModel(modelID)
+        let model = try makeEightBitModel(checkpoint)
         let session = LanguageModelSession(
             model: model, tools: [], instructions: sessionInstructions)
 
         let first = try await session.respond(to: firstPrompt, options: Self.options)
         let second = try await session.respond(to: secondPrompt, options: Self.options)
         let entry = await ExecutorPromptCacheStore.shared.peek(try key(of: session, model: model))
-        let compressed = entry?.caches.count { $0 is QuantizedKVCache } ?? 0
+        let compressed = entry?.caches.count(where: Self.holdsCompressedKeys) ?? 0
         let line =
-            "\(measurementPrefix) \(modelID) turn 1 rendered \(first.usage.input.totalTokenCount); "
+            "\(measurementPrefix) \(checkpoint.name) turn 1 rendered \(first.usage.input.totalTokenCount); "
             + "turn 2 cached \(second.usage.input.cachedTokenCount) of "
             + "\(second.usage.input.totalTokenCount); compressed caches \(compressed); "
             + "turn 1 <<<\(first.content)>>> turn 2 <<<\(second.content)>>>"
@@ -143,7 +142,7 @@ struct KVCacheSessionPromptCacheTests {
         await releaseAllGPUMemory()
     }
 
-    /// Runs one 8-bit Qwen 3.8 turn, then a turn over the same transcript without the entries
+    /// Runs one 8-bit Qwen4 turn, then a turn over the same transcript without the entries
     /// the model wrote, and records an issue unless the second turn reuses exactly the
     /// checkpoint of the first and names the color.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
@@ -151,7 +150,7 @@ struct KVCacheSessionPromptCacheTests {
         async throws
     {
         await releaseAllGPUMemory()
-        let model = try makeEightBitModel(qwenModelID)
+        let model = try makeEightBitModel(qwen4MoEFourBit)
         let session = LanguageModelSession(
             model: model, tools: [], instructions: sessionInstructions)
 
@@ -179,13 +178,13 @@ struct KVCacheSessionPromptCacheTests {
         await releaseAllGPUMemory()
     }
 
-    /// Runs two 8-bit Qwen 3.8 turns of one session inside a store that spills each check-in,
+    /// Runs two 8-bit Qwen4 turns of one session inside a store that spills each check-in,
     /// and records an issue unless the second turn restores the first turn from disk and names
     /// the color.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     private func expectAnEightBitSessionComesBackWarmFromDisk() async throws {
         await releaseAllGPUMemory()
-        let model = try makeEightBitModel(qwenModelID)
+        let model = try makeEightBitModel(qwen4MoEFourBit)
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("KVCacheSessionPromptCacheTests-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -217,6 +216,13 @@ struct KVCacheSessionPromptCacheTests {
 
     // MARK: - Fixtures
 
+    /// Whether `cache`, or the attention cache of its list, holds affine compressed keys. A
+    /// full-attention layer of Qwen4 keeps a list: its attention cache, then the keys of its
+    /// block indexer.
+    private static func holdsCompressedKeys(_ cache: any KVCache) -> Bool {
+        attentionCache(of: cache) is QuantizedKVCache
+    }
+
     /// Greedy options with the turn budget.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     private static var options: GenerationOptions {
@@ -224,20 +230,20 @@ struct KVCacheSessionPromptCacheTests {
             samplingMode: .greedy, temperature: 0, maximumResponseTokens: generatedTokenBudget)
     }
 
-    /// A reasoning model of `modelID` whose generations run under affine 8-bit KV-cache
+    /// A reasoning model of `checkpoint` whose generations run under affine 8-bit KV-cache
     /// compression, as the Router asks for it.
     ///
-    /// - Parameter modelID: the checkpoint.
+    /// - Parameter checkpoint: the checkpoint.
     /// - Returns: the model.
     /// - Throws: when the weights are not in the local Hugging Face cache, or the
     ///   configuration is not valid.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    private func makeEightBitModel(_ modelID: String) throws -> MLXLanguageModel {
+    private func makeEightBitModel(_ checkpoint: ModelConfiguration) throws -> MLXLanguageModel {
         let kvCache = KVCacheConfiguration(
             strategy: .affine(
                 try AffineKVCacheConfiguration(bits: affineBits, groupSize: affineGroupSize)))
         let model = makeTestModel(
-            modelID, capabilities: [.reasoning, .guidedGeneration, .toolCalling],
+            checkpoint, capabilities: [.reasoning, .guidedGeneration, .toolCalling],
             kvCache: kvCache)
         try model.requireLocalWeights()
         return model

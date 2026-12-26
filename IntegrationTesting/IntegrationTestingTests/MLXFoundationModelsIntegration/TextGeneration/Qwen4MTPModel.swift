@@ -1,7 +1,7 @@
 // Copyright © 2026 Apple Inc.
 //
-// The Qwen3.8-27B-4bit target and its 4-bit MTP head, as the FoundationModels MTP suites load
-// them.
+// Qwen4-35B-A3B-affine8-mtp and the MTP head in its own checkpoint, as the FoundationModels MTP
+// suites load them.
 
 #if FoundationModelsIntegration && canImport(FoundationModels, _version: 2)
 
@@ -13,27 +13,20 @@ import MLX
 import MLXHuggingFace
 import MLXLLM
 import MLXLMCommon
-import MLXVLM
 import Testing
 import Tokenizers
 
 @testable import MLXFoundationModels
 
-/// Qwen3.8-27B-4bit as a FoundationModels language model, with its 4-bit MTP head or without it.
-enum Qwen38FourBitMTPModel {
+/// Qwen4-35B-A3B-affine8-mtp as a FoundationModels language model, with its MTP head or without
+/// it.
+enum Qwen4MTPModel {
 
-    /// The id of the target.
-    static let targetID = "mlx-community/Qwen3.8-27B-4bit"
+    /// The checkpoint, which holds the target and the MTP head that drafts for it.
+    static let checkpoint = qwen4MoEAffine8MTP
 
-    /// The id of the 4-bit MTP head of the target.
-    static let drafterID = "mlx-community/Qwen3.8-27B-MTP-4bit"
-
-    /// Whether the target and its drafter are local; the suites download nothing.
-    static let isLocal =
-        hfSnapshotDir(modelId: targetID) != nil && hfSnapshotDir(modelId: drafterID) != nil
-
-    /// The largest gap of plain decode's two best logits at which MTP may write the second one.
-    static let nearTieLogitGap: Float = 1e-3
+    /// Whether the checkpoint and its tokenizer are local; the suites download nothing.
+    static let isLocal = checkpoint.isLocal
 
     /// The two best logits of one row.
     private static let topCandidateCount = 2
@@ -88,46 +81,8 @@ enum Qwen38FourBitMTPModel {
         }
     }
 
-    /// How the target loads, and thus which MTP head drafts for it.
-    enum LoadPath: String, CaseIterable, Sendable {
-
-        /// `LLMModelFactory` loads the text target, and the text MTP head drafts for it.
-        case text
-
-        /// `loadModelContainer` loads the target as the vision-language `Qwen35`, as the
-        /// FoundationModels router of the ACP agent loads it, and
-        /// `.matchingTarget(.qwen35Text, .qwen35VLM)` picks the MTP head of the loaded target.
-        case router
-
-        /// The registration of the MTP head that drafts for the target of this path.
-        var drafterRegistration: MTPDrafterRegistration {
-            switch self {
-            case .text: .qwen35Text
-            case .router: .matchingTarget(.qwen35Text, .qwen35VLM)
-            }
-        }
-
-        /// The loader of the target of this path.
-        @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-        var containerLoader: MLXLanguageModel.ProgressContainerLoader {
-            switch self {
-            case .text:
-                { configuration, progress in
-                    try await LLMModelFactory.shared.loadContainer(
-                        from: #hubDownloader(), using: #huggingFaceTokenizerLoader(),
-                        configuration: configuration, progress: progress)
-                }
-            case .router: testLoad()
-            }
-        }
-    }
-
     /// The target, with the MTP head or without it. Every model of the target shares the one
-    /// loaded container, whatever its load path: a suite that loads the target two ways must
-    /// evict the container of one path before it loads the other.
-    ///
-    /// The text path is the default, as the MTP benchmarks load it: the text MTP head drafts
-    /// for the text target, and `loadModelContainer` loads the multimodal one.
+    /// loaded container.
     ///
     /// A model that reasons keeps the reasoning protocol of the target and declares `.reasoning`,
     /// thus each turn writes its reasoning apart from its response, and a later turn renders that
@@ -140,30 +95,32 @@ enum Qwen38FourBitMTPModel {
     ///   - reasons: Whether the model keeps the reasoning protocol of the target.
     ///   - guides: Whether the model declares `.guidedGeneration`, so a schema turn decodes under
     ///     its grammar.
-    ///   - path: How the target loads.
+    ///   - callsTools: Whether the model declares `.toolCalling`.
     /// - Returns: The model.
     /// - Throws: The error of the speculative decoding configuration.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     static func make(
-        speculates: Bool, reasons: Bool = false, guides: Bool = false, path: LoadPath = .text
+        speculates: Bool, reasons: Bool = false, guides: Bool = false, callsTools: Bool = false
     ) throws -> MLXLanguageModel {
         let resolver: any ModelConfigurationResolver =
             reasons ? DefaultConfigurationResolver() : PlainPromptResolver()
         return MLXLanguageModel(
-            configuration: ModelConfiguration(id: targetID),
-            capabilities: (reasons ? [.reasoning] : []) + (guides ? [.guidedGeneration] : []),
+            configuration: checkpoint,
+            capabilities: (reasons ? [.reasoning] : []) + (guides ? [.guidedGeneration] : [])
+                + (callsTools ? [.toolCalling] : []),
             configurationResolver: resolver,
             speculativeDecoding: speculates
                 ? try MLXSpeculativeDecoding(
-                    drafterConfiguration: ModelConfiguration(id: drafterID),
-                    from: #hubDownloader(), using: #huggingFaceTokenizerLoader(),
-                    registration: path.drafterRegistration)
+                    drafterConfiguration: checkpoint, from: #hubDownloader(),
+                    using: #huggingFaceTokenizerLoader(), registration: .qwen4Exp)
                 : nil,
-            weightsLocation: testWeightsLocation(modelID:),
-            load: path.containerLoader)
+            weightsLocation: {
+                testWeightsLocation(modelID: $0, revision: checkpoint.pinnedRevision)
+            },
+            load: testLoad())
     }
 
-    /// The target of one load path with its MTP head, loaded as the FoundationModels executor
+    /// The target with its MTP head, loaded as the FoundationModels executor
     /// loads them, for a benchmark that drives the target and the drafter itself.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     struct LoadedWithDrafter {
@@ -199,14 +156,13 @@ enum Qwen38FourBitMTPModel {
         }
     }
 
-    /// Loads the target of `path` that reasons, and the MTP head that drafts for it.
+    /// Loads the target that reasons, and the MTP head that drafts for it.
     ///
-    /// - Parameter path: How the target loads.
     /// - Returns: The model, its container and its drafter.
     /// - Throws: The error of the speculative decoding configuration or of a load.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    static func loadWithDrafter(path: LoadPath) async throws -> LoadedWithDrafter {
-        let model = try make(speculates: true, reasons: true, path: path)
+    static func loadWithDrafter() async throws -> LoadedWithDrafter {
+        let model = try make(speculates: true, reasons: true)
         let speculation = try #require(model.speculativeDecoding)
         let container = try await model.loadContainer()
         let loadDrafter = await container.perform { speculation.drafterLoader(for: $0.model) }
@@ -219,8 +175,11 @@ enum Qwen38FourBitMTPModel {
 extension MTPDivergence {
 
     /// Whether MTP wrote the second best token, within
-    /// ``Qwen38FourBitMTPModel/nearTieLogitGap`` of the best.
-    var mtpWroteANearTie: Bool { wroteSecondBest(within: Qwen38FourBitMTPModel.nearTieLogitGap) }
+    /// ``Qwen4MoEMTPCheckpoint/defaultNearTieLogitGap`` of the best: the divergence reads its
+    /// logits from an uncached forward pass, as the measurement of that gap did.
+    var mtpWroteANearTie: Bool {
+        wroteSecondBest(within: Qwen4MoEMTPCheckpoint.defaultNearTieLogitGap)
+    }
 
     /// Whether MTP wrote the best token of the uncached forward pass, thus plain decode's cached
     /// forward passes rounded the other way.

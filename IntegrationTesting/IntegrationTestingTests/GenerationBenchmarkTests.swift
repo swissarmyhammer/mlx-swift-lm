@@ -36,21 +36,24 @@ private enum BenchmarkCheckpointError: Error, CustomStringConvertible {
 /// A test that needs a checkpoint gates itself with `.enabled(if: checkpoint.isLocal)`, so
 /// Swift Testing reports it skipped when the checkpoint is missing, never passed.
 private actor BenchmarkCheckpoint {
-    /// The Hugging Face id of the checkpoint.
-    nonisolated let id: String
+    /// The configuration of the checkpoint, with its revision when it pins one.
+    private nonisolated let configuration: ModelConfiguration
     /// The factory that loads the checkpoint.
     private let factory: any ModelFactory
     /// The load the first ``container()`` call started.
     private var loading: Task<ModelContainer, Error>?
 
-    /// Names the checkpoint `id`, loaded by `factory`. Loads nothing.
-    init(id: String, factory: any ModelFactory) {
-        self.id = id
+    /// Names the checkpoint of `configuration`, loaded by `factory`. Loads nothing.
+    init(_ configuration: ModelConfiguration, factory: any ModelFactory) {
+        self.configuration = configuration
         self.factory = factory
     }
 
+    /// The Hugging Face id of the checkpoint.
+    nonisolated var id: String { configuration.name }
+
     /// Whether the Hugging Face cache holds a copy of the checkpoint.
-    nonisolated var isLocal: Bool { hfSnapshotDir(modelId: id) != nil }
+    nonisolated var isLocal: Bool { configuration.isLocal }
 
     /// The loaded checkpoint: the first call starts the load, and every call
     /// shares it.
@@ -63,35 +66,26 @@ private actor BenchmarkCheckpoint {
             return try await loading.value
         }
         let factory = factory
-        let id = id
+        let configuration = configuration
         let load = Task {
             try await factory.loadContainer(
                 from: #hubDownloader(), using: #huggingFaceTokenizerLoader(),
-                configuration: ModelConfiguration(id: id))
+                configuration: configuration)
         }
         loading = load
         return try await load.value
     }
 }
 
-private let qwen38 = BenchmarkCheckpoint(
-    id: "mlx-community/Qwen3.8-27B-mxfp4", factory: LLMModelFactory.shared)
+private let qwen4 = BenchmarkCheckpoint(qwen4MoEFourBit, factory: LLMModelFactory.shared)
 
-/// The id of Qwen3.8-27B-4bit, which naming loads nothing.
-private let qwen38FourBitID = "mlx-community/Qwen3.8-27B-4bit"
-
-private let qwen38FourBit = BenchmarkCheckpoint(
-    id: qwen38FourBitID, factory: LLMModelFactory.shared)
+/// The target of the MTP chat benchmark, whose own checkpoint holds its MTP head.
+private let qwen4WithMTP = BenchmarkCheckpoint(
+    qwen4MoEAffine8MTP, factory: LLMModelFactory.shared)
 
 private let museGlimmer = BenchmarkCheckpoint(
-    id: "mlx-community/Muse-Glimmer-30B-4bit", factory: VLMModelFactory.shared)
-
-/// The 4-bit MTP head of Qwen3.8-27B, the drafter of ``qwen38FourBit``.
-private let qwen38FourBitMTPDrafterID = "mlx-community/Qwen3.8-27B-MTP-4bit"
-
-/// Whether the target and the drafter of the MTP benchmarks are local. Asking loads nothing.
-private let qwen38FourBitMTPIsLocal =
-    qwen38FourBit.isLocal && hfSnapshotDir(modelId: qwen38FourBitMTPDrafterID) != nil
+    ModelConfiguration(id: "mlx-community/Muse-Glimmer-30B-4bit"),
+    factory: VLMModelFactory.shared)
 
 /// One expectation that the MTP chat benchmark holds each turn to.
 private enum MTPChatCheck: String, CaseIterable {
@@ -192,24 +186,14 @@ struct GenerationBenchmarkTests {
         #expect(stats.fork.allSatisfy { $0.cachedPromptTokenCount > 0 })
     }
 
-    @Test(.enabled(if: qwen38.isLocal))
-    func qwen38Generation() async throws {
-        try await generation(qwen38)
+    @Test(.enabled(if: qwen4.isLocal))
+    func qwen4Generation() async throws {
+        try await generation(qwen4)
     }
 
-    @Test(.enabled(if: qwen38.isLocal))
-    func qwen38SystemPromptCache() async throws {
-        try await systemPromptCache(qwen38)
-    }
-
-    @Test(.enabled(if: qwen38FourBit.isLocal))
-    func qwen38FourBitGeneration() async throws {
-        try await generation(qwen38FourBit)
-    }
-
-    @Test(.enabled(if: qwen38FourBit.isLocal))
-    func qwen38FourBitSystemPromptCache() async throws {
-        try await systemPromptCache(qwen38FourBit)
+    @Test(.enabled(if: qwen4.isLocal))
+    func qwen4SystemPromptCache() async throws {
+        try await systemPromptCache(qwen4)
     }
 
     @Test(.enabled(if: museGlimmer.isLocal))
@@ -235,37 +219,19 @@ struct GenerationBenchmarkTests {
             additionalContext: Self.museGlimmerContext)
     }
 
-    /// The temperature of ``qwen38FourBitMTPSampledGeneration()``.
+    /// The temperature of ``qwen4MTPSampledGeneration()``.
     private static let mtpSampledTemperature: Float = 0.7
 
-    /// The top-p of ``qwen38FourBitMTPSampledGeneration()``.
+    /// The top-p of ``qwen4MTPSampledGeneration()``.
     private static let mtpSampledTopP: Float = 0.95
 
-    /// The seed of ``qwen38FourBitMTPSampledGeneration()``, so each run samples the same tokens.
+    /// The seed of ``qwen4MTPSampledGeneration()``, so each run samples the same tokens.
     private static let mtpSampledSeed: UInt64 = 38
 
     /// The prompt whose throughput the sampled MTP benchmark holds above plain decoding.
     private static let mtpSampledCheckedPrompt = "math"
 
-    /// The model context of Qwen3.8-27B-4bit and its 4-bit MTP head, loaded fresh.
-    private func loadQwen38FourBitMTP() async throws -> (
-        context: ModelContext, drafter: any MTPDrafterModel
-    ) {
-        let context = try await LLMModelFactory.shared.load(
-            from: #hubDownloader(), using: #huggingFaceTokenizerLoader(),
-            configuration: ModelConfiguration(id: qwen38FourBitID))
-        return (context, try await loadQwen38FourBitMTPDrafter().model)
-    }
-
-    /// The 4-bit MTP head of Qwen3.8-27B, loaded fresh after its drafter types register.
-    private func loadQwen38FourBitMTPDrafter() async throws -> MTPDrafterContext {
-        await Qwen35TextMTPRegistration.register()
-        return try await MTPDrafterModelFactory.shared.load(
-            from: #hubDownloader(), using: #huggingFaceTokenizerLoader(),
-            configuration: ModelConfiguration(id: qwen38FourBitMTPDrafterID))
-    }
-
-    /// Plain against MTP decoding of Qwen3.8-27B-4bit with its 4-bit MTP head, at each block
+    /// Plain against MTP decoding of Qwen4-35B-A3B-affine8-mtp with its MTP head, at each block
     /// size and confidence floor of ``MTPBlockSetting/sweep``.
     ///
     /// The shipped default (``MTPBlockSetting/shipped``) writes the plain tokens up to a
@@ -274,9 +240,9 @@ struct GenerationBenchmarkTests {
     /// each round (``MTPBlockSetting/singleDraft``). Each comparison allows
     /// ``MTPBlockSweep/noiseAllowance``: the noise the sweep measured, and at least the noise of
     /// repeated quiet-load sweeps (``MTPBlockSweep/quietLoadNoiseFloor``).
-    @Test(.enabled(if: qwen38FourBitMTPIsLocal))
-    func qwen38FourBitMTPGeneration() async throws {
-        let (context, drafter) = try await loadQwen38FourBitMTP()
+    @Test(.enabled(if: qwen4MoEAffine8MTP.isLocal))
+    func qwen4MTPGeneration() async throws {
+        let (context, drafter) = try await loadQwen4MoEAffine8MTP()
         let sweep = try await Benchmark.mtpBlockSweep(context: context, drafter: drafter)
         let shipped = try #require(sweep.row(for: .shipped))
         let fastest = try #require(sweep.fastestNoSlowerThanSingleDraft)
@@ -297,13 +263,13 @@ struct GenerationBenchmarkTests {
         }
     }
 
-    /// Plain against MTP decoding of Qwen3.8-27B-4bit at temperature 0.7 and top-p 0.95, in
+    /// Plain against MTP decoding of Qwen4-35B-A3B-affine8-mtp at temperature 0.7 and top-p 0.95, in
     /// each ``MTPSampledVerification`` mode, the default mode first.
     ///
     /// The default mode decodes the math prompt faster than plain decoding.
-    @Test(.enabled(if: qwen38FourBitMTPIsLocal))
-    func qwen38FourBitMTPSampledGeneration() async throws {
-        let (context, drafter) = try await loadQwen38FourBitMTP()
+    @Test(.enabled(if: qwen4MoEAffine8MTP.isLocal))
+    func qwen4MTPSampledGeneration() async throws {
+        let (context, drafter) = try await loadQwen4MoEAffine8MTP()
         let defaultVerification = GenerateParameters().mtpSampledVerification
         let modes =
             [defaultVerification]
@@ -329,7 +295,7 @@ struct GenerationBenchmarkTests {
         }
     }
 
-    /// MTP against plain decoding of Qwen3.8-27B-4bit in multi-turn chat sessions
+    /// MTP against plain decoding of Qwen4-35B-A3B-affine8-mtp in multi-turn chat sessions
     /// with a system prompt: follow-ups, follow-ups with thinking on, and an edit.
     ///
     /// Each follow-up turn reuses the prompt cache, feeds the drafter only the new
@@ -337,10 +303,11 @@ struct GenerationBenchmarkTests {
     /// near-tie of plain's two best tokens, and decodes faster than the plain
     /// session. A check the current code fails stands in
     /// ``mtpChatKnownGaps`` with the task that closes it.
-    @Test(.enabled(if: qwen38FourBitMTPIsLocal))
-    func qwen38FourBitMTPSystemPromptCache() async throws {
-        let container = try await qwen38FourBit.container()
-        let drafter = MTPDrafterContainer(context: try await loadQwen38FourBitMTPDrafter())
+    @Test(.enabled(if: qwen4MoEAffine8MTP.isLocal))
+    func qwen4MTPSystemPromptCache() async throws {
+        let container = try await qwen4WithMTP.container()
+        let drafter = MTPDrafterContainer(
+            context: try await loadQwen4MoEAffine8MTPDrafter())
         let results = try await Benchmark.mtpSystemPromptCache(
             container: container, drafter: drafter)
         #expect(results.count == MTPChatScenario.defaults.count)

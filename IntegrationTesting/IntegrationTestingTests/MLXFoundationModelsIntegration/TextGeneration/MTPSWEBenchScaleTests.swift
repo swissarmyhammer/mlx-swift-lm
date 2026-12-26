@@ -1,14 +1,11 @@
 // Copyright © 2026 Apple Inc.
 //
-// Qwen3.8-27B-4bit with its 4-bit MTP head at the scale of the ACP agent's SWE-bench run: an
+// Qwen4-35B-A3B-affine8-mtp with its MTP head at the scale of the ACP agent's SWE-bench run: an
 // agent transcript of about 32k tokens with a `runCode` tool, follow-up turns that reuse the
-// prompt cache, and one decode of at least 4096 tokens; on the load path of the
-// FoundationModels router (`loadModelContainer`, thus the vision-language `Qwen35`, and the
-// drafter `.matchingTarget(.qwen35Text, .qwen35VLM)`) and on the text path (`LLMModelFactory`
-// and `.qwen35Text`). Run it in Release, or the throughput measures the debug build. Each test
-// covers one load path, and a sweep test one context band, so each runs in one hold of the bench
-// lock; select one test at a time:
-// `xcodebuild test -project IntegrationTesting/IntegrationTesting.xcodeproj -scheme IntegrationTesting -destination 'platform=macOS,arch=arm64' -configuration Release ENABLE_TESTABILITY=YES ONLY_ACTIVE_ARCH=YES '-only-testing:IntegrationTestingTests/MTPSWEBenchScaleTests/agentSessionSpeculatesAtSWEBenchScaleOnRouterPath()'`
+// prompt cache, and one decode of at least 4096 tokens. Run it in Release, or the throughput
+// measures the debug build. The session test and each context band of the sweep run in one hold of
+// the bench lock each; select one test at a time:
+// `xcodebuild test -project IntegrationTesting/IntegrationTesting.xcodeproj -scheme IntegrationTesting -destination 'platform=macOS,arch=arm64' -configuration Release ENABLE_TESTABILITY=YES ONLY_ACTIVE_ARCH=YES '-only-testing:IntegrationTestingTests/MTPSWEBenchScaleTests/agentSessionSpeculatesAtSWEBenchScale()'`
 //
 // Every measurement line goes to the unified log under the `MTP SWE-BENCH SCALE:` prefix:
 // `log show --info --start <time> --predicate 'subsystem == "com.apple.FoundationModels-MLX" AND category == "MTPSWEBenchScale"'`
@@ -26,12 +23,9 @@ import os
 
 @testable import MLXFoundationModels
 
-/// How the target loads.
-private typealias LoadPath = Qwen38FourBitMTPModel.LoadPath
-
 /// The time limit of each test, in minutes: one hold of the shared bench lock. A session test
-/// runs two sessions of about 12k decoded tokens over a 32k-token prompt on one load path, and a
-/// sweep test prefills and decodes the points of one context band on one load path.
+/// runs two sessions of about 12k decoded tokens over a 32k-token prompt, and a sweep
+/// test prefills and decodes the points of one context band.
 private let sweBenchScaleTimeLimitMinutes = 20
 
 /// The tool call one pass emitted.
@@ -276,10 +270,9 @@ struct SessionRunner {
     }
 }
 
-/// Qwen3.8-27B-4bit with its MTP head speculates through an agent session of SWE-bench scale on
-/// the router's load path and on the text path: every turn drafts, each follow-up feeds only its
-/// new messages, the long decode is faster than plain decode, and MTP writes what plain decode
-/// writes up to the first near tie.
+/// Qwen4-35B-A3B-affine8-mtp with its MTP head speculates through an agent session of SWE-bench
+/// scale: every turn drafts, each follow-up feeds only its new messages, the long decode is faster
+/// than plain decode, and MTP writes what plain decode writes up to the first near tie.
 @Suite(.serialized, .timeLimit(.minutes(sweBenchScaleTimeLimitMinutes)))
 struct MTPSWEBenchScaleTests {
 
@@ -361,48 +354,29 @@ struct MTPSWEBenchScaleTests {
         ScriptedTurn(prompt: longDecodePrompt, tokenBudget: longDecodeTokenBudget),
     ]
 
-    /// The passes of the two sessions of one load path.
+    /// The passes of the plain session and of the MTP session.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     private struct Sessions {
-        let path: LoadPath
         let plain: [Pass]
         let mtp: [Pass]
     }
 
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    @Test(.enabled(if: Qwen38FourBitMTPModel.isLocal))
-    func agentSessionSpeculatesAtSWEBenchScaleOnRouterPath() async throws {
-        try await logLongDecode(of: try await measureSessions(on: .router))
+    @Test(.enabled(if: Qwen4MTPModel.isLocal))
+    func agentSessionSpeculatesAtSWEBenchScale() async throws {
+        try await logLongDecode(of: try await measureSessions())
     }
 
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    @Test(.enabled(if: Qwen38FourBitMTPModel.isLocal))
-    func agentSessionSpeculatesAtSWEBenchScaleOnTextPath() async throws {
-        try await logLongDecode(of: try await measureSessions(on: .text))
+    @Test(.enabled(if: Qwen4MTPModel.isLocal))
+    func decodeRateUpToThirtyTwoThousandContextTokens() async throws {
+        try await sweep(Self.shortSweepContextTokenCounts)
     }
 
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    @Test(.enabled(if: Qwen38FourBitMTPModel.isLocal))
-    func decodeRateUpToThirtyTwoThousandContextTokensOnRouterPath() async throws {
-        try await sweep(Self.shortSweepContextTokenCounts, on: .router)
-    }
-
-    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    @Test(.enabled(if: Qwen38FourBitMTPModel.isLocal))
-    func decodeRateFromSixtyFourToOneHundredThousandContextTokensOnRouterPath() async throws {
-        try await sweep(Self.longSweepContextTokenCounts, on: .router)
-    }
-
-    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    @Test(.enabled(if: Qwen38FourBitMTPModel.isLocal))
-    func decodeRateUpToThirtyTwoThousandContextTokensOnTextPath() async throws {
-        try await sweep(Self.shortSweepContextTokenCounts, on: .text)
-    }
-
-    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    @Test(.enabled(if: Qwen38FourBitMTPModel.isLocal))
-    func decodeRateFromSixtyFourToOneHundredThousandContextTokensOnTextPath() async throws {
-        try await sweep(Self.longSweepContextTokenCounts, on: .text)
+    @Test(.enabled(if: Qwen4MTPModel.isLocal))
+    func decodeRateFromSixtyFourToOneHundredThousandContextTokens() async throws {
+        try await sweep(Self.longSweepContextTokenCounts)
     }
 
     /// Writes the MTP and plain rates of the long decode of `sessions`.
@@ -411,14 +385,14 @@ struct MTPSWEBenchScaleTests {
         let mtp = try #require(sessions.mtp.last).completion.tokensPerSecond
         let plain = try #require(sessions.plain.last).completion.tokensPerSecond
         Self.log(
-            "\(sessions.path) long decode: MTP \(mtp) tok/s, plain \(plain) tok/s, \(mtp / plain)x")
+            "long decode: MTP \(mtp) tok/s, plain \(plain) tok/s, \(mtp / plain)x")
     }
 
-    /// Measures each point of `contextTokenCounts` on `path`, and logs each rate against the
+    /// Measures each point of `contextTokenCounts`, and logs each rate against the
     /// rate of the first point.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    private func sweep(_ contextTokenCounts: [Int], on path: LoadPath) async throws {
-        let (runners, countTokens) = try await makeSweepRunners(on: path)
+    private func sweep(_ contextTokenCounts: [Int]) async throws {
+        let (runners, countTokens) = try await makeSweepRunners()
         let first = try #require(contextTokenCounts.first)
         let baseline = try await measureSweepPoint(
             first, runners: runners, countTokens: countTokens)
@@ -427,7 +401,7 @@ struct MTPSWEBenchScaleTests {
                 contextTokenCount, runners: runners, countTokens: countTokens)
             Self.log(
                 """
-                \(path) sweep \(contextTokenCount): MTP at \(point.mtp / baseline.mtp) and \
+                sweep \(contextTokenCount): MTP at \(point.mtp / baseline.mtp) and \
                 plain at \(point.plain / baseline.plain) of their rates at \(first) tokens
                 """)
         }
@@ -436,18 +410,17 @@ struct MTPSWEBenchScaleTests {
 
     // MARK: - The session benchmark
 
-    /// Runs a plain session and an MTP session on `path`, logs every pass, and holds every
+    /// Runs a plain session and an MTP session, logs every pass, and holds every
     /// requirement of the two.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    private func measureSessions(on path: LoadPath) async throws -> Sessions {
-        // Both load paths name one model id, thus one container of the model cache.
+    private func measureSessions() async throws -> Sessions {
         await releaseAllGPUMemory()
         let plainRunner = try SessionRunner(
-            model: try Qwen38FourBitMTPModel.make(speculates: false, reasons: true, path: path),
-            label: "\(path) plain")
+            model: try Qwen4MTPModel.make(speculates: false, reasons: true),
+            label: "plain")
         let mtpRunner = try SessionRunner(
-            model: try Qwen38FourBitMTPModel.make(speculates: true, reasons: true, path: path),
-            label: "\(path) MTP")
+            model: try Qwen4MTPModel.make(speculates: true, reasons: true),
+            label: "MTP")
         let container = try await plainRunner.model.loadContainer()
         let tokenizer = await container.tokenizer
         let history = try SWEBenchTranscript.history(
@@ -466,7 +439,7 @@ struct MTPSWEBenchScaleTests {
         let sessions = try await ExecutorPromptCacheStore.$current.withValue(store) {
             let plain = try await plainRunner.converse(history: history, turns: Self.turns)
             let mtp = try await mtpRunner.converse(history: history, turns: Self.turns)
-            return Sessions(path: path, plain: plain, mtp: mtp)
+            return Sessions(plain: plain, mtp: mtp)
         }
         logSessions(sessions)
         try expectSessions(sessions)
@@ -480,7 +453,7 @@ struct MTPSWEBenchScaleTests {
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     private func logSessions(_ sessions: Sessions) {
         for (index, (plain, mtp)) in zip(sessions.plain, sessions.mtp).enumerated() {
-            let turn = "\(sessions.path) turn \(index + 1)"
+            let turn = "turn \(index + 1)"
             Self.log("\(turn) plain: \(Self.describe(plain))")
             Self.log("\(turn) MTP: \(Self.describe(mtp))")
             Self.log(
@@ -545,10 +518,9 @@ struct MTPSWEBenchScaleTests {
     /// Holds the scale, the speculation, the prompt-cache reuse and the speed of the sessions.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     private func expectSessions(_ sessions: Sessions) throws {
-        let label = "\(sessions.path)"
         for passes in [sessions.plain, sessions.mtp] {
             let first = try #require(passes.first)
-            #expect(first.events.renderedTokenCount >= Self.minimumPromptTokenCount, "\(label)")
+            #expect(first.events.renderedTokenCount >= Self.minimumPromptTokenCount)
             // Each follow-up reuses the whole ledger of the turn before it, up to the seam of a
             // tool call, thus it feeds only its new messages.
             for index in passes.indices.dropFirst() {
@@ -556,17 +528,17 @@ struct MTPSWEBenchScaleTests {
                 #expect(
                     next.events.cachedTokenCount >= previous.ledger.count - Self.ledgerSeamSlack,
                     """
-                    \(label) turn \(index + 1) reused \(next.events.cachedTokenCount) tokens of \
+                    turn \(index + 1) reused \(next.events.cachedTokenCount) tokens of \
                     a \(previous.ledger.count)-token ledger, and fed \(next.fedTokenCount)
                     """)
             }
             let long = try #require(passes.last)
             #expect(
                 long.completion.generationTokenCount >= Self.minimumLongDecodeTokenCount,
-                "\(label): the long decode wrote \(long.completion.generationTokenCount) tokens")
+                "the long decode wrote \(long.completion.generationTokenCount) tokens")
         }
         for (index, pass) in sessions.mtp.enumerated() {
-            let turn = "\(label) turn \(index + 1)"
+            let turn = "turn \(index + 1)"
             #expect((pass.completion.proposedDraftTokens ?? 0) > 0, "\(turn) drafted nothing")
             #expect(pass.completion.passthroughReason == nil, "\(turn)")
             #expect(pass.completion.speculativeDecodingFallbackReason == nil, "\(turn)")
@@ -576,7 +548,7 @@ struct MTPSWEBenchScaleTests {
         }
         let plainLong = try #require(sessions.plain.last).completion.tokensPerSecond
         let mtpLong = try #require(sessions.mtp.last).completion.tokensPerSecond
-        #expect(mtpLong > plainLong, "\(label): MTP \(mtpLong) tok/s, plain \(plainLong) tok/s")
+        #expect(mtpLong > plainLong, "MTP \(mtpLong) tok/s, plain \(plainLong) tok/s")
     }
 
     /// Holds that the two sessions write the same turns, or part only at a near tie.
@@ -589,26 +561,25 @@ struct MTPSWEBenchScaleTests {
     /// alone, and no later turn is compared.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     private func expectPlainOutput(_ sessions: Sessions, container: ModelContainer) async throws {
-        let label = "\(sessions.path)"
         let pairs = Array(zip(sessions.plain, sessions.mtp))
         let divergentTurn = pairs.firstIndex { $0.output != $1.output }
         for (index, (plain, mtp)) in pairs.prefix(through: divergentTurn ?? pairs.count - 1)
             .enumerated()
         {
-            #expect(mtp.fedTokenCount == plain.fedTokenCount, "\(label) turn \(index + 1)")
+            #expect(mtp.fedTokenCount == plain.fedTokenCount, "turn \(index + 1)")
         }
         if let divergentTurn {
             let (plain, mtp) = pairs[divergentTurn]
             let step = commonPrefixLength(plain.ledger, mtp.ledger)
-            #expect(step >= plain.renderTokens.count, "\(label): the renders part at \(step)")
+            #expect(step >= plain.renderTokens.count, "the renders part at \(step)")
             let candidates = try await Self.referenceCandidates(
                 container, context: Array(plain.ledger.prefix(step)))
             let match = Self.tokenMatch(
                 mtp: mtp.generatedTokens, plain: plain.generatedTokens,
                 step: step - plain.renderTokens.count, candidates: candidates)
             Self.log(
-                "\(label) turn \(divergentTurn + 1): \(match.summary), reference \(candidates)")
-            #expect(match.holds, "\(label) turn \(divergentTurn + 1): \(match.summary)")
+                "turn \(divergentTurn + 1): \(match.summary), reference \(candidates)")
+            #expect(match.holds, "turn \(divergentTurn + 1): \(match.summary)")
         }
     }
 
@@ -645,13 +616,13 @@ struct MTPSWEBenchScaleTests {
                 eval(cache.flatMap(\.state))
                 return output
             }
-            return Qwen38FourBitMTPModel.topCandidates(of: try #require(output).logits[0, -1])
+            return Qwen4MTPModel.topCandidates(of: try #require(output).logits[0, -1])
         }
     }
 
     // MARK: - The context-length sweep
 
-    /// The two models of the sweep of one load path.
+    /// The two models of the sweep.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     struct SweepRunners {
 
@@ -668,23 +639,20 @@ struct MTPSWEBenchScaleTests {
         let mtp: Double
     }
 
-    /// Loads the two models of a sweep on `path`, compiles the kernels of each, and gives
+    /// Loads the two models of a sweep, compiles the kernels of each, and gives
     /// them with the token counter of their tokenizer.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    func makeSweepRunners(
-        on path: Qwen38FourBitMTPModel.LoadPath
-    ) async throws -> (runners: SweepRunners, countTokens: (String) -> Int) {
-        // Both load paths name one model id, thus one container of the model cache.
+    func makeSweepRunners() async throws -> (runners: SweepRunners, countTokens: (String) -> Int) {
         await releaseAllGPUMemory()
         let runners = SweepRunners(
             plain: try SessionRunner(
-                model: try Qwen38FourBitMTPModel.make(
-                    speculates: false, reasons: true, path: path),
-                label: "\(path) plain"),
+                model: try Qwen4MTPModel.make(
+                    speculates: false, reasons: true),
+                label: "plain"),
             mtp: try SessionRunner(
-                model: try Qwen38FourBitMTPModel.make(
-                    speculates: true, reasons: true, path: path),
-                label: "\(path) MTP"))
+                model: try Qwen4MTPModel.make(
+                    speculates: true, reasons: true),
+                label: "MTP"))
         let container = try await runners.plain.model.loadContainer()
         let tokenizer = await container.tokenizer
         for runner in [runners.plain, runners.mtp] {

@@ -63,7 +63,37 @@ extension Duration {
 /// case for tests that do not exercise reasoning). Pass an explicit set for
 /// reasoning models or any other shape: capabilities are authoritative.
 /// `kvCache` is the KV-cache configuration of every generation of the model;
-/// the default of `nil` keeps full-precision caches.
+/// the default of `nil` keeps full-precision caches. A `configuration` that
+/// pins a revision reads its weights from the snapshot of that revision.
+@available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+func makeTestModel(
+    _ configuration: ModelConfiguration,
+    capabilities: [LanguageModelCapabilities.Capability]? = nil,
+    resolver: (any ModelConfigurationResolver)? = nil,
+    kvCache: KVCacheConfiguration? = nil
+) -> MLXLanguageModel {
+    let resolved = capabilities ?? defaultTestCapabilities()
+    let weightsLocation: @Sendable (String) -> URL = {
+        testWeightsLocation(modelID: $0, revision: configuration.pinnedRevision)
+    }
+    if let resolver {
+        return MLXLanguageModel(
+            configuration: configuration,
+            capabilities: resolved,
+            configurationResolver: resolver,
+            kvCache: kvCache,
+            weightsLocation: weightsLocation,
+            load: testLoad())
+    }
+    return MLXLanguageModel(
+        configuration: configuration,
+        capabilities: resolved,
+        kvCache: kvCache,
+        weightsLocation: weightsLocation,
+        load: testLoad())
+}
+
+/// Constructs an `MLXLanguageModel` for the default revision of a model id.
 @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
 func makeTestModel(
     _ id: String,
@@ -71,22 +101,9 @@ func makeTestModel(
     resolver: (any ModelConfigurationResolver)? = nil,
     kvCache: KVCacheConfiguration? = nil
 ) -> MLXLanguageModel {
-    let resolved = capabilities ?? defaultTestCapabilities()
-    if let resolver {
-        return MLXLanguageModel(
-            configuration: ModelConfiguration(id: id),
-            capabilities: resolved,
-            configurationResolver: resolver,
-            kvCache: kvCache,
-            weightsLocation: testWeightsLocation(modelID:),
-            load: testLoad())
-    }
-    return MLXLanguageModel(
-        configuration: ModelConfiguration(id: id),
-        capabilities: resolved,
-        kvCache: kvCache,
-        weightsLocation: testWeightsLocation(modelID:),
-        load: testLoad())
+    makeTestModel(
+        ModelConfiguration(id: id), capabilities: capabilities, resolver: resolver,
+        kvCache: kvCache)
 }
 
 @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
@@ -94,18 +111,28 @@ private func defaultTestCapabilities() -> [LanguageModelCapabilities.Capability]
     [.guidedGeneration, .toolCalling]
 }
 
-/// Constructs an `MLXLanguageModel` for a reasoning-capable model id, declaring
+/// Constructs an `MLXLanguageModel` for a reasoning-capable checkpoint, declaring
 /// `.reasoning` on top of the default capability set. Use for Qwen3 / R1-Distill
 /// tests where `.reasoning` is load-bearing.
+@available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+func makeReasoningTestModel(
+    _ configuration: ModelConfiguration,
+    resolver: (any ModelConfigurationResolver)? = nil,
+    kvCache: KVCacheConfiguration? = nil
+) -> MLXLanguageModel {
+    makeTestModel(
+        configuration,
+        capabilities: [.reasoning, .guidedGeneration, .toolCalling],
+        resolver: resolver, kvCache: kvCache)
+}
+
+/// Constructs a reasoning `MLXLanguageModel` for the default revision of a model id.
 @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
 func makeReasoningTestModel(
     _ id: String,
     resolver: (any ModelConfigurationResolver)? = nil
 ) -> MLXLanguageModel {
-    makeTestModel(
-        id,
-        capabilities: [.reasoning, .guidedGeneration, .toolCalling],
-        resolver: resolver)
+    makeReasoningTestModel(ModelConfiguration(id: id), resolver: resolver)
 }
 
 /// A `ProgressContainerLoader` backed by the production Hugging Face wiring: the same

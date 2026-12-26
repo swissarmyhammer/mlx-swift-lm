@@ -2,30 +2,16 @@
 
 #if FoundationModelsIntegration && canImport(FoundationModels, _version: 2)
 
+import BenchmarkHelpers
 import Testing
 import Foundation
-import HuggingFace
 import IntegrationTestHelpers
-import MLXHuggingFace
-import MLXLLM
 import MLXLMCommon
 import FoundationModels
 import Synchronization
 import Tokenizers
 @testable import MLXFoundationModels
 @testable import MLXGuidedGeneration
-
-/// Qwen3.8-27B-4bit, the target of the MTP benchmark.
-private let mtpBenchmarkTargetID = "mlx-community/Qwen3.8-27B-4bit"
-
-/// The 4-bit MTP head of ``mtpBenchmarkTargetID``.
-private let mtpBenchmarkDrafterID = "mlx-community/Qwen3.8-27B-MTP-4bit"
-
-/// Whether the files of the target and of the MTP head are local: the MTP benchmark downloads
-/// nothing.
-private let mtpBenchmarkFilesAreLocal =
-    hfSnapshotDir(modelId: mtpBenchmarkTargetID) != nil
-    && hfSnapshotDir(modelId: mtpBenchmarkDrafterID) != nil
 
 /// The days of the plan of ``MTPBenchmarkTrip``, which fix the length of its array.
 private let mtpBenchmarkTripDayCount = 3
@@ -450,26 +436,18 @@ extension ModelLoadingSuite.GuidedGenerationBenchmarkTests {
     /// The token budget of each MTP benchmark run, which the trip closes well within.
     private static let mtpMaxTokens = 512
 
-    /// The widest gap between the two best constrained logits of plain decoding at which the
-    /// MTP output may first part from the plain output.
-    private static let mtpNearTieLogitGap: Float = 1e-3
-
-    /// Guided JSON output of Qwen3.8-27B-4bit with its 4-bit MTP head against the same target
+    /// Guided JSON output of Qwen4-35B-A3B-affine8-mtp with its MTP head against the same target
     /// without it, through `MLXLanguageModel`: the MTP output is the plain output, or first
     /// parts from it where plain's two best constrained logits lie within
-    /// ``mtpNearTieLogitGap``, and MTP generates more tokens per second.
+    /// ``MTPChatTokenMatch/nearTieLogitTolerance``, and MTP generates more tokens per second.
     ///
     /// The timed responses record nothing but their usage; one more response of each model
     /// records its decisions for the comparison.
-    @Test(.enabled(if: mtpBenchmarkFilesAreLocal))
-    func qwen38GuidedJSONWithMTP() async throws {
+    @Test(.enabled(if: Qwen4MTPModel.isLocal))
+    func qwen4GuidedJSONWithMTP() async throws {
         guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
-        let plain = makeMTPBenchmarkModel(speculativeDecoding: nil)
-        let speculative = makeMTPBenchmarkModel(
-            speculativeDecoding: try MLXSpeculativeDecoding(
-                drafterConfiguration: ModelConfiguration(id: mtpBenchmarkDrafterID),
-                from: #hubDownloader(), using: #huggingFaceTokenizerLoader(),
-                registration: .qwen35Text))
+        let plain = try Qwen4MTPModel.make(speculates: false, guides: true)
+        let speculative = try Qwen4MTPModel.make(speculates: true, guides: true)
 
         // The traced response of each model also loads the weights, the drafter and the grammar.
         let plainTrace = try await traceTrip(model: plain)
@@ -494,29 +472,10 @@ extension ModelLoadingSuite.GuidedGenerationBenchmarkTests {
 
         #expect(mtpTrace.draftedTokenCount > 0)
         #expect(
-            divergence.map { ($0.margin ?? .infinity) < Self.mtpNearTieLogitGap } ?? true,
+            divergence.map { ($0.margin ?? .infinity) <= MTPChatTokenMatch.nearTieLogitTolerance }
+                ?? true,
             "MTP parted from plain away from a near-tie: \(String(describing: divergence))")
         #expect(mtpRate > plainRate)
-    }
-
-    /// The model of the MTP benchmark, with `speculativeDecoding` or plain. Both share the
-    /// target's weights in the process-wide model cache.
-    ///
-    /// The target loads as the text model its MTP head drafts for, as the MTP generation
-    /// benchmarks load it: the default factory order would load the vision-language model.
-    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    private func makeMTPBenchmarkModel(
-        speculativeDecoding: MLXSpeculativeDecoding?
-    ) -> MLXLanguageModel {
-        MLXLanguageModel(
-            configuration: ModelConfiguration(id: mtpBenchmarkTargetID),
-            capabilities: [.guidedGeneration], speculativeDecoding: speculativeDecoding,
-            weightsLocation: testWeightsLocation(modelID:)
-        ) { configuration, progress in
-            try await LLMModelFactory.shared.loadContainer(
-                from: #hubDownloader(), using: #huggingFaceTokenizerLoader(),
-                configuration: configuration, progress: progress)
-        }
     }
 
     /// One greedy trip response of `model` in a new session.

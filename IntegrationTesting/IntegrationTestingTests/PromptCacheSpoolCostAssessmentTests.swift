@@ -27,8 +27,10 @@
 // 1e-3.
 //
 // The models are `mlx-community/Qwen3-4B-4bit` (pure attention) and
-// `mlx-community/Qwen3.8-27B-mxfp4` (hybrid). The suite downloads nothing. When a model is not
-// in the local Hugging Face cache, the suite fails with a message that names the model.
+// `mlx-community/Qwen4-35B-A3B-4bit` (hybrid). The logit comparison also covers
+// `mlx-community/Qwen3.5-9B-4bit`, a hybrid whose M-RoPE state goes into the file beside its
+// caches. The suite downloads nothing. When a model is not in the local Hugging Face cache, the
+// suite fails with a message that names the model.
 //
 // Every measurement line goes to the unified log, in the subsystem
 // `com.apple.FoundationModels-MLX` under the category `PromptCacheSpoolCostAssessment`, with the
@@ -60,8 +62,8 @@ private let measurementPrefix = "PROMPT CACHE SPOOL COST:"
 private let measurementLog = Logger(
     subsystem: "com.apple.FoundationModels-MLX", category: "PromptCacheSpoolCostAssessment")
 
-/// The hybrid checkpoint, which `Qwen35AgenticPromptCacheAssessmentTests` also measures.
-private let hybridModelID = "mlx-community/Qwen3.8-27B-mxfp4"
+/// The pure-attention checkpoint.
+private let pureAttentionModel = ModelConfiguration(id: TestFixtures.qwen3ModelID)
 
 /// The short context, in tokens.
 private let shortContextTokenCount = 4_096
@@ -317,7 +319,7 @@ struct PromptCacheSpoolCostAssessmentTests {
     @Test("a pure-attention model restores a spilled cache and decodes the same token")
     func pureAttentionModelSpoolCost() async throws {
         if #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) {
-            try await measure(modelID: TestFixtures.qwen3ModelID, label: "qwen3-4b")
+            try await measure(pureAttentionModel)
         } else {
             Issue.record(.unsupportedSystem)
         }
@@ -327,7 +329,7 @@ struct PromptCacheSpoolCostAssessmentTests {
     @Test("a hybrid model restores a spilled cache and decodes the same token")
     func hybridModelSpoolCost() async throws {
         if #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) {
-            try await measure(modelID: hybridModelID, label: "qwen3.8-27b")
+            try await measure(qwen4MoEFourBit)
         } else {
             Issue.record(.unsupportedSystem)
         }
@@ -337,7 +339,7 @@ struct PromptCacheSpoolCostAssessmentTests {
     @Test("a pure-attention model decodes the logits of the original caches on restored caches")
     func pureAttentionModelRestoredLogits() async throws {
         if #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) {
-            try await compareLogits(modelID: TestFixtures.qwen3ModelID, label: "qwen3-4b")
+            try await compareLogits(pureAttentionModel)
         } else {
             Issue.record(.unsupportedSystem)
         }
@@ -345,10 +347,12 @@ struct PromptCacheSpoolCostAssessmentTests {
 
     /// The hybrid model gives the logits of its original caches and model state on its restored
     /// caches and model state.
-    @Test("a hybrid model decodes the logits of the original caches on restored caches")
-    func hybridModelRestoredLogits() async throws {
+    @Test(
+        "a hybrid model decodes the logits of the original caches on restored caches",
+        arguments: [qwen4MoEFourBit, qwen35NineBillionFourBit])
+    func hybridModelRestoredLogits(hybrid: ModelConfiguration) async throws {
         if #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) {
-            try await compareLogits(modelID: hybridModelID, label: "qwen3.8-27b")
+            try await compareLogits(hybrid)
         } else {
             Issue.record(.unsupportedSystem)
         }
@@ -371,12 +375,10 @@ struct PromptCacheSpoolCostAssessmentTests {
 
     /// Measures every context on one model, and logs one line for each context.
     ///
-    /// - Parameters:
-    ///   - modelID: the model to measure.
-    ///   - label: the greppable label of every line.
+    /// - Parameter checkpoint: the model to measure, whose name labels every line.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    private func measure(modelID: String, label: String) async throws {
-        let container = try await loadLocalModel(modelID)
+    private func measure(_ checkpoint: ModelConfiguration) async throws {
+        let container = try await loadLocalModel(checkpoint)
         let directory = try makeScratchDirectory(prefix: "PromptCacheSpoolCostAssessmentTests")
         defer { try? FileManager.default.removeItem(at: directory) }
 
@@ -385,7 +387,7 @@ struct PromptCacheSpoolCostAssessmentTests {
                 try SpoolCostProbe(context: context, directory: directory)
                     .measure(contextTokenCount: contextTokenCount)
             }
-            let line = measurement.line(label: label)
+            let line = measurement.line(label: checkpoint.name)
             measurementLog.info("\(line, privacy: .public)")
             #expect(
                 measurement.restoredToken == measurement.originalToken,
@@ -402,12 +404,10 @@ struct PromptCacheSpoolCostAssessmentTests {
     /// One greedy token can hide a wrong restore, because two different logit vectors can have
     /// the same largest entry. The comparison of the logits of each step cannot.
     ///
-    /// - Parameters:
-    ///   - modelID: the model to compare.
-    ///   - label: the greppable label of the line.
+    /// - Parameter checkpoint: the model to compare, whose name labels the line.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    private func compareLogits(modelID: String, label: String) async throws {
-        let container = try await loadLocalModel(modelID)
+    private func compareLogits(_ checkpoint: ModelConfiguration) async throws {
+        let container = try await loadLocalModel(checkpoint)
         let directory = try makeScratchDirectory(prefix: "PromptCacheSpoolLogitTests")
         defer { try? FileManager.default.removeItem(at: directory) }
 
@@ -417,7 +417,7 @@ struct PromptCacheSpoolCostAssessmentTests {
                     contextTokenCount: shortContextTokenCount, stepCount: logitComparisonStepCount)
         }
         let line =
-            "\(measurementPrefix) \(label) context=\(shortContextTokenCount) "
+            "\(measurementPrefix) \(checkpoint.name) context=\(shortContextTokenCount) "
             + "maxAbsLogitDifferences=\(differences)"
         measurementLog.info("\(line, privacy: .public)")
         #expect(differences.count == logitComparisonStepCount, "\(line)")
@@ -432,14 +432,14 @@ struct PromptCacheSpoolCostAssessmentTests {
     /// Releases the GPU memory of earlier tests, and loads a model from the local Hugging Face
     /// cache.
     ///
-    /// - Parameter modelID: the model to load.
+    /// - Parameter checkpoint: the model to load.
     /// - Returns: the container of the loaded model.
     /// - Throws: ``MissingLocalModelError`` when the model is not in the local cache, which names
     ///   the model, or the error of the load.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    private func loadLocalModel(_ modelID: String) async throws -> ModelContainer {
+    private func loadLocalModel(_ checkpoint: ModelConfiguration) async throws -> ModelContainer {
         await releaseAllGPUMemory()
-        let model = makeTestModel(modelID)
+        let model = makeTestModel(checkpoint)
         try model.requireLocalWeights()
         return try await model.loadContainer()
     }

@@ -1,11 +1,10 @@
 // Copyright © 2026 Apple Inc.
 //
-// The divergence the FoundationModels router saw on Qwen3.8-27B-4bit with its 4-bit MTP head
-// (148f227e): greedy MTP on the router's load path reasoned about 30 tokens longer than plain
-// greedy decode on one short prompt, and at a 512-token cap it ended inside its reasoning. This
-// suite decodes that prompt with MTP and without it, on the router's load path and on the text
-// path, finds the first token where the two part, and holds that token to the near-tie rule of
-// `MTPChatTokenMatch`. Run it in Release:
+// Greedy MTP against plain greedy decode on the one short prompt where the FoundationModels router
+// once saw them part (148f227e): MTP reasoned about 30 tokens longer, and at a 512-token cap it
+// ended inside its reasoning. This suite decodes that prompt on Qwen4-35B-A3B-affine8-mtp with its
+// MTP head and without it, finds the first token where the two part, and holds that token to the
+// near-tie rule of `MTPChatTokenMatch`. Run it in Release:
 // `xcodebuild test -project IntegrationTesting/IntegrationTesting.xcodeproj -scheme IntegrationTesting -destination 'platform=macOS,arch=arm64' -configuration Release ENABLE_TESTABILITY=YES ONLY_ACTIVE_ARCH=YES -only-testing:IntegrationTestingTests/MTPNearTieDivergenceTests`
 //
 // Every measurement line goes to the unified log under the `MTP NEAR TIE:` prefix:
@@ -55,20 +54,15 @@ struct MTPNearTieDivergenceTests {
         prefix: "MTP NEAR TIE:", category: "MTPNearTie", level: .info)
 
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    @Test(
-        .enabled(if: Qwen38FourBitMTPModel.isLocal),
-        arguments: Qwen38FourBitMTPModel.LoadPath.allCases)
-    func firstDivergenceFromPlainDecodeIsANearTie(
-        path: Qwen38FourBitMTPModel.LoadPath
-    ) async throws {
-        // Both load paths name one model id, thus one container of the model cache.
+    @Test(.enabled(if: Qwen4MTPModel.isLocal))
+    func firstDivergenceFromPlainDecodeIsANearTie() async throws {
         await releaseAllGPUMemory()
         let plainRunner = try SessionRunner(
-            model: try Qwen38FourBitMTPModel.make(speculates: false, reasons: true, path: path),
-            label: "\(path) plain")
+            model: try Qwen4MTPModel.make(speculates: false, reasons: true),
+            label: "plain")
         let mtpRunner = try SessionRunner(
-            model: try Qwen38FourBitMTPModel.make(speculates: true, reasons: true, path: path),
-            label: "\(path) MTP")
+            model: try Qwen4MTPModel.make(speculates: true, reasons: true),
+            label: "MTP")
         let container = try await plainRunner.model.loadContainer()
         try await plainRunner.warmUp()
         try await mtpRunner.warmUp()
@@ -91,20 +85,20 @@ struct MTPNearTieDivergenceTests {
         for (name, pass) in [("plain", plain), ("MTP", mtp)] {
             Self.measurementLog.write(
                 """
-                \(path) \(name): generated \(pass.completion.generationTokenCount) tokens \
+                \(name): generated \(pass.completion.generationTokenCount) tokens \
                 (stop \(pass.completion.stopReason)), reasoning \(pass.events.reasoning.count) \
                 characters, response \(pass.events.text.count) characters, accepted \
                 \(pass.completion.acceptedDraftTokens ?? 0) of \
                 \(pass.completion.proposedDraftTokens ?? 0) drafts
                 """)
         }
-        #expect((mtp.completion.proposedDraftTokens ?? 0) > 0, "\(path): MTP drafted nothing")
-        #expect(mtp.completion.passthroughReason == nil, "\(path)")
+        #expect((mtp.completion.proposedDraftTokens ?? 0) > 0, "MTP drafted nothing")
+        #expect(mtp.completion.passthroughReason == nil)
 
         if plain.output == mtp.output {
-            Self.measurementLog.write("\(path): MTP wrote the tokens of plain decode")
+            Self.measurementLog.write("MTP wrote the tokens of plain decode")
         } else {
-            try await expectNearTie(path: path, plain: plain, mtp: mtp, container: container)
+            try await expectNearTie(plain: plain, mtp: mtp, container: container)
         }
         await releaseAllGPUMemory()
     }
@@ -113,11 +107,11 @@ struct MTPNearTieDivergenceTests {
     /// near-tie rule.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     private func expectNearTie(
-        path: Qwen38FourBitMTPModel.LoadPath, plain: Pass, mtp: Pass, container: ModelContainer
+        plain: Pass, mtp: Pass, container: ModelContainer
     ) async throws {
         let divergence = try await MTPReplayedDivergence.make(
             container, plainLedger: plain.ledger, mtpLedger: mtp.ledger,
-            renderCount: plain.renderTokens.count, label: "\(path)")
+            renderCount: plain.renderTokens.count, label: "short prompt")
         let tokens = { (ledger: [Int], candidates: [GenerateTokenLogProbability]) in
             ledger.enumerated().map { index, token in
                 MTPChatToken(
@@ -127,7 +121,7 @@ struct MTPNearTieDivergenceTests {
         let match = MTPChatTokenMatch(
             mtp: tokens(mtp.ledger, []), plain: tokens(plain.ledger, divergence.rows.plain))
         let report = """
-            \(path): \(divergence.summary); replay ranks plain's token first \
+            \(divergence.summary); replay ranks plain's token first \
             \(divergence.rows.plain[0].token == divergence.plainToken); \(match.summary)
             """
         Self.measurementLog.write(report)

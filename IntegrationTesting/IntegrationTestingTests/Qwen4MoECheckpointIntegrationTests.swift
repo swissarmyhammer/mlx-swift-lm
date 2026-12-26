@@ -59,7 +59,7 @@ private let qwen4MoEAffine8MTPRevision = "493eceb3fa7b3dad47dc80194b398c686a01d8
 
 /// `mlx-community/Qwen4-35B-A3B-affine8-mtp`, pinned, with the tokenizer of the 4-bit
 /// checkpoint. It keeps the HF layout, with its stacked experts quantized in place.
-private let qwen4MoEAffine8MTP = ModelConfiguration(
+let qwen4MoEAffine8MTP = ModelConfiguration(
     id: "mlx-community/Qwen4-35B-A3B-affine8-mtp",
     revision: qwen4MoEAffine8MTPRevision,
     tokenizerSource: .id("mlx-community/Qwen4-35B-A3B-4bit", revision: qwen4MoEFourBitRevision))
@@ -78,7 +78,10 @@ struct Qwen4MoEMTPCheckpoint: Sendable, CustomTestStringConvertible {
     /// The largest gap of the two best logits at which MTP may write a token other than plain
     /// greedy decoding: the verify pass scores several tokens at once, and its bfloat16 rounding
     /// can break a near tie the other way (25.25 against 25.125 on the Fibonacci prompt).
-    var nearTieLogitGap: Float = 0.75
+    static let defaultNearTieLogitGap: Float = 0.75
+
+    /// The near-tie gap of this checkpoint.
+    var nearTieLogitGap = defaultNearTieLogitGap
 
     var testDescription: String { label }
 
@@ -222,7 +225,7 @@ extension ModelLoadingSuite.Qwen4MoECheckpointIntegrationTests {
     /// the tokenizer of the 4-bit checkpoint. It reads no weights and runs nothing on the GPU.
     @Test("The Qwen4 template renders as the Python reference")
     func templateRendersAsTheReference() async throws {
-        let tokenizer = try await templateTokenizer()
+        let tokenizer = try await QwenTemplate.qwen4.tokenizer()
 
         for (index, reference) in qwen4TemplateCases.enumerated() {
             let rendered = try #require(
@@ -245,7 +248,7 @@ extension ModelLoadingSuite.Qwen4MoECheckpointIntegrationTests {
     /// reference with thinking off, `<think></think>`.
     @Test("A thinking off prompt of the Qwen4 protocol ends as the Python reference")
     func thinkingOffPromptEndsAsTheReference() async throws {
-        let tokenizer = try await templateTokenizer()
+        let tokenizer = try await QwenTemplate.qwen4.tokenizer()
         let processor = LLMUserInputProcessor(
             tokenizer: tokenizer, configuration: qwen4MoEFourBit,
             messageGenerator: DefaultMessageGenerator())
@@ -339,16 +342,6 @@ extension ModelLoadingSuite.Qwen4MoECheckpointIntegrationTests {
             "\(divergence.map(String.init) ?? "")")
         #expect((info.acceptedDraftTokens ?? 0) > 0)
         #expect(info.passthroughReason == nil)
-    }
-
-    /// The tokenizer of the 4-bit checkpoint with the Qwen4 chat template, without the weights.
-    private func templateTokenizer() async throws -> ChatTemplateOverrideTokenizer {
-        let directory = try await downloader.download(
-            id: qwen4MoEFourBit.name, revision: qwen4MoEFourBitRevision,
-            matching: ["*.json", "*.jinja", "*.txt"], useLatest: false, progressHandler: { _ in })
-        return ChatTemplateOverrideTokenizer(
-            wrapping: try await tokenizerLoader.load(from: directory),
-            chatTemplate: Qwen4ChatTemplate.source)
     }
 
     /// The reference render that states `enable_thinking` as `enabled`.

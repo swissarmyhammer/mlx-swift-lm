@@ -1,37 +1,26 @@
 // Copyright © 2026 Apple Inc.
 //
-// Renders the real `chat_template.jinja` of `mlx-community/Qwen3.8-27B-mxfp4` with
-// thinking on, with the template flag `enable_thinking` false, and with the closed
-// block of `QwenReasoningProtocol.qwen35`. The suite reads the tokenizer and the
-// template from the local Hugging Face cache and loads no weights.
+// Renders the real chat templates of Qwen4-35B-A3B and Qwen3.5-9B with thinking on, with
+// the template flag `enable_thinking` false, and with the closed block of the reasoning
+// protocol of each. The suite reads the tokenizers from the local Hugging Face cache and
+// loads no weights.
+//
+// Only the Qwen4 template writes its reasoning effort in the system block and keeps the
+// think block of a past turn, thus the tests of those two facts render it alone.
 //
 // `Qwen35ThinkingOffRenderTests` in `MLXFoundationModelsTests` holds the executor to
 // the same contract with a scripted processor, because the package has no Jinja
 // engine.
 //
 // Run explicitly via:
-// `xcodebuild test -project IntegrationTesting/IntegrationTesting.xcodeproj -scheme IntegrationTesting -destination 'platform=macOS' -only-testing:IntegrationTestingTests/Qwen35ThinkingOffTemplateTests`
+// `xcodebuild test -project IntegrationTesting/IntegrationTesting.xcodeproj -scheme IntegrationTesting -destination 'platform=macOS' -only-testing:IntegrationTestingTests/QwenThinkingOffTemplateTests`
 
 import Foundation
-import HuggingFace
+import IntegrationTestHelpers
 import MLX
-import MLXHuggingFace
 import Testing
-import Tokenizers
 
 @testable import MLXLMCommon
-
-/// Downloads nothing new: the files of the pinned revision stand in the local cache.
-private let qwen35TemplateDownloader: any Downloader = #hubDownloader()
-
-/// Loads the tokenizer and the chat template of the checkpoint.
-private let qwen35TemplateTokenizerLoader: any TokenizerLoader = #huggingFaceTokenizerLoader()
-
-/// The hybrid checkpoint whose template the suite renders.
-private let qwen35TemplateModelID = "mlx-community/Qwen3.8-27B-mxfp4"
-
-/// The snapshot of the checkpoint in the local cache.
-private let qwen35TemplateRevision = "97ab0819817ab1c61d7d39f9169fc71999915641"
 
 /// The chat template flag that turns thinking on and off.
 private let thinkingFlag = "enable_thinking"
@@ -39,24 +28,15 @@ private let thinkingFlag = "enable_thinking"
 /// The header of the generation prompt.
 private let generationPrompt = "<|im_start|>assistant\n"
 
-/// The open think block that the template writes after the generation prompt when
-/// thinking is on.
-private let openThinkBlock = "<think>\n"
-
-/// The closed, empty think block that the template writes after the generation prompt
-/// when the flag is false.
-private let closedThinkBlock = "<think>\n\n</think>\n\n"
-
-/// The text that the template writes between the reasoning and the answer of a past
-/// assistant turn, which is also the text the model writes to close its reasoning.
-private let reasoningClose = "\n</think>\n\n"
-
 /// The marker that ends a turn, and thus the system block.
 private let endOfTurn = "<|im_end|>"
 
-/// Renders the real Qwen 3.5 chat template with thinking on and off.
+/// Renders the real Qwen chat templates with thinking on and off.
 @Suite(.serialized)
-struct Qwen35ThinkingOffTemplateTests {
+struct QwenThinkingOffTemplateTests {
+
+    /// The templates that write the closed block of their protocol.
+    private static let templates: [QwenTemplate] = [.qwen35, .qwen4]
 
     /// The instructions of the conversation.
     private static let instructions = "You are a terse, literal assistant."
@@ -89,11 +69,13 @@ struct Qwen35ThinkingOffTemplateTests {
 
     /// The render with thinking off keeps the system block of the render with thinking
     /// on, ends with the generation prompt and the closed block, and holds the tokens of
-    /// a joint render of that text. The render with the flag false changes the system
-    /// block, which is the defect the closed block avoids.
-    @Test(arguments: [false, true])
-    func aThinkingOffRenderKeepsTheSystemBlockOfThinkingOn(withTools: Bool) async throws {
-        let tokenizer = try await loadTokenizer()
+    /// a joint render of that text.
+    @Test(arguments: templates, [false, true])
+    func aThinkingOffRenderKeepsTheSystemBlockOfThinkingOn(
+        template: QwenTemplate, withTools: Bool
+    ) async throws {
+        let format = template.format
+        let tokenizer = try await template.tokenizer()
         let tools = withTools ? [Self.tool] : nil
         let messages = [system(), user(Self.firstPrompt)]
 
@@ -102,26 +84,40 @@ struct Qwen35ThinkingOffTemplateTests {
         let flagOff = try tokenizer.applyChatTemplate(
             messages: messages, tools: tools, additionalContext: [thinkingFlag: false])
         let thinkingOff = try thinkingOffRender(
-            messages: messages, tools: tools, tokenizer: tokenizer)
+            messages: messages, tools: tools, format: format, tokenizer: tokenizer)
 
         let onText = tokenizer.decode(tokenIds: thinkingOn)
         let flagOffText = tokenizer.decode(tokenIds: flagOff)
         let offText = tokenizer.decode(tokenIds: thinkingOff)
         #expect(systemBlock(of: offText) == systemBlock(of: onText), "off <<<\(offText)>>>")
-        #expect(
-            systemBlock(of: flagOffText) != systemBlock(of: onText),
-            "The flag false must change the system block, or the closed block is not needed.")
-        #expect(offText.hasSuffix(generationPrompt + closedThinkBlock), "off <<<\(offText)>>>")
-        #expect(flagOffText.hasSuffix(generationPrompt + closedThinkBlock))
-        #expect(onText.hasSuffix(generationPrompt + openThinkBlock))
+        #expect(offText.hasSuffix(generationPrompt + format.closedBlock), "off <<<\(offText)>>>")
+        #expect(flagOffText.hasSuffix(generationPrompt + format.closedBlock))
+        #expect(onText.hasSuffix(generationPrompt + format.open))
         #expect(thinkingOff == tokenizer.encode(text: offText, addSpecialTokens: false))
+    }
+
+    /// The Qwen4 render with the flag false changes the system block, which is the defect the
+    /// closed block avoids.
+    @Test(arguments: [false, true])
+    func theFlagFalseChangesTheSystemBlock(withTools: Bool) async throws {
+        let tokenizer = try await QwenTemplate.qwen4.tokenizer()
+        let systemBlocks = try [true, false].map { enabled in
+            systemBlock(
+                of: tokenizer.decode(
+                    tokenIds: try tokenizer.applyChatTemplate(
+                        messages: [system(), user(Self.firstPrompt)],
+                        tools: withTools ? [Self.tool] : nil,
+                        additionalContext: [thinkingFlag: enabled])))
+        }
+        #expect(systemBlocks[0] != systemBlocks[1], "<<<\(systemBlocks)>>>")
     }
 
     /// A turn with thinking off, after a turn with thinking on, starts with the whole
     /// conversation that the turn with thinking on rendered before its generation prompt.
     @Test(arguments: [false, true])
     func aThinkingOffTurnStartsWithTheThinkingOnConversation(withTools: Bool) async throws {
-        let tokenizer = try await loadTokenizer()
+        let format = QwenTemplate.qwen4.format
+        let tokenizer = try await QwenTemplate.qwen4.tokenizer()
         let tools = withTools ? [Self.tool] : nil
         let firstTurn = [system(), user(Self.firstPrompt)]
         let secondTurn =
@@ -133,10 +129,10 @@ struct Qwen35ThinkingOffTemplateTests {
         let thinkingOn = try tokenizer.applyChatTemplate(
             messages: firstTurn, tools: tools, additionalContext: [thinkingFlag: true])
         let thinkingOff = try thinkingOffRender(
-            messages: secondTurn, tools: tools, tokenizer: tokenizer)
+            messages: secondTurn, tools: tools, format: format, tokenizer: tokenizer)
 
         let onText = tokenizer.decode(tokenIds: thinkingOn)
-        let conversation = String(onText.dropLast((generationPrompt + openThinkBlock).count))
+        let conversation = String(onText.dropLast((generationPrompt + format.open).count))
         let offText = tokenizer.decode(tokenIds: thinkingOff)
         #expect(offText.hasPrefix(conversation), "off <<<\(offText)>>>")
     }
@@ -146,14 +142,15 @@ struct Qwen35ThinkingOffTemplateTests {
     /// block the turn with thinking off ended with.
     @Test(arguments: [false, true])
     func aThinkingOnTurnExtendsTheThinkingOffTurn(withTools: Bool) async throws {
-        let tokenizer = try await loadTokenizer()
+        let format = QwenTemplate.qwen4.format
+        let tokenizer = try await QwenTemplate.qwen4.tokenizer()
         let tools = withTools ? [Self.tool] : nil
         let firstTurn = [system(), user(Self.firstPrompt)]
         let secondTurn =
             firstTurn + [assistant(Self.firstAnswer, reasoning: ""), user(Self.secondPrompt)]
 
         let thinkingOff = try thinkingOffRender(
-            messages: firstTurn, tools: tools, tokenizer: tokenizer)
+            messages: firstTurn, tools: tools, format: format, tokenizer: tokenizer)
         let thinkingOn = try tokenizer.applyChatTemplate(
             messages: secondTurn, tools: tools, additionalContext: [thinkingFlag: true])
 
@@ -169,7 +166,8 @@ struct Qwen35ThinkingOffTemplateTests {
     /// of the next turn, and the prompt cache can hold that region.
     @Test(arguments: [false, true])
     func aThinkingOnTurnKeepsTheReasoningOfThePastTurn(withTools: Bool) async throws {
-        let tokenizer = try await loadTokenizer()
+        let format = QwenTemplate.qwen4.format
+        let tokenizer = try await QwenTemplate.qwen4.tokenizer()
         let tools = withTools ? [Self.tool] : nil
         let firstTurn = [system(), user(Self.firstPrompt)]
         let secondTurn =
@@ -183,7 +181,7 @@ struct Qwen35ThinkingOffTemplateTests {
         let second = try tokenizer.applyChatTemplate(
             messages: secondTurn, tools: tools, additionalContext: [thinkingFlag: true])
 
-        let generated = Self.firstReasoning + reasoningClose + Self.firstAnswer + endOfTurn
+        let generated = Self.firstReasoning + format.close + Self.firstAnswer + endOfTurn
         let secondText = tokenizer.decode(tokenIds: second)
         #expect(
             secondText.hasPrefix(tokenizer.decode(tokenIds: first) + generated),
@@ -200,7 +198,7 @@ struct Qwen35ThinkingOffTemplateTests {
     private static let preserveThinkingFlag = "preserve_thinking"
 
     /// How a render states thinking: on or off as the template flag, or off as the closed
-    /// block of the Qwen 3.5 protocol.
+    /// block of the reasoning protocol.
     enum ThinkingState {
         case flag(Bool)
         case closedBlock
@@ -212,13 +210,11 @@ struct Qwen35ThinkingOffTemplateTests {
     /// The end of the last message that `PromptCacheCheckpoint.lastMessageEnd` finds is the
     /// end that the full probe finds: the prefix that the prompt shares with a render of the
     /// messages plus one user message (card `^phckrdd`).
-    @Test(arguments: ThinkingState.all, [false, true])
+    @Test(arguments: templates, ThinkingState.all)
     func theEndOfTheLastMessageIsTheEndTheFullProbeFinds(
-        thinking: ThinkingState, withTools: Bool
+        template: QwenTemplate, thinking: ThinkingState
     ) async throws {
-        let tokenizer = try await loadTokenizer()
-        let render = probeRender(
-            thinking: thinking, tools: withTools ? [Self.tool] : nil, tokenizer: tokenizer)
+        let tokenizer = try await template.tokenizer()
         let firstTurn: [Chat.Message] = [.system(Self.instructions), .user(Self.firstPrompt)]
         let secondTurn =
             firstTurn + [
@@ -226,11 +222,15 @@ struct Qwen35ThinkingOffTemplateTests {
                 .user(Self.secondPrompt),
             ]
 
-        for messages in [firstTurn, secondTurn] {
-            let end = await PromptCacheCheckpoint.lastMessageEnd(
-                of: try render(messages), messages: messages, render: render)
+        for tools in [nil, [Self.tool]] {
+            let render = probeRender(
+                thinking: thinking, tools: tools, format: template.format, tokenizer: tokenizer)
+            for messages in [firstTurn, secondTurn] {
+                let end = await PromptCacheCheckpoint.lastMessageEnd(
+                    of: try render(messages), messages: messages, render: render)
 
-            #expect(end == (try fullProbeEnd(of: messages, render: render)))
+                #expect(end == (try fullProbeEnd(of: messages, render: render)))
+            }
         }
     }
 
@@ -239,7 +239,7 @@ struct Qwen35ThinkingOffTemplateTests {
     /// its reasoning. The end of the last message is then not the start of the generation
     /// prompt, and `PromptCacheCheckpoint.lastMessageEnd` still finds the end of the full probe.
     @Test func afterAToolResultTheEndOfTheLastMessageIsTheEndTheFullProbeFinds() async throws {
-        let tokenizer = try await loadTokenizer()
+        let tokenizer = try await QwenTemplate.qwen4.tokenizer()
         let render = templateRender(
             context: [thinkingFlag: true, Self.preserveThinkingFlag: false], tools: nil,
             tokenizer: tokenizer)
@@ -272,7 +272,7 @@ struct Qwen35ThinkingOffTemplateTests {
 
     /// Renders messages with the real template, in the thinking state `thinking`.
     private func probeRender(
-        thinking: ThinkingState, tools: [[String: any Sendable]]?,
+        thinking: ThinkingState, tools: [[String: any Sendable]]?, format: QwenThinkFormat,
         tokenizer: any MLXLMCommon.Tokenizer
     ) -> ([Chat.Message]) throws -> LMInput {
         switch thinking {
@@ -284,7 +284,7 @@ struct Qwen35ThinkingOffTemplateTests {
                 Self.input(
                     try thinkingOffRender(
                         messages: DefaultMessageGenerator().generate(messages: messages),
-                        tools: tools, tokenizer: tokenizer))
+                        tools: tools, format: format, tokenizer: tokenizer))
             }
         }
     }
@@ -309,21 +309,13 @@ struct Qwen35ThinkingOffTemplateTests {
 
     // MARK: - Fixtures
 
-    /// Loads the tokenizer and the chat template of the pinned snapshot.
-    private func loadTokenizer() async throws -> any MLXLMCommon.Tokenizer {
-        let directory = try await qwen35TemplateDownloader.download(
-            id: qwen35TemplateModelID, revision: qwen35TemplateRevision,
-            matching: ["*.json", "*.jinja"], useLatest: false, progressHandler: { _ in })
-        return try await qwen35TemplateTokenizerLoader.load(from: directory)
-    }
-
-    /// The render with thinking off that the Qwen 3.5 protocol asks for: the template
+    /// The render with thinking off that the protocol of `format` asks for: the template
     /// variables of the strategy, and the closed block in place of the open block.
     private func thinkingOffRender(
         messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
-        tokenizer: any MLXLMCommon.Tokenizer
+        format: QwenThinkFormat, tokenizer: any MLXLMCommon.Tokenizer
     ) throws -> [Int] {
-        let config = QwenReasoningProtocol.qwen35
+        let config = format.reasoningProtocol
         let block = try #require(config.promptStrategy.closedBlock(forThinkingEnabled: false))
         let rendered = try tokenizer.applyChatTemplate(
             messages: messages, tools: tools,
