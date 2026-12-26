@@ -27,6 +27,7 @@ import MLX
 import MLXHuggingFace
 import MLXLLM
 import MLXLMCommon
+import MLXVLM
 import Testing
 import Tokenizers
 
@@ -69,16 +70,21 @@ struct GenerationMemoryCheckpoint: Sendable {
             ?? Self(name: name, target: ModelConfiguration(id: name), drafter: nil)
     }
 
+    /// The drafter families of ``all``.
+    private static let drafters = MTPDrafterRegistration.matchingTarget(
+        .qwen4Exp, .qwen35Text, .qwen35VLM, .mistralLarge5)
+
+    /// Loads the target with the first factory that takes it, as an app does: a Qwen3.5 or
+    /// Qwen3.8 with a vision tower is the model of `MLXVLM`.
     func load() async throws -> (target: ModelContext, drafter: MTPDrafterContext?) {
-        await Qwen4ExpMTPRegistration.register()
-        await Qwen35TextMTPRegistration.register()
-        await MistralLarge5MTPRegistration.register()
-        let target = try await LLMModelFactory.shared.load(
+        let target = try await loadModel(
             from: #hubDownloader(), using: #huggingFaceTokenizerLoader(), configuration: target)
         guard let drafter else { return (target, nil) }
+        let family = Self.drafters.registration(for: target.model)
+        await family.registerDrafterTypes()
         return (
             target,
-            try await MTPDrafterModelFactory.shared.load(
+            try await family.factory.load(
                 from: #hubDownloader(), using: #huggingFaceTokenizerLoader(),
                 configuration: drafter)
         )
@@ -241,11 +247,11 @@ extension ModelLoadingSuite {
                             prompt: prompt, kvCache: kvCache, target: target,
                             drafter: speculates ? drafter : nil, held: held)
                         if let followUp = GenerationMemorySetting.followUp.number {
-                            try await Self.measureFollowUp(
+                            try Self.measureFollowUp(
                                 "\(checkpoint.name) kv \(bits)-bit follow-up of \(followUp) "
                                     + "after \(length)",
                                 prompt: prompt, followUp: Array(tokens.prefix(followUp)),
-                                kvCache: kvCache, bits: bits, target: target, held: held)
+                                kvCache: kvCache, target: target, held: held)
                         }
                     }
                     Memory.clearCache()
@@ -256,24 +262,24 @@ extension ModelLoadingSuite {
         /// Prints the memory of a second turn over the cache of a first one.
         private static func measureFollowUp(
             _ name: String, prompt: [Int], followUp: [Int], kvCache: KVCacheConfiguration?,
-            bits: Int, target: ModelContext, held: Int
-        ) async throws {
+            target: ModelContext, held: Int
+        ) throws {
             let parameters = GenerateParameters(maxTokens: 1, kvCache: kvCache, temperature: 0)
-            var cache = try target.model.newCache(
-                parameters: GenerateParameters(maxTokens: 1, temperature: 0))
-            for await _ in try generateTokens(
-                input: LMInput(tokens: MLXArray(prompt.map(Int32.init))), cache: cache,
-                parameters: GenerateParameters(maxTokens: 1, temperature: 0), context: target)
-            {}
-            if bits < 16 { maybeQuantizeKVCache(cache: &cache, kvBits: bits) }
-            eval(cache.flatMap(\.state))
+            let cache = try target.model.newCache(parameters: parameters)
+            /// Generates one token after `tokens`, and returns the state of the model.
+            func turn(_ tokens: [Int], after state: LMOutput.State?) throws -> LMOutput.State? {
+                var iterator = try TokenIterator(
+                    input: LMInput(tokens: MLXArray(tokens.map(Int32.init))), model: target.model,
+                    cache: cache, state: state, parameters: parameters)
+                _ = iterator.next()
+                return iterator.state
+            }
+            let state = try turn(prompt, after: nil)
+            Stream().synchronize()
             Memory.clearCache()
             let kept = Memory.activeMemory
             let peaks = MemoryPeaks()
-            for await _ in try generateTokens(
-                input: LMInput(tokens: MLXArray(followUp.map(Int32.init))), cache: cache,
-                parameters: parameters, context: target)
-            {}
+            _ = try turn(followUp, after: state)
             let peak = peaks.stop()
             report(
                 "\(name): over held: kept \(mebibytes(kept - held)) active peak "
