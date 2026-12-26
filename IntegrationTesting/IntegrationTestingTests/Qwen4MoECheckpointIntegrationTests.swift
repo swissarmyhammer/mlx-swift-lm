@@ -114,7 +114,8 @@ struct Qwen4MoEMTPCheckpoint: Sendable, CustomTestStringConvertible {
     }
 }
 
-/// The MTP checkpoints the tests load, one at a time.
+/// The MTP checkpoints the tests load, one at a time: those that are local, as a case of one that
+/// is not would download it.
 private let qwen4MoEMTPCheckpoints = [
     Qwen4MoEMTPCheckpoint(
         configuration: qwen4MoEOQ3eMTP, revision: qwen4MoEOQ3eMTPRevision, label: "oQ3e",
@@ -126,7 +127,7 @@ private let qwen4MoEMTPCheckpoints = [
     Qwen4MoEMTPCheckpoint(
         configuration: qwen4MoEOQ8eMTP, revision: qwen4MoEOQ8eMTPRevision, label: "oQ8e"),
     .affine8,
-]
+].filter(\.configuration.isLocal)
 
 /// The tokens a greedy answer may take.
 private let qwen4MoEMaxTokens = 48
