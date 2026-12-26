@@ -7,20 +7,27 @@
 // pass over the same tokens.
 //
 // The divergence depends on the text far more than on the decode: the same decode measured 0.001
-// to 0.12 nats on different texts. So no fixed limit works. The suite scores the compiled decode
-// and the MLX operations it replaces on the same tokens, and takes the ratio of the two.
+// to 0.12 nats on different texts. So no fixed limit works. The suite scores two decodes on the
+// same tokens and takes the ratio of the two: the compiled decode over the MLX operations it
+// replaces, and the speculative verify over the compiled decode of one token at a time. A verify
+// is scored with every draft kept, and with every draft wrong and rolled back.
+//
+// This is the place that says whether MTP is as accurate as plain decode. A suite that sees one
+// split between the two holds only that both tokens were among the best of plain decode
+// (`MTPChatTokenMatch`): how far apart two near tokens lie is a property of the text.
 //
 // The ratio of one text says little, so the suite holds the geometric mean over 16 texts, where
 // each text counts the same, for two measures of a text:
 //
 //  - the typical divergence, the geometric mean over its steps. A few steps between two near
-//    tokens do not set it, so it is the sharp one: over two sets of 16 texts, the logarithms of
-//    the ratios of single texts had a standard deviation of 0.10 to 0.12, which is 0.03 for the
-//    mean over a set.
-//  - the mean divergence, which a few wrong steps do set. There the deviation was 0.24 to 0.40,
-//    up to 0.10 for the mean over a set.
+//    tokens do not set it, so it is the sharp one: over 16 texts, the logarithms of the ratios of
+//    single texts had a standard deviation of 0.09 to 0.18, up to 0.045 for the mean over the set.
+//  - the mean divergence, which a few wrong steps do set. There the deviation was 0.23 to 0.40,
+//    up to 0.10 for the mean over the set.
 //
-// Each limit is three of those deviations above 1, the ratio of two equally near decodes.
+// Each limit is three of the largest deviations of a mean above 1, the ratio of two equally near
+// decodes. The ratios measured on the three checkpoints were 0.98 to 1.01 and 0.91 to 1.00; those
+// of a decode that misses one token of its context were 2.8 to 3.1 and 2.9 to 4.3.
 //
 // Each line starts with `QWEN4 ACCURACY:`. Build for Release and run the suite by itself, as
 // `Qwen4EngineComparisonTests` says.
@@ -101,7 +108,7 @@ extension ModelLoadingSuite {
         }
 
         private static let measures = [
-            Measure(name: "typical", value: \.typicalDivergence, limit: 1.1),
+            Measure(name: "typical", value: \.typicalDivergence, limit: 1.14),
             Measure(name: "mean", value: \.meanDivergence, limit: 1.35),
         ]
 
