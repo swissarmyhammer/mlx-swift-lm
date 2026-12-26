@@ -18,8 +18,9 @@
 // Each line starts with `QWEN4 COMPARISON:`.
 
 import Foundation
-import MLXLMCommon
 import Testing
+
+@testable import MLXLMCommon
 
 extension ModelLoadingSuite {
     @Suite(.serialized)
@@ -38,40 +39,94 @@ extension ModelLoadingSuite {
             }
         }
 
-        /// The block sizes of the MTP runs, and `nil` for the plain decode.
-        private static let blockSizes = [nil, 2, 3, 4]
+        /// Plain decode, and the MTP head at each block size.
+        private static let mtpDrafting: [Qwen4Drafting] = [
+            .none, .mtp(blockSize: 2), .mtp(blockSize: 3), .mtp(blockSize: 4),
+        ]
 
         @Test(
             "Greedy decode speed of the 8-bit checkpoint, plain and with the drafts of its MTP head",
-            arguments: Qwen4Workload.all, blockSizes)
-        func eightBitDecode(workload: Qwen4Workload, blockSize: Int?) async throws {
-            try await Self.measure(.affine8, workload, blockSize: blockSize)
+            arguments: Qwen4Workload.all, mtpDrafting)
+        func eightBitDecode(workload: Qwen4Workload, drafting: Qwen4Drafting) async throws {
+            try await Self.measure(.affine8, workload, drafting)
         }
 
         @Test(
-            "Greedy decode speed of the oQ4e checkpoint, plain and with the drafts of its MTP head",
-            arguments: Qwen4Workload.all, blockSizes)
-        func oQ4eDecode(workload: Qwen4Workload, blockSize: Int?) async throws {
-            try await Self.measure(.oQ4e, workload, blockSize: blockSize)
+            "Greedy decode speed of the oQ4e checkpoint, plain, with its MTP head and with DFlash 2",
+            arguments: Qwen4Workload.all + [.longCode], mtpDrafting + dflash2Drafting)
+        func oQ4eDecode(workload: Qwen4Workload, drafting: Qwen4Drafting) async throws {
+            try await Self.measure(.oQ4e, workload, drafting)
         }
 
-        /// Times `checkpoint` with its own MTP head. The inferrax example does not read it.
+        /// The DFlash 2 draft at each block size the target verifies.
+        private static let dflash2Drafting: [Qwen4Drafting] =
+            (2 ... GatedDeltaDecodeKernel.mostTokens).map { .dflash2(blockSize: $0) }
+
+        /// Times `checkpoint`. The inferrax example does not read a checkpoint with an MTP head.
         private static func measure(
-            _ checkpoint: Qwen4MoEMTPCheckpoint, _ workload: Qwen4Workload, blockSize: Int?
+            _ checkpoint: Qwen4MoEMTPCheckpoint, _ workload: Qwen4Workload,
+            _ drafting: Qwen4Drafting
         ) async throws {
-            let (target, drafter) = try await checkpoint.load()
-            let path = blockSize.map { "MTP block \($0)" } ?? "plain"
+            let (target, drafter) = try await drafting.load(checkpoint)
             try await bench.measureGeneration(
-                "\(checkpoint.label) \(path) \(workload.name)",
-                prompt: workload.promptTokens(target.tokenizer), drafts: blockSize != nil
+                "\(checkpoint.label) \(drafting.testDescription) \(workload.name)",
+                prompt: workload.promptTokens(target.tokenizer), drafts: drafter != nil
             ) { input, parameters in
-                guard let blockSize else {
+                guard let drafter else {
                     return try generateTokens(
                         input: input, parameters: parameters, context: target)
                 }
                 return try generateTokens(
                     input: input, parameters: parameters, context: target,
-                    mtpDrafter: drafter.model, blockSize: blockSize)
+                    mtpDrafter: drafter, blockSize: drafting.blockSize)
+            }
+        }
+
+        /// The rounds each block size runs in ``draftRounds(workload:)``.
+        private static let profiledRounds = 64
+
+        /// The tokens of the answer ``draftConfidence(workload:)`` traces.
+        private static let tracedTokens = 384
+
+        /// A profile of each drafter of the oQ4e checkpoint, by its name.
+        private static func draftProfiles() async throws -> [(
+            name: String, profile: DraftProfile, tokenizer: any Tokenizer
+        )] {
+            let (target, mtp) = try await Qwen4MoEMTPCheckpoint.oQ4e.load()
+            let drafters: [(String, any MTPDrafterModel)] = [
+                ("MTP", mtp.model), ("DFlash 2", try await Qwen4Drafting.dflash2Draft()),
+            ]
+            return try drafters.map { name, drafter in
+                let drafter = try #require(drafter as? any StatefulMTPDrafterModel)
+                return (
+                    name, DraftProfile(label: bench.label, target: target.model, drafter: drafter),
+                    target.tokenizer
+                )
+            }
+        }
+
+        @Test(
+            "Draft, verify and settle times of the rounds of each drafter",
+            arguments: Qwen4Workload.all)
+        func draftRounds(workload: Qwen4Workload) async throws {
+            for (name, profile, tokenizer) in try await Self.draftProfiles() {
+                for blockSize in 2 ... GatedDeltaDecodeKernel.mostTokens {
+                    try profile.measureRounds(
+                        "\(name) \(workload.name)", prompt: workload.promptTokens(tokenizer),
+                        blockSize: blockSize, rounds: Self.profiledRounds)
+                }
+            }
+        }
+
+        @Test(
+            "Confidence of each drafter and accepted length at each position",
+            arguments: Qwen4Workload.all)
+        func draftConfidence(workload: Qwen4Workload) async throws {
+            for (name, profile, tokenizer) in try await Self.draftProfiles() {
+                try profile.traceConfidence(
+                    "\(name) \(workload.name)", prompt: workload.promptTokens(tokenizer),
+                    drafts: (profile.drafter as? DFlash2DraftModel)?.maximumBlockSize.map { $0 - 1 }
+                        ?? GatedDeltaDecodeKernel.mostRewoundTokens, tokens: Self.tracedTokens)
             }
         }
 

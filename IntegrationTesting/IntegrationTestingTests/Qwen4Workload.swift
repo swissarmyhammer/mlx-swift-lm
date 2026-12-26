@@ -1,5 +1,6 @@
 // Copyright © 2026 Apple Inc.
 
+import Foundation
 import MLXLMCommon
 import Testing
 
@@ -28,6 +29,33 @@ struct Qwen4Workload: Sendable, CustomTestStringConvertible {
             + "tomorrow morning.")
 
     static let all = [code, chat]
+
+    /// The characters of source code before the question of ``longCode``: about 8,000 tokens.
+    private static let longCodeCharacters = 30_000
+
+    /// A question about a long text, as an agent turn has it.
+    static let longCode: Qwen4Workload = {
+        guard let sources = try? sources() else {
+            preconditionFailure("the sources of this folder are where they were compiled from")
+        }
+        return Qwen4Workload(
+            name: "long code",
+            text: sources.prefix(longCodeCharacters)
+                + "\n\nExplain what each of these Swift files measures, then write a shorter "
+                + "version of the first function.")
+    }()
+
+    /// The sources of this folder, one text of code and prose, in name order.
+    static func sources() throws -> String {
+        let folder = URL(filePath: #filePath).deletingLastPathComponent()
+        return try FileManager.default.contentsOfDirectory(
+            at: folder, includingPropertiesForKeys: nil
+        )
+        .filter { $0.pathExtension == "swift" }
+        .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        .map { try String(contentsOf: $0, encoding: .utf8) }
+        .joined(separator: "\n")
+    }
 
     /// The prompts of the accuracy suite: ``all``, and other kinds of text, for a mean that one
     /// text does not set.

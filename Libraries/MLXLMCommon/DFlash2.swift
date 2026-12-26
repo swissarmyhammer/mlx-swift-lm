@@ -51,8 +51,10 @@ public struct DFlash2Configuration: Decodable, Sendable {
     /// Fork: the context rows each draft layer attends, the newest ones, when the layers are
     /// `sliding_attention` (Muse Glimmer 1.5); `nil` for full attention.
     let slidingWindow: Int?
-    /// The logical layers of the target that `target_layer_ids` index.
-    let targetLayerCount: Int
+    /// The logical layers of the target that `target_layer_ids` index. Fork: `nil` for a
+    /// checkpoint that does not state them (Qwen4-35B-A3B writes `null`); any target that has the
+    /// tapped layers then fits.
+    let targetLayerCount: Int?
     let dflash: DFlashConfiguration
 
     enum CodingKeys: String, CodingKey {
@@ -98,7 +100,7 @@ public struct DFlash2Configuration: Decodable, Sendable {
             try container.decodeIfPresent(Float.self, forKey: .ropeTheta)
             ?? container.decode(RopeParameters.self, forKey: .ropeParameters).ropeTheta
         layerTypes = try container.decode([String].self, forKey: .layerTypes)
-        targetLayerCount = try container.decode(Int.self, forKey: .targetLayerCount)
+        targetLayerCount = try container.decodeIfPresent(Int.self, forKey: .targetLayerCount)
         dflash = try container.decode(DFlashConfiguration.self, forKey: .dflash)
         guard
             let blockSize = try container.decodeIfPresent(Int.self, forKey: .blockSize)
@@ -148,11 +150,23 @@ extension DFlash2Configuration: ModelConfigurationValidating {
         guard !dflash.targetLayerIDs.isEmpty,
             dflash.targetLayerIDs == dflash.targetLayerIDs.sorted(),
             Set(dflash.targetLayerIDs).count == dflash.targetLayerIDs.count,
-            dflash.targetLayerIDs.allSatisfy({ (0 ..< targetLayerCount).contains($0) })
+            dflash.targetLayerIDs.allSatisfy({ $0 >= 0 }),
+            targetLayerCount.map(hasTappedLayers(ofTargetWith:)) ?? true
         else {
             throw ModelFactoryError.invalidConfiguration(
                 "DFlash 2 target layers must be sorted, unique, and within num_target_layers.")
         }
+    }
+
+    /// Whether a target of `layerCount` logical layers has every layer that `target_layer_ids`
+    /// names, which are sorted.
+    func hasTappedLayers(ofTargetWith layerCount: Int) -> Bool {
+        dflash.targetLayerIDs.last.map { $0 < layerCount } ?? false
+    }
+
+    /// Whether the draft reads a target of `layerCount` logical layers.
+    func fitsTarget(ofLayers layerCount: Int) -> Bool {
+        (targetLayerCount ?? layerCount) == layerCount && hasTappedLayers(ofTargetWith: layerCount)
     }
 }
 
@@ -568,16 +582,22 @@ public final class DFlash2DraftModel: Module, ResumableMTPDrafterModel {
         guard isCompatible(with: target) else {
             throw MTPDrafterCompatibilityError.incompatibleTarget(
                 drafter: "DFlash2DraftModel",
-                expected: "a target with \(configuration.targetLayerCount) logical layers, "
+                expected: "a target with \(expectedLayers) logical layers, "
                     + "hidden size \(configuration.hiddenSize), and "
                     + "\(configuration.vocabularySize) tokens",
                 actual: String(describing: type(of: target)))
         }
     }
 
+    /// The logical layers of a compatible target, in words.
+    private var expectedLayers: String {
+        configuration.targetLayerCount.map(String.init)
+            ?? "more than \(configuration.dflash.targetLayerIDs.last ?? 0)"
+    }
+
     public func isCompatible(with target: any LanguageModel) -> Bool {
         guard let target = target as? any DFlash2Target else { return false }
-        return target.logicalLayerCount == configuration.targetLayerCount
+        return configuration.fitsTarget(ofLayers: target.logicalLayerCount)
             && target.hiddenSize == configuration.hiddenSize
             && target.vocabularySize == configuration.vocabularySize
     }

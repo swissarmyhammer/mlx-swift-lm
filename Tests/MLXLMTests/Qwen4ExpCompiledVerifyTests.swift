@@ -47,6 +47,8 @@ struct Qwen4ExpCompiledVerifyTests {
         let streams: MLXArray
         /// The mix of the streams.
         let merged: MLXArray
+        /// The features of the tapped layers.
+        let features: [MLXArray]
         /// The caches of the model after the rollback.
         let caches: [KVCache]
         /// The rollback slots of each linear cache, before the rollback.
@@ -68,23 +70,26 @@ struct Qwen4ExpCompiledVerifyTests {
     ///   - tokenCount: The tokens of the verify.
     ///   - rollback: The rejected tokens the cache rewinds.
     ///   - compiled: False to take the general path.
+    ///   - taps: The layers whose features a draft asks for.
     /// - Returns: What the verify leaves.
     private static func verify(
-        _ model: Qwen4ExpModel, tokenCount: Int, rollingBack rollback: Int, compiled: Bool
+        _ model: Qwen4ExpModel, tokenCount: Int, rollingBack rollback: Int, compiled: Bool,
+        taps: [Int] = []
     ) throws -> Outcome {
         let cache = try prefilled(model)
         let ids = MLXArray(Array(verifyTokens.prefix(tokenCount)))[.newAxis]
         let output = model.model.forward(
-            ids, cache: cache, keepsSnapshots: true, compiledDecode: compiled)
+            ids, cache: cache, keepsSnapshots: true, taps: taps, compiledDecode: compiled)
         let merged = output.merged ?? model.model.hyperConnectionMixer.mixed(output.streams)
-        eval(output.streams, merged)
+        eval([output.streams, merged] + output.features)
         let slotCounts = cache.compactMap { ($0 as? MambaCache)?.speculativeSlotCount }
         if rollback > noRollback {
             #expect(rewindSpeculativePromptCache(cache, numTokens: rollback) == rollback)
         }
         eval(cache.flatMap(\.state))
         return Outcome(
-            streams: output.streams, merged: merged, caches: cache, slotCounts: slotCounts)
+            streams: output.streams, merged: merged, features: output.features, caches: cache,
+            slotCounts: slotCounts)
     }
 
     /// Holds that `got` stays within ``tolerance`` of `expected`, array by array.
@@ -93,6 +98,10 @@ struct Qwen4ExpCompiledVerifyTests {
     {
         #expect(qwen4ExpMaxDifference(got.streams, expected.streams) <= tolerance, "\(round)")
         #expect(qwen4ExpMaxDifference(got.merged, expected.merged) <= tolerance, "\(round)")
+        try #require(got.features.count == expected.features.count, "\(round)")
+        for (feature, expectedFeature) in zip(got.features, expected.features) {
+            #expect(qwen4ExpMaxDifference(feature, expectedFeature) <= tolerance, "\(round)")
+        }
         #expect(got.slotCounts == expected.slotCounts, "\(round)")
         #expect(got.caches.map(\.offset) == expected.caches.map(\.offset), "\(round)")
         for (layer, (gotCache, expectedCache)) in zip(got.caches, expected.caches).enumerated() {
@@ -114,9 +123,12 @@ struct Qwen4ExpCompiledVerifyTests {
         let model = try await Qwen4ExpTinyFixture.model(build)
         for rollback in noRollbackThrough(tokenCount) {
             let general = try Self.verify(
-                model, tokenCount: tokenCount, rollingBack: rollback, compiled: false)
+                model, tokenCount: tokenCount, rollingBack: rollback, compiled: false,
+                taps: Qwen4ExpDFlash2Tests.taps)
             let compiled = try Self.verify(
-                model, tokenCount: tokenCount, rollingBack: rollback, compiled: true)
+                model, tokenCount: tokenCount, rollingBack: rollback, compiled: true,
+                taps: Qwen4ExpDFlash2Tests.taps)
+            #expect(compiled.features.count == Qwen4ExpDFlash2Tests.taps.count)
 
             try Self.expectMatches(compiled, general, "\(tokenCount) tokens, rollback \(rollback)")
         }
@@ -140,6 +152,23 @@ struct Qwen4ExpCompiledVerifyTests {
             #expect(dependences.isEmpty)
         }
         #expect(model.model.compiledVerifySegmentCount > 0)
+    }
+
+    /// A tap adds outputs to a trace, and must change none of the others: MTP and DFlash 2 verify
+    /// the same tokens.
+    @Test("a verify that a draft taps has the bits of a verify without taps")
+    func tapsLeaveTheVerifyAsItIs() async throws {
+        let model = try await Qwen4ExpTinyFixture.model(.quantizedBFloat16)
+        let tokenCount = CompiledVerifyShape.tokenRange.upperBound
+        let plain = try Self.verify(
+            model, tokenCount: tokenCount, rollingBack: Self.noRollback, compiled: true)
+        let tapped = try Self.verify(
+            model, tokenCount: tokenCount, rollingBack: Self.noRollback, compiled: true,
+            taps: Qwen4ExpDFlash2Tests.taps)
+
+        #expect(plain.features.isEmpty)
+        #expect(arrayEqual(plain.streams, tapped.streams).item(Bool.self))
+        #expect(arrayEqual(plain.merged, tapped.merged).item(Bool.self))
     }
 
     /// A speculative verify must accept the token the decode step would write. The kernels give

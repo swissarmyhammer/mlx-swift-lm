@@ -309,64 +309,14 @@ extension ModelLoadingSuite {
             print("GLIMMER PROFILE: \(name): \(split), \(bytes) bytes at \(rate) GB/s")
         }
 
-        /// What an adaptive draft length can use: the confidence of the draft in each token of a
-        /// whole block, and how many of them the target accepts, at every position of a greedy
-        /// answer. With ``roundCosts()``, this gives the speed of any rule for the draft length.
+        /// With ``roundCosts()``, the trace gives the speed of any rule for the draft length.
         @Test("Draft confidence and accepted length at each position", arguments: Qwen4Workload.all)
         func draftConfidence(workload: Qwen4Workload) async throws {
             let (context, draft) = try await MuseGlimmerPair.load()
-            let prompt = try await promptTokens(workload, context)
-            var iterator = try TokenIterator(
-                input: LMInput(tokens: MLXArray(prompt.map(Int32.init))), model: context.model,
-                parameters: GenerateParameters(maxTokens: Self.tracedTokens, temperature: 0))
-            var tokens = prompt
-            while let token = iterator.next() { tokens.append(token) }
-
-            let ids = MLXArray(tokens.map(Int32.init))[.newAxis]
-            var emitting = LMOutput.State()
-            emitting[mtpEmitFlagKey] = true
-            emitting[mtpTargetLayerIdsKey] = draft.targetLayerIds
-            let output = context.model(
-                LMInput.Text(tokens: ids), cache: try context.model.newCache(parameters: nil),
-                state: emitting)
-            let features = try #require(output.state?[mtpLastHiddenStatesKey])
-            eval(features)
-
-            let sampler = ConfidenceSampler()
-            var state = draft.makeState(parameters: nil)
-            draft.prepareDrafterState(
-                target: context.model, promptTokens: ids[0..., ..<prompt.count],
-                targetHidden: features[0..., ..<prompt.count], firstBonus: ids,
-                positionDeltas: nil, state: &state, sampler: sampler)
-            let drafts = draft.configuration.blockSize - 1
-            for anchor in prompt.count ..< (tokens.count - drafts) {
-                sampler.confidences = []
-                let proposed = draft.draftBlock(
-                    target: context.model, lastToken: ids[0..., anchor ..< (anchor + 1)],
-                    lastHidden: features, sharedKV: [:], positionDeltas: nil, queryOffset: 0,
-                    blockSize: drafts + 1, state: &state, sampler: sampler)
-                let confidences = concatenated(sampler.confidences).asArray(Float.self)
-                let accepted = zip(
-                    proposed.reshaped(-1).asArray(Int.self), tokens[(anchor + 1)...]
-                ).prefix { $0 == $1 }.count
-                print(
-                    "GLIMMER PROFILE: trace \(workload.name) \(anchor - prompt.count) \(accepted) "
-                        + confidences.map { "\($0)" }.joined(separator: " "))
-                draft.commitDrafterState(
-                    target: context.model, targetHidden: features[0..., anchor ..< (anchor + 1)],
-                    draftTokens: proposed, acceptedCount: 0, finalToken: ids, positionDeltas: nil,
-                    state: &state, sampler: sampler)
-            }
+            try DraftProfile(label: "GLIMMER PROFILE", target: context.model, drafter: draft)
+                .traceConfidence(
+                    workload.name, prompt: try await promptTokens(workload, context),
+                    drafts: draft.configuration.blockSize - 1, tokens: Self.tracedTokens)
         }
-    }
-}
-
-/// Takes the best token and keeps its probability among the candidates of its slot.
-private final class ConfidenceSampler: LogitSampler {
-    var confidences = [MLXArray]()
-
-    func sample(logits: MLXArray) -> MLXArray {
-        confidences.append(softmax(logits, axis: -1).max(axis: -1))
-        return argMax(logits, axis: -1)
     }
 }

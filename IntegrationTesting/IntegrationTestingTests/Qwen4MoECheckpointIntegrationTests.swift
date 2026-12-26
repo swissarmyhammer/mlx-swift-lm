@@ -107,6 +107,58 @@ struct Qwen4MoEMTPCheckpoint: Sendable, CustomTestStringConvertible {
     }
 }
 
+/// The DFlash 2 draft of Qwen4-35B-A3B, pinned.
+private let qwen4MoEDFlash2 = ModelConfiguration(
+    id: "RadixArk/Qwen4-35B-A3B-Dflash2", revision: "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8")
+
+/// How a run of a Qwen4-35B-A3B checkpoint drafts.
+enum Qwen4Drafting: Sendable, CustomTestStringConvertible {
+    /// Plain decode.
+    case none
+    /// The MTP head of the checkpoint, in rounds of a block size.
+    case mtp(blockSize: Int)
+    /// The DFlash 2 draft, in rounds of a block size.
+    case dflash2(blockSize: Int)
+
+    var testDescription: String {
+        switch self {
+        case .none: "plain"
+        case .mtp(let blockSize): "MTP block \(blockSize)"
+        case .dflash2(let blockSize): "DFlash 2 block \(blockSize)"
+        }
+    }
+
+    /// The tokens of a round, or `nil` for plain decode.
+    var blockSize: Int? {
+        switch self {
+        case .none: nil
+        case .mtp(let blockSize), .dflash2(let blockSize): blockSize
+        }
+    }
+
+    /// The target of `checkpoint`, and the drafter, or `nil` for plain decode.
+    func load(_ checkpoint: Qwen4MoEMTPCheckpoint) async throws -> (
+        target: ModelContext, drafter: (any MTPDrafterModel)?
+    ) {
+        let (target, mtp) = try await checkpoint.load()
+        switch self {
+        case .none: return (target, nil)
+        case .mtp: return (target, mtp.model)
+        case .dflash2: return (target, try await Self.dflash2Draft())
+        }
+    }
+
+    /// The DFlash 2 draft. The model manager keeps one value, the target, so the draft is loaded
+    /// for each test that reads it.
+    static func dflash2Draft() async throws -> DFlash2DraftModel {
+        await DFlash2DraftRegistration.register()
+        let drafter = try await MTPDrafterModelFactory.shared.load(
+            from: #hubDownloader(), using: #huggingFaceTokenizerLoader(),
+            configuration: qwen4MoEDFlash2)
+        return try #require(drafter.model as? DFlash2DraftModel)
+    }
+}
+
 /// The MTP checkpoints the tests load, one at a time: those that are local, as a case of one that
 /// is not would download it.
 private let qwen4MoEMTPCheckpoints = [
@@ -123,9 +175,6 @@ private let qwen4MoEMaxTokens = 48
 
 /// The tokens an MTP run and its plain baseline generate.
 private let qwen4MoEMTPMaxTokens = 96
-
-/// The draft block of the MTP run.
-private let qwen4MoEMTPBlockSize = 3
 
 /// A conversation and the text the Python reference (jinja2, as `transformers` renders the
 /// original `chat_template.jinja` of the 4-bit checkpoint) writes for it.
@@ -294,9 +343,24 @@ extension ModelLoadingSuite.Qwen4MoECheckpointIntegrationTests {
         "The MTP head drafts tokens the greedy target accepts",
         arguments: qwen4MoEMTPCheckpoints)
     func mtpMatchesTheGreedyTarget(checkpoint: Qwen4MoEMTPCheckpoint) async throws {
-        let (target, drafter) = try await checkpoint.load()
+        #expect(try await checkpoint.load().drafter.model is Qwen4ExpMTPDraftModel)
+        try await expectGreedyTokens(of: checkpoint, drafting: .mtp(blockSize: 3))
+    }
+
+    /// The DFlash 2 draft reads the taps of the target, and its drafts change only the speed.
+    @Test("The DFlash 2 draft drafts tokens the greedy oQ4e target accepts", arguments: [4, 8])
+    func dflash2MatchesTheGreedyTarget(blockSize: Int) async throws {
+        try await expectGreedyTokens(of: .oQ4e, drafting: .dflash2(blockSize: blockSize))
+    }
+
+    /// Holds that a drafted greedy decode of `checkpoint` accepts drafts, and writes the tokens of
+    /// its plain decode or parts from them at a near tie.
+    private func expectGreedyTokens(
+        of checkpoint: Qwen4MoEMTPCheckpoint, drafting: Qwen4Drafting
+    ) async throws {
+        let (target, model) = try await drafting.load(checkpoint)
+        let drafter = try #require(model)
         #expect(target.model is Qwen4ExpModel)
-        #expect(drafter.model is Qwen4ExpMTPDraftModel)
 
         let input = try await target.processor.prepare(
             input: UserInput(
@@ -307,21 +371,23 @@ extension ModelLoadingSuite.Qwen4MoECheckpointIntegrationTests {
             .collected()
         let speculative = try await generateTokens(
             input: input, parameters: parameters, context: target,
-            mtpDrafter: drafter.model, blockSize: qwen4MoEMTPBlockSize
+            mtpDrafter: drafter, blockSize: drafting.blockSize
         ).collected()
 
         let plainInfo = try #require(plain.info)
         let info = try #require(speculative.info)
         print(
             "Qwen4-35B-A3B-\(checkpoint.label): plain \(plainInfo.tokensPerSecond) tok/s, "
-                + "MTP \(info.tokensPerSecond) tok/s, accepted \(info.acceptedDraftTokens ?? 0) "
+                + "\(drafting.testDescription) \(info.tokensPerSecond) tok/s, accepted \(info.acceptedDraftTokens ?? 0) "
                 + "of \(info.proposedDraftTokens ?? 0): "
                 + target.tokenizer.decode(tokenIds: plain.tokens).debugDescription)
         let match = MTPChatTokenMatch(
             mtp: speculative.tokens.map { MTPChatToken(token: $0) },
             plain: try Benchmark.plainTokensWithCandidates(
                 input: input, context: target, parameters: parameters, count: plain.tokens.count))
-        print("Qwen4-35B-A3B-\(checkpoint.label) MTP vs plain: \(match.summary)")
+        print(
+            "Qwen4-35B-A3B-\(checkpoint.label) \(drafting.testDescription) vs plain: \(match.summary)"
+        )
         #expect(!plain.tokens.isEmpty)
         #expect(match.holds, "\(match.summary)")
         #expect((info.acceptedDraftTokens ?? 0) > 0)

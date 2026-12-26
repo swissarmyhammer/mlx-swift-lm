@@ -6,13 +6,48 @@
 // slots differently from a Qwen 3.5 layer — the hyper-connection streams, the PLE slots and token
 // ids of a linear layer, and the indexer of a full-attention layer — so this schedule keeps the
 // segment layout of ``CompiledDecodeSegment`` and the trace caches of
-// ``CompiledDecodeSegmentCache`` and ``KeyedCompiledDecodeSegmentCaches``, and runs its own
-// segment bodies and its own attention step.
+// ``KeyedCompiledDecodeSegmentCaches``, and runs its own segment bodies and its own attention
+// step.
 
 import Foundation
 import MLX
 import MLXLMCommon
 import MLXNN
+
+/// The static shape of a compiled `qwen4_exp` step. Each shape traces a schedule of its own.
+struct Qwen4ExpStepShape: Hashable, Sendable {
+    /// The shape of a verify, or `nil` for a decode step of one token.
+    let verify: CompiledVerifyShape?
+
+    /// The decoder layers whose features the step gives, for a draft that reads them (DFlash 2).
+    ///
+    /// The feature of a layer is the output of the hyper connection that reads its streams: the
+    /// token mixer input of the layer after it, or the final mix for the last layer.
+    let taps: [Int]
+
+    /// The layers whose token mixer inputs are the features of `taps`, in the order of `taps`:
+    /// the layer count stands for the final mix.
+    static func mixerLayers(of taps: [Int]) -> [Int] { taps.map { $0 + 1 } }
+
+    /// The layers of `segment` whose token mixer inputs are features of the step.
+    func mixerLayers(in segment: CompiledDecodeSegment) -> [Int] {
+        Self.mixerLayers(of: taps).filter {
+            segment.linearLayers.contains($0) || segment.attentionPreLayer == $0
+        }
+    }
+}
+
+/// What a forward pass of ``Qwen4ExpModelInner`` gives.
+struct Qwen4ExpStepOutput {
+    /// The streams after the last decoder layer, `[B, S, streamCount * hiddenSize]`.
+    let streams: MLXArray
+
+    /// The mix of ``streams``, `[B, S, hiddenSize]`, when the pass made it.
+    let merged: MLXArray?
+
+    /// The feature of each tapped layer, `[B, S, hiddenSize]`; see ``Qwen4ExpStepShape/taps``.
+    let features: [MLXArray]
+}
 
 /// The segments of a `qwen4_exp` decode step or speculative verify, and the runner that steps
 /// the caches of the model through them.
@@ -260,17 +295,18 @@ struct Qwen4ExpDecodeSchedule: Sendable {
     /// - Parameters:
     ///   - ids: The token ids of the step, `[B, S]`.
     ///   - caches: The caches of the step, from ``caches(_:ids:verify:)``.
-    ///   - verify: The shape of a verify, or `nil` for a decode step.
+    ///   - shape: The shape of the step.
     ///   - runSegment: Runs segment `index` over its flat argument list.
     ///   - attention: Runs the attention of a full-attention layer over its cache, from the
     ///     projections after RoPE, and gives back the output of its heads.
-    /// - Returns: The streams after the last layer, and their mix.
+    /// - Returns: The streams after the last layer, their mix, and the features of the taps.
     func run(
-        _ ids: MLXArray, caches: Caches, verify: CompiledVerifyShape?,
+        _ ids: MLXArray, caches: Caches, shape: Qwen4ExpStepShape,
         segment runSegment: (Int, [MLXArray]) -> [MLXArray],
         attention: (Int, CacheList, Qwen4ExpAttentionProjections) -> MLXArray
-    ) -> (streams: MLXArray, merged: MLXArray) {
+    ) -> Qwen4ExpStepOutput {
         var carry = ids
+        var mixerInputs: [Int: MLXArray] = [:]
         var pendingTail: [MLXArray] = []
         var outputs: [MLXArray] = []
         for (index, segment) in segments.enumerated() {
@@ -284,11 +320,15 @@ struct Qwen4ExpDecodeSchedule: Sendable {
             outputs = runSegment(index, [carry, ids] + pendingTail + slots + headOffsets)
             carry = outputs[Argument.carry]
             var position = Argument.carry + 1
+            for layer in shape.mixerLayers(in: segment) {
+                mixerInputs[layer] = outputs[position]
+                position += 1
+            }
             for (layer, cache) in linear {
-                let count = outputCount(ofLayer: layer, verify: verify)
+                let count = outputCount(ofLayer: layer, verify: shape.verify)
                 commit(
                     outputs[position ..< position + count], layer: layer, to: cache,
-                    verify: verify)
+                    verify: shape.verify)
                 position += count
             }
             pendingTail = []
@@ -307,28 +347,30 @@ struct Qwen4ExpDecodeSchedule: Sendable {
         guard let merged = outputs.last else {
             preconditionFailure("a decode schedule has at least one segment")
         }
-        return (carry, merged)
+        mixerInputs[slotCounts.count] = merged
+        return Qwen4ExpStepOutput(
+            streams: carry, merged: merged,
+            features: Qwen4ExpStepShape.mixerLayers(of: shape.taps).compactMap { mixerInputs[$0] })
     }
 }
 
 extension Qwen4ExpModelInner {
 
-    /// Runs segment `index` of a decode step or of a verify of `verify`, as the body of its
-    /// trace.
+    /// Runs segment `index` of a step of `shape`, as the body of its trace.
     ///
     /// In: ``Qwen4ExpDecodeSchedule/Argument``, then the slots of each linear layer, then the
-    /// RoPE offsets of a segment that closes with an attention head. Out: the streams, the slots
-    /// of each linear layer after the tokens (followed, for a verify, by its rollback arrays),
-    /// then the ``Qwen4ExpDecodeSchedule/HeadOutput`` arrays of a segment that closes with an
-    /// attention head, its queries and keys rotated, or the mix of the streams for the last
-    /// segment.
+    /// RoPE offsets of a segment that closes with an attention head. Out: the streams, the token
+    /// mixer inputs of ``Qwen4ExpStepShape/mixerLayers(in:)``, the slots of each linear layer
+    /// after the tokens (followed, for a verify, by its rollback arrays), then the
+    /// ``Qwen4ExpDecodeSchedule/HeadOutput`` arrays of a segment that closes with an attention
+    /// head, its queries and keys rotated, or the mix of the streams for the last segment.
     ///
     /// - Parameters:
     ///   - index: The segment.
     ///   - arguments: The flat argument list.
-    ///   - verify: The shape of a verify, or `nil` for a decode step.
+    ///   - shape: The shape of the step.
     /// - Returns: The flat output list.
-    func decodeSegmentBody(at index: Int, _ arguments: [MLXArray], verify: CompiledVerifyShape?)
+    func decodeSegmentBody(at index: Int, _ arguments: [MLXArray], shape: Qwen4ExpStepShape)
         -> [MLXArray]
     {
         typealias Argument = Qwen4ExpDecodeSchedule.Argument
@@ -348,16 +390,22 @@ extension Qwen4ExpModelInner {
         }
         let linear = runLinearLayers(
             segment.linearLayers, from: hyper, ids: ids, arguments: arguments,
-            firstSlot: position, keepsSnapshots: verify != nil)
+            firstSlot: position, keepsSnapshots: shape.verify != nil)
         hyper = linear.hyper
-        let slots = linear.slots
+        var mixerInputs = linear.mixerInputs
+        /// The outputs before those of the end of the segment.
+        func leading(_ streams: MLXArray) -> [MLXArray] {
+            [streams] + shape.mixerLayers(in: segment).compactMap { mixerInputs[$0] }
+                + linear.slots
+        }
         guard let head = segment.attentionPreLayer, let ropeOffsets = arguments.last else {
             let (streams, normed) = hyper.normed(by: hyperConnectionMixer.hcNorm)
-            return [streams] + slots + [hyperConnectionMixer.mixed(normed: normed)]
+            return leading(streams) + [hyperConnectionMixer.mixed(normed: normed)]
         }
-        let (streams, inject, projections) = layers[head].attentionHead(
+        let (streams, mixerInput, inject, projections) = layers[head].attentionHead(
             hyper, ropeOffset: ropeOffsets)
-        return [streams] + slots + [
+        mixerInputs[head] = mixerInput
+        return leading(streams) + [
             inject, projections.queries, projections.gate, projections.keys,
             projections.values, projections.indexer,
         ]
@@ -372,14 +420,17 @@ extension Qwen4ExpModelInner {
     ///   - arguments: The flat argument list of the segment.
     ///   - firstSlot: The position in `arguments` of the first slot of the first layer.
     ///   - keepsSnapshots: Whether the step is a verify, which keeps its rollback arrays.
-    /// - Returns: The streams after the last of them, and the slots of each after the tokens,
-    ///   each followed by its rollback arrays.
+    /// - Returns: The streams after the last of them, the token mixer input of each by its layer,
+    ///   and the slots of each after the tokens, each followed by its rollback arrays.
     private func runLinearLayers(
         _ layerIndices: [Int], from hyper: Qwen4ExpHyperStreams, ids: MLXArray,
         arguments: [MLXArray], firstSlot: Int, keepsSnapshots: Bool
-    ) -> (hyper: Qwen4ExpHyperStreams, slots: [MLXArray]) {
+    ) -> (hyper: Qwen4ExpHyperStreams, mixerInputs: [Int: MLXArray], slots: [MLXArray]) {
         let result = layerIndices.reduce(
-            into: (hyper: hyper, slots: [MLXArray](), position: firstSlot)
+            into: (
+                hyper: hyper, mixerInputs: [Int: MLXArray](), slots: [MLXArray](),
+                position: firstSlot
+            )
         ) { state, layer in
             let count = decodeSchedule.slotCounts[layer]
             let step = layers[layer].linearDecodeBody(
@@ -387,10 +438,11 @@ extension Qwen4ExpModelInner {
                 slots: Array(arguments[state.position ..< state.position + count]),
                 keepsSnapshots: keepsSnapshots)
             state.hyper = step.hyper
+            state.mixerInputs[layer] = step.mixerInput
             state.slots += step.slots + step.rollback
             state.position += count
         }
-        return (result.hyper, result.slots)
+        return (result.hyper, result.mixerInputs, result.slots)
     }
 
     /// The compile state of segment `index`: the layers it runs with their fused projections,
@@ -422,18 +474,19 @@ extension Qwen4ExpModelInner {
     ///   - cache: The cache of each layer.
     ///   - keepsSnapshots: Whether the step is a speculative verify whose rejected tokens a
     ///     rollback rewinds in place.
-    /// - Returns: The streams after the last layer and their mix, or `nil`.
-    func compiledStep(_ ids: MLXArray, cache: [KVCache], keepsSnapshots: Bool) -> (
-        streams: MLXArray, merged: MLXArray
-    )? {
-        guard keepsSnapshots else { return compiledStep(ids, cache: cache, verify: nil) }
-        return CompiledVerifyShape(tokens: ids.dim(1)).flatMap {
-            compiledStep(ids, cache: cache, verify: $0)
-        }
+    ///   - taps: The decoder layers whose features the step gives.
+    /// - Returns: What the step gives, or `nil`.
+    func compiledStep(_ ids: MLXArray, cache: [KVCache], keepsSnapshots: Bool, taps: [Int])
+        -> Qwen4ExpStepOutput?
+    {
+        let verify = keepsSnapshots ? CompiledVerifyShape(tokens: ids.dim(1)) : nil
+        guard keepsSnapshots == (verify != nil) else { return nil }
+        return compiledStep(
+            ids, cache: cache, shape: Qwen4ExpStepShape(verify: verify, taps: taps))
     }
 
-    /// One decode step, or one verify of `verify`, through the compiled segments of its shape,
-    /// or `nil` when the caches do not suit the schedule.
+    /// One step through the compiled segments of its shape, or `nil` when the caches do not suit
+    /// the schedule.
     ///
     /// Each attention layer runs its rotated projections over the cache with the mask of the
     /// general path: none for a decode step, the causal mask of the first attention cache for a
@@ -442,18 +495,19 @@ extension Qwen4ExpModelInner {
     /// - Parameters:
     ///   - ids: The token ids of the step.
     ///   - cache: The cache of each layer.
-    ///   - verify: The shape of a verify, or `nil` for a decode step.
-    /// - Returns: The streams after the last layer and their mix, or `nil`.
-    private func compiledStep(_ ids: MLXArray, cache: [KVCache], verify: CompiledVerifyShape?)
-        -> (streams: MLXArray, merged: MLXArray)?
+    ///   - shape: The shape of the step.
+    /// - Returns: What the step gives, or `nil`.
+    private func compiledStep(_ ids: MLXArray, cache: [KVCache], shape: Qwen4ExpStepShape)
+        -> Qwen4ExpStepOutput?
     {
-        guard !training, let caches = decodeSchedule.caches(cache, ids: ids, verify: verify)
+        guard !training,
+            let caches = decodeSchedule.caches(cache, ids: ids, verify: shape.verify)
         else { return nil }
         let mask = decodeSchedule.attentionMask(caches, ids: ids)
         return decodeSchedule.run(
-            ids, caches: caches, verify: verify,
+            ids, caches: caches, shape: shape,
             segment: { index, arguments in
-                runCompiledSegment(index, arguments, verify: verify)
+                compiledSegments(self, key: shape, at: index, arguments)
             },
             attention: { layer, cache, projections in
                 guard let attention = layers[layer].selfAttn else {
@@ -463,24 +517,9 @@ extension Qwen4ExpModelInner {
             })
     }
 
-    /// Runs segment `index` through the compiled trace of a decode step, or of a verify of
-    /// `verify`.
-    ///
-    /// - Parameters:
-    ///   - index: The segment.
-    ///   - arguments: The flat argument list.
-    ///   - verify: The shape of a verify, or `nil` for a decode step.
-    /// - Returns: The flat output list.
-    private func runCompiledSegment(
-        _ index: Int, _ arguments: [MLXArray], verify: CompiledVerifyShape?
-    ) -> [MLXArray] {
-        guard let verify else { return compiledSegments(self, at: index, arguments) }
-        return compiledVerifySegments(self, key: verify, at: index, arguments)
-    }
-
     /// The compiled segment traces of a decode step that have run.
-    var compiledDecodeSegmentCount: Int { compiledSegments.compiledCount }
+    var compiledDecodeSegmentCount: Int { compiledSegments.compiledCount { $0.verify == nil } }
 
     /// The compiled segment traces of every verify shape that has run.
-    var compiledVerifySegmentCount: Int { compiledVerifySegments.compiledCount }
+    var compiledVerifySegmentCount: Int { compiledSegments.compiledCount { $0.verify != nil } }
 }

@@ -1169,17 +1169,18 @@ func testMTPIteratorFallsBackWhenACacheStopsBeingStageable() throws {
 /// trapping, because it is a tuning knob rather than a correctness input.
 @Test
 func testBlockSizeIsClampedToTheNarrowestSlidingWindow() throws {
-    let cache: [KVCache] = [KVCacheSimple(), RotatingKVCache(maxSize: 8, keep: 0)]
-    #expect(MTPSpeculativeTokenIterator.maximumBlockSize(for: cache) == 9)
-    #expect(
-        MTPSpeculativeTokenIterator.maximumBlockSize(for: [KVCacheSimple()]) == .max,
-        "nothing slides, so nothing bounds the round")
-    #expect(
-        MTPSpeculativeTokenIterator.maximumBlockSize(for: [RotatingKVCache(maxSize: 1)]) == 2,
-        "the clamp must never fall below the blockSize >= 2 precondition")
-
     let model = PositionScriptedMainModel(
         script: mixedAcceptanceScript(drafted: 7), slidingWindow: 8)
+    let cache: [KVCache] = [KVCacheSimple(), RotatingKVCache(maxSize: 8, keep: 0)]
+    #expect(MTPSpeculativeTokenIterator.maximumBlockSize(for: cache, of: model) == 9)
+    #expect(
+        MTPSpeculativeTokenIterator.maximumBlockSize(for: [KVCacheSimple()], of: model) == .max,
+        "nothing slides, so nothing bounds the round")
+    #expect(
+        MTPSpeculativeTokenIterator.maximumBlockSize(for: [RotatingKVCache(maxSize: 1)], of: model)
+            == 2,
+        "the clamp must never fall below the blockSize >= 2 precondition")
+
     let (tokens, iter) = try runMTP(
         model: model, drafter: MockDrafter(draftedTokenValue: 7), prompt: [1, 2, 3],
         maxTokens: 24, blockSize: 64)

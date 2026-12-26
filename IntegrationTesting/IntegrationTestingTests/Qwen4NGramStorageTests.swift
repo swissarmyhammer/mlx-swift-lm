@@ -24,18 +24,6 @@ extension ModelLoadingSuite {
         /// The prompts, each of other text.
         private static let prompts = 6
 
-        /// The sources of this folder, one text of code and prose, in name order.
-        private static func text() throws -> String {
-            let folder = URL(filePath: #filePath).deletingLastPathComponent()
-            return try FileManager.default.contentsOfDirectory(
-                at: folder, includingPropertiesForKeys: nil
-            )
-            .filter { $0.pathExtension == "swift" }
-            .sorted { $0.lastPathComponent < $1.lastPathComponent }
-            .map { try String(contentsOf: $0, encoding: .utf8) }
-            .joined(separator: "\n")
-        }
-
         /// Prints the memory of the process and of the model.
         private static func report(_ moment: String, _ model: any LanguageModel) throws {
             func gibibytes(_ bytes: some BinaryInteger) -> String {
@@ -59,7 +47,8 @@ extension ModelLoadingSuite {
             print("\(Self.label): load \(clock.now - start)")
             try Self.report("after the load", context.model)
 
-            let tokens = context.tokenizer.encode(text: try Self.text(), addSpecialTokens: false)
+            let tokens = context.tokenizer.encode(
+                text: try Qwen4Workload.sources(), addSpecialTokens: false)
             try #require(tokens.count >= Self.promptTokens * Self.prompts)
             for prompt in 0 ..< Self.prompts {
                 let first = prompt * Self.promptTokens

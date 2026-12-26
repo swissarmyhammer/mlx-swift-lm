@@ -555,7 +555,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProcessing {
         // a tuning knob, not a correctness input.
         let drafterBlockSize = Swift.min(blockSize, drafter.maximumBlockSize ?? blockSize)
         let effectiveBlockSize = Swift.min(
-            drafterBlockSize, Self.maximumBlockSize(for: mainCache))
+            drafterBlockSize, Self.maximumBlockSize(for: mainCache, of: mainModel))
         self.blockSize = effectiveBlockSize
 
         // Probe by opening a round at the width rounds will actually use and discarding it,
@@ -703,11 +703,19 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProcessing {
             .min()
     }
 
-    /// The widest round the narrowest sliding layer can present coherently: one bonus plus a
-    /// window's worth of drafts. Unbounded when no layer slides.
-    static func maximumBlockSize(for cache: [KVCache]) -> Int {
-        guard let narrowest = narrowestSlidingWindow(in: cache) else { return .max }
-        return Swift.max(minimumBlockSize, narrowest + 1)
+    /// The widest round the caches of a target can take: one bonus plus the drafts that fit the
+    /// narrowest sliding layer and, for a hybrid target that rewinds its recurrent caches in
+    /// place, the drafts it rewinds. Unbounded when no layer slides and none is recurrent.
+    ///
+    /// A drafter can state a longer block than such a target rewinds: a DFlash 2 draft trained on
+    /// 8 positions still drafts for a target that rewinds fewer.
+    static func maximumBlockSize(for cache: [KVCache], of target: any LanguageModel) -> Int {
+        let nativeRewindDepth =
+            (target as? any SpeculativeCacheRewindModel)?.maximumNativeTargetCacheRewind
+        let isHybrid = KVCacheTree.leaves(in: cache).contains { !$0.isAttentionCache }
+        let limits = [narrowestSlidingWindow(in: cache), isHybrid ? nativeRewindDepth : nil]
+        guard let drafts = limits.compactMap({ $0 }).min() else { return .max }
+        return Swift.max(minimumBlockSize, drafts + 1)
     }
 
     /// Prefill the main model with the prompt. The drafter's own state starts

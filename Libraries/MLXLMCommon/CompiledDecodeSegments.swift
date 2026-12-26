@@ -269,8 +269,13 @@ package final class KeyedCompiledDecodeSegmentCaches<Owner: Module, Key: Hashabl
     }
 
     /// The compiled segment traces, over every key.
-    package var compiledCount: Int {
-        lock.withLock { caches.values.map(\.compiledCount).reduce(0, +) }
+    package var compiledCount: Int { compiledCount { _ in true } }
+
+    /// The compiled segment traces over the keys that `isIncluded` accepts.
+    package func compiledCount(where isIncluded: (Key) -> Bool) -> Int {
+        lock.withLock {
+            caches.filter { isIncluded($0.key) }.values.map(\.compiledCount).reduce(0, +)
+        }
     }
 
     /// Runs segment `index` of the schedule of `key`, compiling it on first

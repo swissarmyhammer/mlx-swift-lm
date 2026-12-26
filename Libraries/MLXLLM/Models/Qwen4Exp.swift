@@ -615,7 +615,7 @@ final class Qwen4ExpDecoderLayer: Module {
         forward(
             Qwen4ExpHyperStreams(hyper), mask: mask, convMask: convMask, cache: cache, ids: ids,
             keepsSnapshots: keepsSnapshots, leftPadding: leftPadding
-        ).streams
+        ).hyper.streams
     }
 
     /// The streams after this layer, with the inject of the MoE output left to the norm that
@@ -624,12 +624,13 @@ final class Qwen4ExpDecoderLayer: Module {
     ///
     /// - Parameter input: the hyper-connection streams before the layer, whose pending inject
     ///   the attention `hc_norm` runs, unless a PLE reads the streams first.
-    /// - Returns: the streams after the layer.
+    /// - Returns: the streams after the layer, and the input of its token mixer,
+    ///   `[B, S, hiddenSize]`, which a DFlash 2 draft reads.
     func forward(
         _ input: Qwen4ExpHyperStreams, mask: MLXFast.ScaledDotProductAttentionMaskMode,
         convMask: MLXArray?, cache: KVCache?, ids: MLXArray, keepsSnapshots: Bool = false,
         leftPadding: MLXArray? = nil
-    ) -> Qwen4ExpHyperStreams {
+    ) -> (hyper: Qwen4ExpHyperStreams, mixerInput: MLXArray) {
         var input = input
         // One verify token keeps no slot: no rollback rejects the bonus token of a round.
         let keepsSnapshots =
@@ -656,8 +657,9 @@ final class Qwen4ExpDecoderLayer: Module {
         } else {
             preconditionFailure("a qwen4_exp decoder layer has a token mixer")
         }
-        return feedForward(
+        let hyper = feedForward(
             Qwen4ExpHyperStreams(streams, injecting: mixed, scales: attentionInject))
+        return (hyper, attentionInput)
     }
 
     /// The attention hyper connection over `input`: the streams with the pending inject
@@ -702,10 +704,13 @@ final class Qwen4ExpDecoderLayer: Module {
     /// - Returns: the streams after the layer, with the MoE output pending, the slots after the
     ///   tokens, and for a verify the rollback arrays: the snapshot slots of
     ///   ``GatedDeltaDecodeKernel/Snapshots/traceArrays``, then the input window of each PLE
-    ///   slot, in slot order; none for a decode step.
+    ///   slot, in slot order; none for a decode step. `mixerInput` is the input of the gated
+    ///   delta net, `[B, S, hiddenSize]`.
     func linearDecodeBody(
         _ input: Qwen4ExpHyperStreams, ids: MLXArray, slots: [MLXArray], keepsSnapshots: Bool
-    ) -> (hyper: Qwen4ExpHyperStreams, slots: [MLXArray], rollback: [MLXArray]) {
+    ) -> (
+        hyper: Qwen4ExpHyperStreams, mixerInput: MLXArray, slots: [MLXArray], rollback: [MLXArray]
+    ) {
         var input = input
         var pleSlots: [MLXArray] = []
         var pleWindows: [MLXArray] = []
@@ -730,11 +735,11 @@ final class Qwen4ExpDecoderLayer: Module {
         let hyperAfter = feedForward(
             Qwen4ExpHyperStreams(streams, injecting: step.output, scales: inject))
         let slotsAfter = [step.convState, step.recurrentState] + pleSlots
-        guard keepsSnapshots else { return (hyperAfter, slotsAfter, []) }
+        guard keepsSnapshots else { return (hyperAfter, mixerInput, slotsAfter, []) }
         guard let snapshots = step.snapshots else {
             preconditionFailure("a verify of two tokens or more keeps its snapshot slots")
         }
-        return (hyperAfter, slotsAfter, snapshots.traceArrays + pleWindows)
+        return (hyperAfter, mixerInput, slotsAfter, snapshots.traceArrays + pleWindows)
     }
 
     /// The head of a full-attention layer over the tokens of a decode step or of a speculative
@@ -746,10 +751,11 @@ final class Qwen4ExpDecoderLayer: Module {
     ///     before pending.
     ///   - ropeOffset: the position of the first token of each row, `[B]` int32: an argument of
     ///     the trace, so the trace holds as the cache grows.
-    /// - Returns: the streams before the layer, the inject scales of the attention output, and
-    ///   the projections with rotated queries and keys.
+    /// - Returns: the streams before the layer, the input of the attention, the inject scales of
+    ///   the attention output, and the projections with rotated queries and keys.
     func attentionHead(_ input: Qwen4ExpHyperStreams, ropeOffset: MLXArray) -> (
-        hyper: MLXArray, inject: MLXArray, projections: Qwen4ExpAttentionProjections
+        hyper: MLXArray, mixerInput: MLXArray, inject: MLXArray,
+        projections: Qwen4ExpAttentionProjections
     ) {
         guard let selfAttn else {
             preconditionFailure("only a full-attention layer has an attention")
@@ -757,7 +763,7 @@ final class Qwen4ExpDecoderLayer: Module {
         let (hyper, mixerInput, inject) = attentionPreMix(input)
         let projections = selfAttn.rotated(
             selfAttn.project(mixerInput), offset: .batch(ropeOffset))
-        return (hyper, inject, projections)
+        return (hyper, mixerInput, inject, projections)
     }
 
     /// The tail of a full-attention layer after the attention over the cache: the gated merge
@@ -815,14 +821,10 @@ public final class Qwen4ExpModelInner: Module {
     /// The segments of a decode step; see ``Qwen4ExpDecodeSchedule``.
     let decodeSchedule: Qwen4ExpDecodeSchedule
 
-    /// The compiled trace of each segment of a decode step.
-    let compiledSegments: CompiledDecodeSegmentCache<Qwen4ExpModelInner>
-
-    /// The same segments for a speculative verify, one schedule for each
-    /// ``CompiledVerifyShape``: the segments run every token of the verify, and each linear
-    /// layer also gives back what a rollback restores.
-    let compiledVerifySegments:
-        KeyedCompiledDecodeSegmentCaches<Qwen4ExpModelInner, CompiledVerifyShape>
+    /// The compiled trace of each segment of a step, one schedule for each
+    /// ``Qwen4ExpStepShape``: the segments of a speculative verify run every token of the verify,
+    /// and each of their linear layers also gives back what a rollback restores.
+    let compiledSegments: KeyedCompiledDecodeSegmentCaches<Qwen4ExpModelInner, Qwen4ExpStepShape>
 
     init(_ configuration: Qwen4ExpTextConfiguration) {
         _embedTokens.wrappedValue = Embedding(
@@ -838,21 +840,13 @@ public final class Qwen4ExpModelInner: Module {
         firstAttentionLayer = layers.firstIndex { $0.kind == .fullAttention }
         firstLinearLayer = layers.firstIndex { $0.kind == .linearAttention }
         decodeSchedule = Qwen4ExpDecodeSchedule(layers: layers)
-        compiledSegments = CompiledDecodeSegmentCache(
+        compiledSegments = KeyedCompiledDecodeSegmentCaches(
             count: decodeSchedule.segments.count,
             state: { inner, index in
                 inner.decodeSegmentTraceState(at: index, of: inner.compiledSegments)
             },
-            body: { inner, index, arguments in
-                inner.decodeSegmentBody(at: index, arguments, verify: nil)
-            })
-        compiledVerifySegments = KeyedCompiledDecodeSegmentCaches(
-            count: decodeSchedule.segments.count,
-            state: { inner, index in
-                inner.decodeSegmentTraceState(at: index, of: inner.compiledVerifySegments)
-            },
             body: { inner, shape, index, arguments in
-                inner.decodeSegmentBody(at: index, arguments, verify: shape)
+                inner.decodeSegmentBody(at: index, arguments, shape: shape)
             })
         super.init()
     }
@@ -876,8 +870,13 @@ public final class Qwen4ExpModelInner: Module {
         ).streams
     }
 
-    /// The streams after the last decoder layer and, for a step through the compiled schedule,
-    /// their mix.
+    /// The mix of the streams of `output`, which the LM head reads.
+    func merged(_ output: Qwen4ExpStepOutput) -> MLXArray {
+        output.merged ?? hyperConnectionMixer.mixed(output.streams)
+    }
+
+    /// The streams after the last decoder layer, the features of the tapped layers and, for a
+    /// step through the compiled schedule, the mix of the streams.
     ///
     /// A decode step of one token, and a speculative verify of
     /// ``CompiledVerifyShape/tokenRange`` tokens that keeps its snapshots, over caches that hold
@@ -890,24 +889,28 @@ public final class Qwen4ExpModelInner: Module {
     ///   - cache: the cache of each layer, or `nil`.
     ///   - keepsSnapshots: whether the call is a speculative verify whose rejected tokens a
     ///     rollback rewinds in place.
+    ///   - taps: the decoder layers whose features the call gives; see ``Qwen4ExpStepShape/taps``.
     ///   - compiledDecode: false to take the general path for every call.
-    /// - Returns: the streams, `[B, S, streamCount * hiddenSize]`, and their mix or `nil`.
+    /// - Returns: what the call gives.
     func forward(
-        _ ids: MLXArray, cache: [KVCache]?, keepsSnapshots: Bool = false,
+        _ ids: MLXArray, cache: [KVCache]?, keepsSnapshots: Bool = false, taps: [Int] = [],
         compiledDecode: Bool = true
-    ) -> (streams: MLXArray, merged: MLXArray?) {
+    ) -> Qwen4ExpStepOutput {
+        precondition(
+            taps.allSatisfy(layers.indices.contains), "a drafter taps decoder layers of the model")
         if compiledDecode, let cache, batchLeftPadding(cache) == nil,
-            let step = compiledStep(ids, cache: cache, keepsSnapshots: keepsSnapshots)
+            let step = compiledStep(
+                ids, cache: cache, keepsSnapshots: keepsSnapshots, taps: taps)
         {
-            return (step.streams, step.merged)
+            return step
         }
-        return (generalStreams(ids, cache: cache, keepsSnapshots: keepsSnapshots), nil)
+        return generalStep(ids, cache: cache, keepsSnapshots: keepsSnapshots, taps: taps)
     }
 
-    /// The streams after the last decoder layer, layer by layer.
-    private func generalStreams(_ ids: MLXArray, cache: [KVCache]?, keepsSnapshots: Bool)
-        -> MLXArray
-    {
+    /// The step of ``forward(_:cache:keepsSnapshots:taps:compiledDecode:)``, layer by layer.
+    private func generalStep(
+        _ ids: MLXArray, cache: [KVCache]?, keepsSnapshots: Bool, taps: [Int]
+    ) -> Qwen4ExpStepOutput {
         let embedded = embedTokens(ids)
         let attentionCache = firstAttentionChild(cache, Qwen4ExpAttentionCacheChild.attention)
         let linearCache = firstLinearCache(cache)
@@ -923,12 +926,21 @@ public final class Qwen4ExpModelInner: Module {
             } ?? createAttentionMask(h: embedded, cache: attentionCache)
         let convMask = linearCache?.makeMask(N: embedded.dim(1))
         var hyper = Qwen4ExpHyperStreams(tiled(embedded, repetitions: [1, 1, streamCount]))
+        let tappedLayers = Qwen4ExpStepShape.mixerLayers(of: taps)
+        var mixerInputs: [Int: MLXArray] = [:]
         for (index, layer) in layers.enumerated() {
-            hyper = layer.forward(
+            let step = layer.forward(
                 hyper, mask: mask, convMask: convMask, cache: cache?[index], ids: ids,
                 keepsSnapshots: keepsSnapshots, leftPadding: leftPadding)
+            hyper = step.hyper
+            if tappedLayers.contains(index) { mixerInputs[index] = step.mixerInput }
         }
-        return hyper.streams
+        let streams = hyper.streams
+        let merged =
+            tappedLayers.contains(layers.count) ? hyperConnectionMixer.mixed(streams) : nil
+        mixerInputs[layers.count] = merged
+        return Qwen4ExpStepOutput(
+            streams: streams, merged: merged, features: tappedLayers.compactMap { mixerInputs[$0] })
     }
 
     /// A child of the cache of the first full-attention layer.
@@ -1005,7 +1017,8 @@ public final class Qwen4ExpModelInner: Module {
 /// The checkpoint is a vision-language checkpoint; this model loads its text part only. When
 /// the model state asks for the drafter state (`mtpEmitFlagKey`), a call writes the pre-mixer
 /// hyper streams, `[B, T, hc_count * hidden_size]`, to `mtpLastHiddenStatesKey`, the input of
-/// the `qwen4_exp` MTP head.
+/// the `qwen4_exp` MTP head. When the state also names target layers (`mtpTargetLayerIdsKey`),
+/// it writes the features of those layers there, side by side, the input of a DFlash 2 draft.
 public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
     public var kvCacheStart: KVCacheStart { .deferred }
     /// The configuration of the checkpoint.
@@ -1047,16 +1060,14 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
         logits(ofMerged: model.hyperConnectionMixer.mixed(streams))
     }
 
-    /// The logits of the streams of ``Qwen4ExpModelInner/forward(_:cache:keepsSnapshots:compiledDecode:)``:
-    /// their mix when the call gave it, else the mix of the streams.
+    /// The logits of a step of
+    /// ``Qwen4ExpModelInner/forward(_:cache:keepsSnapshots:taps:compiledDecode:)``.
     ///
     /// - Parameters:
-    ///   - output: The streams and, for a compiled decode step, their mix.
+    ///   - output: What the step gave.
     ///   - lastTokenOnly: True to project only the rows of ``lastTokenProjectionInput(_:)``.
-    private func logits(
-        of output: (streams: MLXArray, merged: MLXArray?), lastTokenOnly: Bool = false
-    ) -> MLXArray {
-        let merged = output.merged ?? model.hyperConnectionMixer.mixed(output.streams)
+    private func logits(of output: Qwen4ExpStepOutput, lastTokenOnly: Bool = false) -> MLXArray {
+        let merged = model.merged(output)
         return logits(ofMerged: lastTokenOnly ? lastTokenProjectionInput(merged) : merged)
     }
 
@@ -1124,15 +1135,17 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?, lastTokenOnly: Bool
     ) -> LMOutput {
         let emitsDrafterState = state?[mtpEmitFlagKey] ?? false
+        let taps = emitsDrafterState ? state?[mtpTargetLayerIdsKey] ?? [] : []
         let output = model.forward(
             input.tokens, cache: cache,
-            keepsSnapshots: emitsDrafterState && (state?[mtpVerifyKeepsSnapshotsKey] ?? false))
-        let streams = output.streams
+            keepsSnapshots: emitsDrafterState && (state?[mtpVerifyKeepsSnapshotsKey] ?? false),
+            taps: taps)
         let logits = logits(of: output, lastTokenOnly: lastTokenOnly && !emitsDrafterState)
         guard emitsDrafterState else { return LMOutput(logits: logits) }
         var emitted = state ?? LMOutput.State()
-        emitted[mtpLastHiddenStatesKey] = streams
-        // The MTP head keeps a cache of its own and reads no target K/V: the target shares none.
+        emitted[mtpLastHiddenStatesKey] =
+            taps.isEmpty ? output.streams : concatenated(output.features, axis: -1)
+        // The drafters keep a cache of their own and read no target K/V: the target shares none.
         emitted[mtpSharedKVSourceIndicesKey] = [:]
         return LMOutput(logits: logits, state: emitted)
     }
@@ -1224,6 +1237,23 @@ extension Qwen4ExpModel: Qwen4ExpMTPTarget {
         return Qwen4ExpHyperStreamShape(
             hiddenSize: text.hiddenSize, streamCount: text.hyperConnectionCount,
             vocabularySize: text.vocabularySize)
+    }
+}
+
+extension Qwen4ExpModel: DFlash2Target {
+    package var logicalLayerCount: Int { model.layers.count }
+
+    package var hiddenSize: Int { configuration.textConfiguration.hiddenSize }
+
+    package func embed(_ tokens: MLXArray) -> MLXArray { model.embedTokens(tokens) }
+
+    /// The mix of the streams, which the LM head reads: the model has no final norm.
+    package func hiddenStates(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+        model.merged(model.forward(inputs, cache: cache))
+    }
+
+    package func projectLogits(_ hiddenStates: MLXArray) -> MLXArray {
+        logits(ofMerged: hiddenStates)
     }
 }
 
