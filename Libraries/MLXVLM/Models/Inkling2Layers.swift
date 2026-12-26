@@ -181,9 +181,10 @@ func rowwiseMatmul(_ x: MLXArray, _ matrix: MLXArray) -> MLXArray {
 /// The projection of the rows of a speculative verify pass by `layer`, each row with the bits of
 /// a decode step over that row alone.
 ///
-/// The rows of a dense layer take ``rowwiseMatmul(_:_:)``. Those of a quantized one run through ``MultiRowQuantizedMatvec`` when it reads `layer` for this many rows,
-/// which reads the weights one time for every row; else each row takes its own matvec through
-/// ``rowwiseMatvecInput(_:)``, which reads the weights again for each row.
+/// The rows of a dense layer take ``rowwiseMatmul(_:_:)``. Those of a quantized one run through
+/// ``MultiRowQuantizedMatvec`` when it reads `layer` for this many rows, which reads the weights
+/// one time for every row; else each row takes its own matvec through ``rowwiseMatvecInput(_:)``,
+/// which reads the weights again for each row.
 ///
 /// - Parameters:
 ///   - x: the rows, `[L, 1, D]`.

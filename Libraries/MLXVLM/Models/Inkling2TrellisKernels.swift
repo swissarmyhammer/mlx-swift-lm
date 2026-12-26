@@ -86,6 +86,7 @@ let inkling2TrellisCodewordHeader = """
     // The weights of a state, in units of 127 codebook units.
     template <typename A>
     inline vec<A, 4> trellis_weights(ushort state, const device uint* codewords) {
+        // The hash is hash16_xm2 of github.com/skeeto/hash-prospector, public domain.
         ushort h = state ^ (state >> 8);
         h = ushort(h * 0x88b5);
         h ^= h >> 7;
