@@ -71,6 +71,7 @@ struct DFlash2GlimmerTests {
         #expect(model.preferredBlockSize == 8)
         #expect(SpeculativeDecodingConfig.mtpBlockSize(nil, for: model) == 8)
         #expect(SpeculativeDecodingConfig.mtpBlockSize(4, for: model) == 4)
+        #expect(SpeculativeDecodingConfig.mtpMinimumDraftProbability(nil, for: model) == 0)
     }
 
     @Test("A draft trained on blocks smaller than 8 prefers its whole trained block")

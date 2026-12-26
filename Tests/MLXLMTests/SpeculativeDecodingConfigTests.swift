@@ -23,9 +23,7 @@ struct SpeculativeDecodingConfigTests {
             #expect(configuredDrafter === drafter)
             // No block size set: the generation takes the drafter's preferred block.
             #expect(blockSize == nil)
-            #expect(
-                minimumDraftProbability
-                    == SpeculativeDecodingConfig.defaultMTPMinimumDraftProbability)
+            #expect(minimumDraftProbability == nil)
         case .mtp(.deferred, _, _), .mtp(.deferredMatchingTarget, _, _), .draftModel:
             Issue.record("Expected the eager MTP speculative-decoding strategy")
         }
@@ -41,6 +39,18 @@ struct SpeculativeDecodingConfigTests {
             SpeculativeDecodingConfig.mtpBlockSize(nil, for: indifferent)
                 == SpeculativeDecodingConfig.defaultMTPBlockSize)
         #expect(SpeculativeDecodingConfig.mtpBlockSize(2, for: indifferent) == 2)
+    }
+
+    @Test("A confidence floor the caller sets wins over the drafter's preferred floor")
+    func mtpFloorResolution() {
+        let preferring = ConfigTestMTPDrafter(preferredMinimumDraftProbability: 0)
+        let indifferent = ConfigTestMTPDrafter()
+        #expect(SpeculativeDecodingConfig.mtpMinimumDraftProbability(nil, for: preferring) == 0)
+        #expect(SpeculativeDecodingConfig.mtpMinimumDraftProbability(0.5, for: preferring) == 0.5)
+        #expect(
+            SpeculativeDecodingConfig.mtpMinimumDraftProbability(nil, for: indifferent)
+                == SpeculativeDecodingConfig.defaultMTPMinimumDraftProbability)
+        #expect(SpeculativeDecodingConfig.mtpMinimumDraftProbability(0, for: indifferent) == 0)
     }
 
     @Test("MTP configuration keeps its explicit confidence floor")
@@ -231,9 +241,11 @@ private func makeDraftModelContainer() -> ModelContainer {
 
 private final class ConfigTestMTPDrafter: Module, MTPDrafterModel {
     let preferredBlockSize: Int?
+    let preferredMinimumDraftProbability: Float?
 
-    init(preferredBlockSize: Int? = nil) {
+    init(preferredBlockSize: Int? = nil, preferredMinimumDraftProbability: Float? = nil) {
         self.preferredBlockSize = preferredBlockSize
+        self.preferredMinimumDraftProbability = preferredMinimumDraftProbability
         super.init()
     }
 

@@ -18,6 +18,7 @@
 // Each line starts with `QWEN4 COMPARISON:`.
 
 import Foundation
+import MLX
 import Testing
 
 @testable import MLXLMCommon
@@ -39,47 +40,72 @@ extension ModelLoadingSuite {
             }
         }
 
-        /// Plain decode, and the MTP head at each block size.
-        private static let mtpDrafting: [Qwen4Drafting] = [
+        /// Tokens enough for a rate of drafts that one easy passage does not set.
+        private static let draftingBench = DecodeSpeedBench(label: bench.label, decodedTokens: 256)
+
+        /// Plain decode, the MTP head in short rounds and in the longest the target verifies, and
+        /// the DFlash 2 draft in those, without and with the confidence floor of its fewest
+        /// wasted drafts on ``Qwen4Workload/all``.
+        private static let draftings: [Qwen4Drafting] = [
             .none, .mtp(blockSize: 2), .mtp(blockSize: 3), .mtp(blockSize: 4),
+            .mtp(blockSize: GatedDeltaDecodeKernel.mostTokens),
+            .dflash2(blockSize: GatedDeltaDecodeKernel.mostTokens),
+            .dflash2(blockSize: GatedDeltaDecodeKernel.mostTokens, floor: 0.5),
         ]
 
         @Test(
             "Greedy decode speed of the 8-bit checkpoint, plain and with the drafts of its MTP head",
-            arguments: Qwen4Workload.all, mtpDrafting)
-        func eightBitDecode(workload: Qwen4Workload, drafting: Qwen4Drafting) async throws {
-            try await Self.measure(.affine8, workload, drafting)
+            arguments: Qwen4Workload.all)
+        func eightBitDecode(workload: Qwen4Workload) async throws {
+            try await Self.compare(Self.draftings.filter { !$0.readsDFlash2 }, .affine8, workload)
         }
 
         @Test(
             "Greedy decode speed of the oQ4e checkpoint, plain, with its MTP head and with DFlash 2",
-            arguments: Qwen4Workload.all + [.longCode], mtpDrafting + dflash2Drafting)
-        func oQ4eDecode(workload: Qwen4Workload, drafting: Qwen4Drafting) async throws {
-            try await Self.measure(.oQ4e, workload, drafting)
+            arguments: Qwen4Workload.all + Qwen4Workload.heldOut + [.longCode])
+        func oQ4eDecode(workload: Qwen4Workload) async throws {
+            try await Self.compare(Self.draftings, .oQ4e, workload)
         }
 
-        /// The DFlash 2 draft at each block size the target verifies.
-        private static let dflash2Drafting: [Qwen4Drafting] =
-            (2 ... GatedDeltaDecodeKernel.mostTokens).map { .dflash2(blockSize: $0) }
-
-        /// Times `checkpoint`. The inferrax example does not read a checkpoint with an MTP head.
-        private static func measure(
-            _ checkpoint: Qwen4MoEMTPCheckpoint, _ workload: Qwen4Workload,
-            _ drafting: Qwen4Drafting
+        /// Times `checkpoint` with each drafting in turn. The inferrax example does not read a
+        /// checkpoint with an MTP head.
+        private static func compare(
+            _ draftings: [Qwen4Drafting], _ checkpoint: Qwen4MoEMTPCheckpoint,
+            _ workload: Qwen4Workload
         ) async throws {
-            let (target, drafter) = try await drafting.load(checkpoint)
-            try await bench.measureGeneration(
-                "\(checkpoint.label) \(drafting.testDescription) \(workload.name)",
-                prompt: workload.promptTokens(target.tokenizer), drafts: drafter != nil
-            ) { input, parameters in
-                guard let drafter else {
-                    return try generateTokens(
-                        input: input, parameters: parameters, context: target)
-                }
-                return try generateTokens(
-                    input: input, parameters: parameters, context: target,
-                    mtpDrafter: drafter, blockSize: drafting.blockSize)
+            let (target, mtp) = try await checkpoint.load()
+            let before = Memory.activeMemory
+            let dflash2 =
+                draftings.contains(where: \.readsDFlash2)
+                ? try await Qwen4Drafting.dflash2Draft() : nil
+            if dflash2 != nil {
+                print(
+                    "\(bench.label): DFlash 2 weights "
+                        + "\(Double(Memory.activeMemory - before) / bytesPerGiB) GiB")
             }
+            let candidates = draftings.map { drafting in
+                let drafter: (any MTPDrafterModel)? =
+                    switch drafting {
+                    case .none: nil
+                    case .mtp: mtp.model
+                    case .dflash2: dflash2
+                    }
+                return DecodeSpeedBench.Candidate(
+                    name: "\(checkpoint.label) \(drafting.testDescription) \(workload.name)",
+                    drafts: drafter != nil
+                ) { input, parameters in
+                    guard let drafter else {
+                        return try generateTokens(
+                            input: input, parameters: parameters, context: target)
+                    }
+                    return try generateTokens(
+                        input: input, parameters: parameters, context: target,
+                        mtpDrafter: drafter, blockSize: drafting.blockSize,
+                        minimumDraftProbability: drafting.floor)
+                }
+            }
+            try await draftingBench.measureGenerations(
+                of: candidates, prompt: workload.promptTokens(target.tokenizer))
         }
 
         /// The rounds each block size runs in ``draftRounds(workload:)``.

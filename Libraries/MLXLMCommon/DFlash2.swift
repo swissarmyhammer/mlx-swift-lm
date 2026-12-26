@@ -396,6 +396,8 @@ public final class DFlash2DraftModel: Module, ResumableMTPDrafterModel {
     public var preferredBlockSize: Int? { min(Self.fastestBlockSize, configuration.blockSize) }
     /// See ``preferredBlockSize``.
     private static let fastestBlockSize = 8
+    /// No floor: a caller sets one to end the verify of a round before its unlikely drafts.
+    public var preferredMinimumDraftProbability: Float? { 0 }
     public let requiresSharedTargetKV = false
     public let requiresPromptPrefill = true
     public let requiresGreedySampling = false
@@ -454,6 +456,10 @@ public final class DFlash2DraftModel: Module, ResumableMTPDrafterModel {
 
     /// Always runs the whole trained block and keeps the first `blockSize - 1` drafts: the block
     /// positions attend to each other, so a shorter block would change every draft.
+    ///
+    /// With a ``MTPDrafterState/minimumDraftProbability`` it keeps the drafts before the first one
+    /// below the floor, as a chain that stops there, and always the first draft. The whole block is
+    /// drafted by then, so the floor shortens only the verify pass.
     public func draftBlock(
         target: any LanguageModel, lastToken: MLXArray, lastHidden _: MLXArray,
         sharedKV _: [String: (MLXArray, MLXArray)], positionDeltas _: MLXArray?,
@@ -481,20 +487,35 @@ public final class DFlash2DraftModel: Module, ResumableMTPDrafterModel {
         let scores = selector.lattice(
             candidates: candidates, unary: takeAlong(logits, candidates, axis: -1),
             hidden: hidden, anchor: anchor)
-        return Self.walk(
+        let (tokens, confidences) = Self.walk(
             candidates: candidates, scores: scores, vocabularySize: target.vocabularySize,
             sampler: sampler)
+        guard state.minimumDraftProbability > 0, drafts > 1 else { return tokens }
+        let confidence = stacked(confidences)
+        eval(tokens, confidence)
+        let kept = Self.confidentDrafts(
+            confidence.asArray(Float.self), floor: state.minimumDraftProbability)
+        return tokens[0..., ..<kept]
+    }
+
+    /// The drafts before the first one whose confidence is below `floor`, and at least one.
+    static func confidentDrafts(_ confidences: [Float], floor: Float) -> Int {
+        Swift.max(1, confidences.prefix { $0 >= floor }.count)
     }
 
     /// Walks one path through the lattice: each slot draws among its candidates, scored after
     /// the previous draw. `candidates` is `[B, slots, K]` and `scores` `[B, slots, K, K]`.
+    ///
+    /// - Returns: The drafts, shape `[B, slots]`, and for each slot the probability of its best
+    ///   candidate, the lowest over the batch, as a lazy scalar.
     static func walk(
         candidates: MLXArray, scores: MLXArray, vocabularySize: Int, sampler: any LogitSampler
-    ) -> MLXArray {
+    ) -> (tokens: MLXArray, confidences: [MLXArray]) {
         let (rows, slots, k) = (candidates.dim(0), candidates.dim(1), candidates.dim(2))
         let empty = MLXArray.full([rows, vocabularySize], values: MLXArray(-Float.infinity))
         var previous = MLXArray.zeros([rows, 1, 1, 1], dtype: .int32)
         var proposals = [MLXArray]()
+        var confidences = [MLXArray]()
         for slot in 0 ..< slots {
             let slotScores = takeAlong(
                 scores[0..., slot ..< (slot + 1)], broadcast(previous, to: [rows, 1, 1, k]),
@@ -506,10 +527,11 @@ public final class DFlash2DraftModel: Module, ResumableMTPDrafterModel {
                     logits: putAlong(empty, slotCandidates, values: slotScores, axis: -1))
             ).asType(.int32)
             proposals.append(token)
+            confidences.append(MTPDraftBlockOutput.lowestTopProbability(of: slotScores))
             previous = argMax(slotCandidates .== token, axis: -1).asType(.int32)
                 .reshaped(rows, 1, 1, 1)
         }
-        return concatenated(proposals, axis: 1)
+        return (concatenated(proposals, axis: 1), confidences)
     }
 
     public func commitDrafterState(

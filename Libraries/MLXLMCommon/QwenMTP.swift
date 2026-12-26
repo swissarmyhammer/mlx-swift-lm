@@ -95,7 +95,7 @@ extension MTPDraftBlockOutput {
     /// batch, as a lazy scalar: `exp(max - logSumExp)`, without the softmax over the vocabulary.
     ///
     /// Reading it waits for the logits, so only a chain with a confidence floor reads it.
-    fileprivate static func lowestTopProbability(of logits: MLXArray) -> MLXArray {
+    static func lowestTopProbability(of logits: MLXArray) -> MLXArray {
         MLX.exp(MLX.min(logits.max(axis: -1) - MLX.logSumExp(logits, axis: -1)))
     }
 

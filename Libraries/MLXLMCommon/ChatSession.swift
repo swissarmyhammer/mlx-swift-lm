@@ -114,8 +114,9 @@ public struct SpeculativeDecodingConfig: Sendable {
     package enum Strategy: Sendable {
         case draftModel(DraftModelSource)
         /// An MTP drafter; a `nil` block size takes the drafter's preferred block
-        /// (``mtpBlockSize(_:for:)``).
-        case mtp(MTPDrafterSource, blockSize: Int?, minimumDraftProbability: Float)
+        /// (``mtpBlockSize(_:for:)``), and a `nil` floor its preferred floor
+        /// (``mtpMinimumDraftProbability(_:for:)``).
+        case mtp(MTPDrafterSource, blockSize: Int?, minimumDraftProbability: Float?)
     }
 
     /// The default block size of an MTP configuration: the tokens of each round, its drafts and
@@ -133,6 +134,10 @@ public struct SpeculativeDecodingConfig: Sendable {
     /// The default confidence floor of an MTP configuration: a chained round drafts while the
     /// drafter's top-1 probability reaches 0.75, as llama.cpp users report fastest at five drafts
     /// (`--spec-draft-p-min 0.75`), and a seed below it drafts alone.
+    ///
+    /// A configuration that sets no floor takes the drafter's
+    /// ``MTPDrafterModel/preferredMinimumDraftProbability`` first
+    /// (``mtpMinimumDraftProbability(_:for:)``).
     public static let defaultMTPMinimumDraftProbability: Float = 0.75
 
     /// The default ``GenerateParameters/mtpDrafterAttentionWindow``: the whole context.
@@ -156,6 +161,20 @@ public struct SpeculativeDecodingConfig: Sendable {
     /// - Returns: the tokens of each round.
     public static func mtpBlockSize(_ requested: Int?, for drafter: any MTPDrafterModel) -> Int {
         requested ?? drafter.preferredBlockSize ?? defaultMTPBlockSize
+    }
+
+    /// The confidence floor of an MTP generation: `requested` when the caller set one, else the
+    /// drafter's ``MTPDrafterModel/preferredMinimumDraftProbability``, else
+    /// ``defaultMTPMinimumDraftProbability``.
+    ///
+    /// - Parameters:
+    ///   - requested: the floor the caller set, or `nil`.
+    ///   - drafter: the drafter of the generation.
+    /// - Returns: the top-1 probability below which a round drafts no further.
+    public static func mtpMinimumDraftProbability(
+        _ requested: Float?, for drafter: any MTPDrafterModel
+    ) -> Float {
+        requested ?? drafter.preferredMinimumDraftProbability ?? defaultMTPMinimumDraftProbability
     }
 
     /// The smallest MTP block: one draft and the bonus token.
@@ -275,7 +294,7 @@ public struct SpeculativeDecodingConfig: Sendable {
     ///     drafter caps it at its ``MTPDrafterModel/maximumBlockSize``.
     ///   - minimumDraftProbability: the drafter top-1 probability below which a chaining drafter
     ///     (Qwen MTP) stops a round's chain early, as llama.cpp's `--spec-draft-p-min`; 0 drafts
-    ///     the whole block every round.
+    ///     the whole block every round, and `nil` takes the floor the drafter prefers.
     ///   - memoryPolicy: optional memory policy that each turn checks before it speculates.
     ///     The drafter bytes it weighs are the drafter's parameters and the drafter state the
     ///     session carries from the previous turn.
@@ -286,7 +305,7 @@ public struct SpeculativeDecodingConfig: Sendable {
     public init(
         mtpDrafter: MTPDrafterContainer,
         blockSize: Int? = nil,
-        minimumDraftProbability: Float = defaultMTPMinimumDraftProbability,
+        minimumDraftProbability: Float? = nil,
         memoryPolicy: SpeculativeDecodingMemoryPolicy? = nil
     ) throws {
         try self.init(
@@ -309,7 +328,8 @@ public struct SpeculativeDecodingConfig: Sendable {
     ///     drafter's ``MTPDrafterModel/preferredBlockSize``, else ``defaultMTPBlockSize``. A
     ///     drafter caps it at its ``MTPDrafterModel/maximumBlockSize``.
     ///   - minimumDraftProbability: the drafter top-1 probability below which a chaining drafter
-    ///     (Qwen MTP) stops a round's chain early; 0 drafts the whole block every round.
+    ///     (Qwen MTP) stops a round's chain early; 0 drafts the whole block every round, and `nil`
+    ///     takes the floor the drafter prefers.
     ///   - memoryPolicy: optional memory policy that each turn checks before it speculates: on
     ///     `mtpDrafterBytes` before the drafter loads, then on the loaded drafter's parameters
     ///     and the drafter state the session carries.
@@ -321,7 +341,7 @@ public struct SpeculativeDecodingConfig: Sendable {
     public init(
         mtpDrafterBytes: Int,
         blockSize: Int? = nil,
-        minimumDraftProbability: Float = defaultMTPMinimumDraftProbability,
+        minimumDraftProbability: Float? = nil,
         memoryPolicy: SpeculativeDecodingMemoryPolicy? = nil,
         loadMTPDrafter: @escaping @Sendable () async throws -> MTPDrafterContainer
     ) throws {
@@ -355,7 +375,8 @@ public struct SpeculativeDecodingConfig: Sendable {
     ///   - blockSize: total number of tokens in each verification block, or `nil` for the
     ///     drafter's ``MTPDrafterModel/preferredBlockSize``, else ``defaultMTPBlockSize``
     ///   - minimumDraftProbability: the drafter top-1 probability below which a chaining drafter
-    ///     stops a round's chain early; 0 drafts the whole block every round.
+    ///     stops a round's chain early; 0 drafts the whole block every round, and `nil`
+    ///     takes the floor the drafter prefers.
     ///   - memoryPolicy: optional memory policy that each turn checks before it speculates
     /// - Throws: ``SpeculativeDecodingConfigurationError/invalidMTPBlockSize(_:)``
     ///   when `blockSize` is smaller than 2, and
@@ -368,7 +389,7 @@ public struct SpeculativeDecodingConfig: Sendable {
         using tokenizerLoader: any TokenizerLoader,
         registration: MTPDrafterRegistration = MTPDrafterRegistration(),
         blockSize: Int? = nil,
-        minimumDraftProbability: Float = defaultMTPMinimumDraftProbability,
+        minimumDraftProbability: Float? = nil,
         memoryPolicy: SpeculativeDecodingMemoryPolicy? = nil
     ) throws {
         try self.init(
@@ -385,12 +406,14 @@ public struct SpeculativeDecodingConfig: Sendable {
     /// block size and the confidence floor.
     private init(
         mtpDrafterSource source: MTPDrafterSource, blockSize: Int?,
-        minimumDraftProbability: Float, memoryPolicy: SpeculativeDecodingMemoryPolicy?
+        minimumDraftProbability: Float?, memoryPolicy: SpeculativeDecodingMemoryPolicy?
     ) throws {
         if let blockSize {
             try Self.validate(mtpBlockSize: blockSize)
         }
-        try Self.validate(minimumDraftProbability: minimumDraftProbability)
+        if let minimumDraftProbability {
+            try Self.validate(minimumDraftProbability: minimumDraftProbability)
+        }
 
         self.strategy = .mtp(
             source, blockSize: blockSize, minimumDraftProbability: minimumDraftProbability)

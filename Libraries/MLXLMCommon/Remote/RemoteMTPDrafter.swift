@@ -38,6 +38,11 @@ public final class RemoteMTPDrafter: Module, MTPDrafterModel {
     /// The block the drafter of rank 0 decodes fastest with.
     public var preferredBlockSize: Int? { capabilities.preferredBlockSize }
 
+    /// The confidence floor the drafter of rank 0 decodes fastest with.
+    public var preferredMinimumDraftProbability: Float? {
+        capabilities.preferredMinimumDraftProbability
+    }
+
     /// False: rank 0 hands the drafter the hidden rows it reads.
     public var requiresSharedTargetKV: Bool { false }
 

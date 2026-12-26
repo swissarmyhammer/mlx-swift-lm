@@ -52,6 +52,11 @@ public protocol MTPDrafterModel: BaseLanguageModel {
     /// ``SpeculativeDecodingConfig/defaultMTPBlockSize``.
     var preferredBlockSize: Int? { get }
 
+    /// The confidence floor the drafter decodes fastest with, which a generation takes when its
+    /// caller sets none (see ``MTPDrafterState/minimumDraftProbability``). `nil` leaves such a
+    /// generation to ``SpeculativeDecodingConfig/defaultMTPMinimumDraftProbability``.
+    var preferredMinimumDraftProbability: Float? { get }
+
     /// Whether this drafter consumes target-emitted shared K/V. Qwen owns a
     /// private full-attention cache and therefore only needs target hidden
     /// states; Gemma-style assistants consume the shared target K/V directly.
@@ -130,6 +135,7 @@ extension MTPDrafterModel {
     /// No preference: a generation that sets no block size takes
     /// ``SpeculativeDecodingConfig/defaultMTPBlockSize``.
     public var preferredBlockSize: Int? { nil }
+    public var preferredMinimumDraftProbability: Float? { nil }
     public var requiresSharedTargetKV: Bool { true }
     public var requiresPromptPrefill: Bool { false }
     public var requiresGreedySampling: Bool { false }

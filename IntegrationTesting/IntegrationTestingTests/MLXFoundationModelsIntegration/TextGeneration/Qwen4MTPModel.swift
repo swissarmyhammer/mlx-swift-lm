@@ -55,11 +55,13 @@ enum Qwen4MTPModel {
     ///   - guides: Whether the model declares `.guidedGeneration`, so a schema turn decodes under
     ///     its grammar.
     ///   - callsTools: Whether the model declares `.toolCalling`.
+    ///   - blockSize: The tokens of a round, or `nil` for the default block of the head.
     /// - Returns: The model.
     /// - Throws: The error of the speculative decoding configuration.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     static func make(
-        speculates: Bool, reasons: Bool = false, guides: Bool = false, callsTools: Bool = false
+        speculates: Bool, reasons: Bool = false, guides: Bool = false, callsTools: Bool = false,
+        blockSize: Int? = nil
     ) throws -> MLXLanguageModel {
         let resolver: any ModelConfigurationResolver =
             reasons ? DefaultConfigurationResolver() : PlainPromptResolver()
@@ -71,7 +73,8 @@ enum Qwen4MTPModel {
             speculativeDecoding: speculates
                 ? try MLXSpeculativeDecoding(
                     drafterConfiguration: checkpoint, from: #hubDownloader(),
-                    using: #huggingFaceTokenizerLoader(), registration: .qwen4Exp)
+                    using: #huggingFaceTokenizerLoader(), registration: .qwen4Exp,
+                    blockSize: blockSize)
                 : nil,
             weightsLocation: {
                 testWeightsLocation(modelID: $0, revision: checkpoint.pinnedRevision)

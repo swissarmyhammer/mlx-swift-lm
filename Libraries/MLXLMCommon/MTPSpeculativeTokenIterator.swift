@@ -365,7 +365,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProcessing {
     ///     `nil` for the drafter's ``MTPDrafterModel/preferredBlockSize``, else
     ///     ``SpeculativeDecodingConfig/defaultMTPBlockSize``.
     ///   - minimumDraftProbability: The drafter top-1 probability below which a chaining
-    ///     drafter stops a round's chain, from 0 (draft every step) to 1.
+    ///     drafter stops a round's chain, from 0 (draft every step) to 1, or `nil` for the
+    ///     drafter's ``MTPDrafterModel/preferredMinimumDraftProbability``, else
+    ///     ``SpeculativeDecodingConfig/defaultMTPMinimumDraftProbability``.
     ///   - components: Optional behavioral components, e.g. a custom ``LogitProcessor``.
     /// - Throws: An ``MTPDrafterCompatibilityError`` when `mainModel` runs its forward pass in a
     ///   cluster worker, whose rounds a ``ClusterMTPTokenIterator`` runs, or when `drafter`
@@ -380,7 +382,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProcessing {
         mtpContinuation: MTPDrafterContinuation? = nil,
         parameters: GenerateParameters,
         blockSize: Int? = nil,
-        minimumDraftProbability: Float = 0,
+        minimumDraftProbability: Float? = 0,
         components: GenerationComponents = .init()
     ) throws {
         try Self.validate(drafter, for: mainModel)
@@ -418,7 +420,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProcessing {
         mtpContinuation: MTPDrafterContinuation? = nil,
         parameters: GenerateParameters,
         blockSize: Int? = nil,
-        minimumDraftProbability: Float = 0,
+        minimumDraftProbability: Float? = 0,
         components: GenerationComponents = .init()
     ) throws {
         try Self.validate(drafter, for: mainModel)
@@ -471,7 +473,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProcessing {
         mtpContinuation: MTPDrafterContinuation?,
         parameters: GenerateParameters,
         blockSize requestedBlockSize: Int?,
-        minimumDraftProbability: Float,
+        minimumDraftProbability requestedMinimumDraftProbability: Float?,
         components: GenerationComponents
     ) throws {
         let blockSize = SpeculativeDecodingConfig.mtpBlockSize(
@@ -487,6 +489,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProcessing {
                     "MTPSpeculativeTokenIterator requires blockSize >= 2 (1 bonus + K-1 drafted)"
             )
         }
+        let minimumDraftProbability = SpeculativeDecodingConfig.mtpMinimumDraftProbability(
+            requestedMinimumDraftProbability, for: drafter)
         try SpeculativeDecodingConfig.validate(minimumDraftProbability: minimumDraftProbability)
         let kvCachePlan = mainCacheStorage.plan
         let mainCacheStorage = try kvCachePlan.validated(mainCacheStorage)

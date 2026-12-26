@@ -30,6 +30,28 @@ struct Qwen4Workload: Sendable, CustomTestStringConvertible {
 
     static let all = [code, chat]
 
+    /// Two prompts for code and two for chat which no draft setting was chosen on.
+    static let heldOut = [
+        Qwen4Workload(
+            name: "code cache",
+            text: "Write a Swift actor that caches values by key, drops the least recently used "
+                + "one above a size limit, and never loads one key twice at the same time. Add "
+                + "tests."),
+        Qwen4Workload(
+            name: "code query",
+            text: "A table orders(id, customer_id, placed_at, total) has 50 million rows. Write "
+                + "the PostgreSQL query for the ten customers whose spending grew most from one "
+                + "month to the next, then the indexes that make it fast."),
+        Qwen4Workload(
+            name: "chat move",
+            text: "My sister just moved to a new city for work and sounds lonely on the phone. "
+                + "What can I do for her from far away, without making her feel watched?"),
+        Qwen4Workload(
+            name: "chat garden",
+            text: "We have a small balcony that gets sun until noon. Which herbs and vegetables "
+                + "should a beginner grow there, and what do people usually do wrong?"),
+    ]
+
     /// The characters of source code before the question of ``longCode``: about 8,000 tokens.
     private static let longCodeCharacters = 30_000
 

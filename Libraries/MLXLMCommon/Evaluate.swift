@@ -740,7 +740,9 @@ func generateTaskRecordingTokens<Handler: TokenLoopHandler>(
 ///     configs). A drafter caps it at its ``MTPDrafterModel/maximumBlockSize``.
 ///   - minimumDraftProbability: the drafter top-1 probability below which a
 ///     chaining drafter (Qwen MTP) stops a round's chain early, as llama.cpp's
-///     `--spec-draft-p-min`; 0 drafts the whole block every round.
+///     `--spec-draft-p-min`; 0 drafts the whole block every round. `nil` takes the
+///     drafter's ``MTPDrafterModel/preferredMinimumDraftProbability``, else
+///     ``SpeculativeDecodingConfig/defaultMTPMinimumDraftProbability``.
 ///   - components: optional behavioral components, e.g. a custom ``LogitProcessor``
 ///   - wiredMemoryTicket: optional wired memory ticket.
 ///   - tools: Optional tool schemas used to parse arguments and authorize function names.
@@ -755,7 +757,7 @@ public func generate(
     mtpDrafter: any MTPDrafterModel,
     mtpContinuation: MTPDrafterContinuation? = nil,
     blockSize: Int? = nil,
-    minimumDraftProbability: Float = SpeculativeDecodingConfig.defaultMTPMinimumDraftProbability,
+    minimumDraftProbability: Float? = nil,
     components: GenerationComponents = .init(),
     wiredMemoryTicket: WiredMemoryTicket? = nil,
     tools: [[String: any Sendable]]? = nil
@@ -793,7 +795,7 @@ public func generateTask(
     mtpDrafter: any MTPDrafterModel,
     mtpContinuation: MTPDrafterContinuation? = nil,
     blockSize: Int? = nil,
-    minimumDraftProbability: Float = SpeculativeDecodingConfig.defaultMTPMinimumDraftProbability,
+    minimumDraftProbability: Float? = nil,
     components: GenerationComponents = .init(),
     wiredMemoryTicket: WiredMemoryTicket? = nil,
     tools: [[String: any Sendable]]? = nil

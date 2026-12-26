@@ -100,7 +100,7 @@ extension Benchmark {
     ///   - maxTokens: The tokens each decode generates at most.
     ///   - blockSize: The tokens of each MTP round.
     ///   - minimumDraftProbability: The drafter top-1 probability below which a chained round
-    ///     stops drafting.
+    ///     stops drafting, or `nil` for the floor the drafter prefers.
     ///   - runs: The timed runs of each decode; at least one.
     ///   - sampling: The sampling of both decodes; its `maxTokens` is replaced by `maxTokens`.
     ///     A seed makes each run of a decode sample the same tokens.
@@ -111,8 +111,7 @@ extension Benchmark {
         prompts: [MTPBenchmarkPrompt] = MTPBenchmarkPrompt.defaults,
         maxTokens: Int = defaultMTPMaxTokens,
         blockSize: Int = SpeculativeDecodingConfig.defaultMTPBlockSize,
-        minimumDraftProbability: Float =
-            SpeculativeDecodingConfig.defaultMTPMinimumDraftProbability,
+        minimumDraftProbability: Float? = nil,
         runs: Int = defaultMTPRuns,
         sampling: GenerateParameters = GenerateParameters(temperature: 0)
     ) async throws -> [MTPGenerationResult] {

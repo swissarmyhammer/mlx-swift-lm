@@ -101,7 +101,8 @@ package struct ClusterMTPTokenIterator: TokenIteratorProcessing {
     ///   - cacheStorage: The cache of `model` and its timeline.
     ///   - parameters: The generation parameters.
     ///   - blockSize: The tokens of each round, or `nil` for the drafter's preferred block.
-    ///   - minimumDraftProbability: The confidence floor of a chaining drafter, from 0 to 1.
+    ///   - minimumDraftProbability: The confidence floor of a chaining drafter, from 0 to 1, or
+    ///     `nil` for the floor the drafter prefers.
     ///   - components: Optional behavioral components, e.g. a custom ``LogitProcessor``.
     /// - Throws: An ``MTPDrafterCompatibilityError`` when `drafter` is not the drafter of
     ///   `model`, a ``SpeculativeDecodingConfigurationError`` for a block of no draft or a floor
@@ -110,9 +111,11 @@ package struct ClusterMTPTokenIterator: TokenIteratorProcessing {
     package init(
         input: LMInput, model: ClusterLanguageModel, drafter: RemoteMTPDrafter,
         cacheStorage: KVCacheStorage, parameters: GenerateParameters, blockSize: Int?,
-        minimumDraftProbability: Float, components: GenerationComponents = .init()
+        minimumDraftProbability: Float?, components: GenerationComponents = .init()
     ) throws {
         try drafter.validateCompatibility(with: model)
+        let minimumDraftProbability = SpeculativeDecodingConfig.mtpMinimumDraftProbability(
+            minimumDraftProbability, for: drafter)
         try SpeculativeDecodingConfig.validate(minimumDraftProbability: minimumDraftProbability)
         let requestedBlockSize = SpeculativeDecodingConfig.mtpBlockSize(blockSize, for: drafter)
         try SpeculativeDecodingConfig.validate(mtpBlockSize: requestedBlockSize)
@@ -405,7 +408,7 @@ extension MTPSpeculation {
         input: LMInput, mainModel: any LanguageModel, drafter: any MTPDrafterModel,
         mainCache: [KVCache]?, mainState: LMOutput.State?,
         mtpContinuation: MTPDrafterContinuation?, parameters: GenerateParameters,
-        blockSize: Int?, minimumDraftProbability: Float, components: GenerationComponents
+        blockSize: Int?, minimumDraftProbability: Float?, components: GenerationComponents
     ) throws -> any TokenIteratorProtocol {
         guard let remoteDrafter = drafter as? RemoteMTPDrafter,
             let cluster = mainModel as? ClusterLanguageModel
@@ -436,7 +439,7 @@ extension MTPSpeculation {
     package static func makeClusterIterator(
         input: LMInput, model: ClusterLanguageModel, drafter: RemoteMTPDrafter,
         cacheStorage: KVCacheStorage, parameters: GenerateParameters, blockSize: Int?,
-        minimumDraftProbability: Float, components: GenerationComponents
+        minimumDraftProbability: Float?, components: GenerationComponents
     ) throws -> any TokenIteratorProtocol {
         guard parameters.logProbabilities == nil else {
             var iterator = try TokenIterator(

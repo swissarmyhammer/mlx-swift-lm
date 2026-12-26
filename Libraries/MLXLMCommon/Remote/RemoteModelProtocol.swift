@@ -323,16 +323,25 @@ public struct RemoteDrafterCapabilities: Codable, Sendable, Hashable {
     /// The block the drafter decodes fastest with: ``MTPDrafterModel/preferredBlockSize``.
     public let preferredBlockSize: Int?
 
+    /// The confidence floor the drafter decodes fastest with:
+    /// ``MTPDrafterModel/preferredMinimumDraftProbability``.
+    public let preferredMinimumDraftProbability: Float?
+
     /// Makes the capabilities of a drafter.
     ///
     /// - Parameters:
     ///   - drafterID: The identity of the drafter.
     ///   - maximumBlockSize: The largest verification block, or nil for none.
     ///   - preferredBlockSize: The fastest block, or nil for none.
-    public init(drafterID: String, maximumBlockSize: Int?, preferredBlockSize: Int?) {
+    ///   - preferredMinimumDraftProbability: The fastest confidence floor, or nil for none.
+    public init(
+        drafterID: String, maximumBlockSize: Int?, preferredBlockSize: Int?,
+        preferredMinimumDraftProbability: Float?
+    ) {
         self.drafterID = drafterID
         self.maximumBlockSize = maximumBlockSize
         self.preferredBlockSize = preferredBlockSize
+        self.preferredMinimumDraftProbability = preferredMinimumDraftProbability
     }
 
     /// The capabilities of `drafter`.
@@ -341,7 +350,8 @@ public struct RemoteDrafterCapabilities: Codable, Sendable, Hashable {
     init(_ drafter: any ResumableMTPDrafterModel) {
         self.init(
             drafterID: drafter.drafterID.rawValue, maximumBlockSize: drafter.maximumBlockSize,
-            preferredBlockSize: drafter.preferredBlockSize)
+            preferredBlockSize: drafter.preferredBlockSize,
+            preferredMinimumDraftProbability: drafter.preferredMinimumDraftProbability)
     }
 }
 

@@ -23,45 +23,81 @@ struct DecodeSpeedBench {
     /// The timed runs, after one warm-up run; the median counts.
     var timedRuns = 5
 
+    /// A way to decode a prompt.
+    struct Candidate {
+        /// The name in the printed lines.
+        let name: String
+        /// Whether ``generate`` speculates. A drafted generation can fall back to plain decode and
+        /// still give every token, so a run with no drafts then fails.
+        var drafts = false
+        /// Starts one generation.
+        let generate: Generate
+    }
+
+    /// What the timed runs of a ``Candidate`` gave.
+    private struct Runs {
+        var tokens = [Int]()
+        var rates = [Double]()
+        var promptTimes = [Double]()
+        var peakMemory = 0
+        var last: GenerateCompletionInfo?
+    }
+
     /// Prints the decode rate, the prompt time and the peak memory of `generate` over `prompt`.
     ///
     /// - Parameters:
     ///   - name: The name of the workload in the printed lines.
     ///   - prompt: The token ids of the prompt.
-    ///   - drafts: Whether `generate` speculates. A drafted generation can fall back to plain
-    ///     decode and still give every token, so a run with no drafts then fails.
+    ///   - drafts: As ``Candidate/drafts``.
     ///   - generate: Starts one generation.
     func measureGeneration(
-        _ name: String, prompt: [Int], drafts: Bool = false, generate: Generate
+        _ name: String, prompt: [Int], drafts: Bool = false, generate: @escaping Generate
     ) async throws {
+        try await measureGenerations(
+            of: [Candidate(name: name, drafts: drafts, generate: generate)], prompt: prompt)
+    }
+
+    /// Prints the decode rate, the prompt time and the peak memory of each candidate over `prompt`.
+    ///
+    /// The candidates take turns, one run each, and each turn starts with the next candidate, so
+    /// a change of the speed of the Mac during the measurement changes all of them alike.
+    func measureGenerations(of candidates: [Candidate], prompt: [Int]) async throws {
         let input = LMInput(tokens: MLXArray(prompt.map(Int32.init)))
         let parameters = GenerateParameters(maxTokens: decodedTokens, temperature: 0)
 
-        var tokens = [Int]()
-        var rates = [Double]()
-        var promptTimes = [Double]()
-        var lastRun: GenerateCompletionInfo?
-        for run in 0 ... timedRuns {
-            let completion: GenerateCompletionInfo?
-            (tokens, completion) = try await generate(input, parameters).collected()
-            guard run > 0 else { continue }
-            let info = try #require(completion)
-            // The first token belongs to the prompt time.
-            rates.append(Double(info.generationTokenCount - 1) / info.generateTime)
-            promptTimes.append(info.promptTime * 1000)
-            lastRun = info
+        var measured = [Runs](repeating: Runs(), count: candidates.count)
+        for turn in 0 ... timedRuns {
+            for step in candidates.indices {
+                let index = (turn + step) % candidates.count
+                Memory.peakMemory = 0
+                let (tokens, completion) = try await candidates[index]
+                    .generate(input, parameters).collected()
+                guard turn > 0 else { continue }
+                let info = try #require(completion)
+                measured[index].tokens = tokens
+                // The first token belongs to the prompt time.
+                measured[index].rates.append(
+                    Double(info.generationTokenCount - 1) / info.generateTime)
+                measured[index].promptTimes.append(info.promptTime * 1000)
+                measured[index].peakMemory = max(measured[index].peakMemory, Memory.peakMemory)
+                measured[index].last = info
+            }
         }
-        print(
-            "\(label): \(name) prompt \(prompt.count) tokens, decoded \(tokens.count), "
-                + "median \(BenchmarkStats(times: rates).median) tok/s of \(rates), "
-                + "prompt \(BenchmarkStats(times: promptTimes).median) ms, "
-                + "peak process footprint since launch \(Self.gibibytes(ProcessFootprint.peak)) GiB, "
-                + "peak MLX memory since launch \(Self.gibibytes(Memory.peakMemory)) GiB")
-        if drafts {
-            try reportDrafts(of: #require(lastRun), name: name)
+        for (candidate, runs) in zip(candidates, measured) {
+            print(
+                "\(label): \(candidate.name) prompt \(prompt.count) tokens, "
+                    + "decoded \(runs.tokens.count), "
+                    + "median \(BenchmarkStats(times: runs.rates).median) tok/s of \(runs.rates), "
+                    + "prompt \(BenchmarkStats(times: runs.promptTimes).median) ms, "
+                    + "peak MLX memory \(Self.gibibytes(runs.peakMemory)) GiB, "
+                    + "peak process footprint since launch "
+                    + "\(Self.gibibytes(ProcessFootprint.peak)) GiB")
+            if candidate.drafts {
+                try reportDrafts(of: #require(runs.last), name: candidate.name)
+            }
+            print("\(label): \(candidate.name) tokens \(runs.tokens)")
+            #expect(runs.tokens.count == decodedTokens)
         }
-        print("\(label): \(name) tokens \(tokens)")
-        #expect(tokens.count == decodedTokens)
     }
 
     /// Prints what the drafter gave to a generation, and fails when the generation did not

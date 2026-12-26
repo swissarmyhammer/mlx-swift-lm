@@ -117,14 +117,15 @@ enum Qwen4Drafting: Sendable, CustomTestStringConvertible {
     case none
     /// The MTP head of the checkpoint, in rounds of a block size.
     case mtp(blockSize: Int)
-    /// The DFlash 2 draft, in rounds of a block size.
-    case dflash2(blockSize: Int)
+    /// The DFlash 2 draft, in rounds of a block size at most, which end before the first draft
+    /// below a confidence floor. Zero drafts the whole block.
+    case dflash2(blockSize: Int, floor: Float = 0)
 
     var testDescription: String {
         switch self {
         case .none: "plain"
         case .mtp(let blockSize): "MTP block \(blockSize)"
-        case .dflash2(let blockSize): "DFlash 2 block \(blockSize)"
+        case .dflash2(let blockSize, let floor): "DFlash 2 block \(blockSize) floor \(floor)"
         }
     }
 
@@ -132,7 +133,20 @@ enum Qwen4Drafting: Sendable, CustomTestStringConvertible {
     var blockSize: Int? {
         switch self {
         case .none: nil
-        case .mtp(let blockSize), .dflash2(let blockSize): blockSize
+        case .mtp(let blockSize), .dflash2(let blockSize, _): blockSize
+        }
+    }
+
+    /// Whether the DFlash 2 draft gives the drafts.
+    var readsDFlash2: Bool {
+        if case .dflash2 = self { true } else { false }
+    }
+
+    /// The confidence floor of the rounds: the default one for the MTP head.
+    var floor: Float {
+        switch self {
+        case .none, .mtp: SpeculativeDecodingConfig.defaultMTPMinimumDraftProbability
+        case .dflash2(_, let floor): floor
         }
     }
 
@@ -371,7 +385,8 @@ extension ModelLoadingSuite.Qwen4MoECheckpointIntegrationTests {
             .collected()
         let speculative = try await generateTokens(
             input: input, parameters: parameters, context: target,
-            mtpDrafter: drafter, blockSize: drafting.blockSize
+            mtpDrafter: drafter, blockSize: drafting.blockSize,
+            minimumDraftProbability: drafting.floor
         ).collected()
 
         let plainInfo = try #require(plain.info)

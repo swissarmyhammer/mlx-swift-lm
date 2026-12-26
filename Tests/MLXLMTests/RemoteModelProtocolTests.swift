@@ -309,7 +309,8 @@ struct RemoteModelProtocolTests {
                 preparesEveryPrompt: true, modelType: "inkling2", quantization: nil,
                 drafter: RemoteDrafterCapabilities(
                     drafterID: "Inkling2DraftModel#1f", maximumBlockSize: 4,
-                    preferredBlockSize: 3)))
+                    preferredBlockSize: 3,
+                    preferredMinimumDraftProbability: 0.5)))
 
         let data = try JSONEncoder().encode(reply)
 

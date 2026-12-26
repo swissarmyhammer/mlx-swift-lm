@@ -16,11 +16,11 @@ import BenchmarkHelpers
 import Foundation
 import FoundationModels
 import IntegrationTestHelpers
-import MLXLMCommon
 import Testing
 
 @testable import MLXFoundationModels
 @testable import MLXGuidedGeneration
+@testable import MLXLMCommon
 
 /// The verdict of the judge.
 @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
@@ -33,8 +33,8 @@ private struct Qwen4JudgeVerdict {
     let reason: String
 }
 
-/// The time limit of the suite, in minutes: one load of a 35 GB checkpoint, two short turns and
-/// one token-by-token replay of their shared prefix.
+/// The time limit of the suite, in minutes: one load of a 35 GB checkpoint, short turns and
+/// one token-by-token replay of a shared prefix.
 private let qwen4GuidedMTPTimeLimitMinutes = 30
 
 /// A greedy judge turn of Qwen4-35B-A3B-oQ4e-mtp with its MTP head speculates, and writes
@@ -84,11 +84,18 @@ struct Qwen4MoEGuidedMTPParityTests {
         }
     }
 
-    /// The model, as the Extras pool makes it, with the MTP head or without it.
+    /// The longest rounds the target verifies.
+    private static let longestBlock = GatedDeltaDecodeKernel.mostTokens
+
+    /// The model, as the Extras pool makes it, with the MTP head in rounds of `blockSize` tokens,
+    /// `nil` for its default, or without it.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    private static func makeModel(speculates: Bool) throws -> MLXLanguageModel {
+    private static func makeModel(
+        speculates: Bool, blockSize: Int? = nil
+    ) throws -> MLXLanguageModel {
         try Qwen4MTPModel.make(
-            speculates: speculates, reasons: true, guides: true, callsTools: true)
+            speculates: speculates, reasons: true, guides: true, callsTools: true,
+            blockSize: blockSize)
     }
 
     /// One greedy judge turn of `model` in a new session, which records its decisions and
@@ -113,11 +120,11 @@ struct Qwen4MoEGuidedMTPParityTests {
     }
 
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    @Test
-    func theJudgeTurnSpeculatesToThePlainTokensUpToRounding() async throws {
+    @Test(arguments: [nil, longestBlock])
+    func theJudgeTurnSpeculatesToThePlainTokensUpToRounding(blockSize: Int?) async throws {
         await releaseAllGPUMemory()
         let plainModel = try Self.makeModel(speculates: false)
-        let speculativeModel = try Self.makeModel(speculates: true)
+        let speculativeModel = try Self.makeModel(speculates: true, blockSize: blockSize)
         let container = try await plainModel.loadContainer()
 
         let directory = FileManager.default.temporaryDirectory
@@ -153,6 +160,47 @@ struct Qwen4MoEGuidedMTPParityTests {
 
         await speculativeModel.evict()
         await plainModel.evict()
+        await releaseAllGPUMemory()
+    }
+
+    /// The longest rounds call the two tools of the bank in order, each with the argument the plain
+    /// turn gives it, and answer from the result of the second.
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    @Test
+    func theToolLoopSpeculatesToThePlainCalls() async throws {
+        await releaseAllGPUMemory()
+        var calls: [[String]] = []
+        for speculates in [false, true] {
+            let model = try Self.makeModel(speculates: speculates, blockSize: Self.longestBlock)
+            let log = Inkling2ToolCallLog()
+            let passes = Inkling2MTPCallLog()
+            let session = LanguageModelSession(
+                model: model, tools: [FindCustomerTool(log: log), GetBalanceTool(log: log)],
+                instructions: Inkling2BankFixture.instructions)
+            let answer = try await MLXLanguageModel.Executor.$generationObserver.withValue(
+                { passes.record($0) }
+            ) {
+                try await session.respond(
+                    to: Inkling2BankFixture.question,
+                    options: GenerationOptions(samplingMode: .greedy))
+            }
+            calls.append(log.calls.map { "\($0.tool)(\($0.argument))" })
+            Self.measurementLog.write(
+                """
+                tools, \(speculates ? "MTP" : "plain"): \(calls.last ?? []) \(answer.content); \
+                rounds \(passes.finished.map(\.summary))
+                """)
+            #expect(log.isTheTwoStepLoop)
+            #expect(Inkling2BankFixture.namesTheBalance(answer.content))
+            if speculates {
+                // Two calls and the answer, each a generation of its own.
+                #expect(passes.finished.count == 3)
+                #expect(passes.finished.allSatisfy { $0.draftedTokenCount > 0 })
+                #expect(passes.finished.allSatisfy { $0.fallbackReason == nil })
+            }
+            await model.evict()
+        }
+        #expect(calls[0] == calls[1])
         await releaseAllGPUMemory()
     }
 }

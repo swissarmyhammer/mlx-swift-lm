@@ -320,7 +320,10 @@ preference, such as the Qwen head. The Qwen head chains its drafts, and
 chain at the first draft whose top-1 probability falls below that floor. A round
 whose first draft (the seed) falls below the floor drafts that one token alone.
 Confident text such as math thus drafts deep, and uncertain prose drafts
-shallow. `minimumDraftProbability: 0` drafts the whole block every round, and
+shallow. A drafter can state its own floor in
+``MTPDrafterModel/preferredMinimumDraftProbability``: a DFlash 2 draft states 0,
+because it drafts its whole block at once and a floor shortens only the verify
+pass. `minimumDraftProbability: 0` drafts the whole block every round, and
 llama.cpp users know the floor as `--spec-draft-p-min`.
 
 ```swift

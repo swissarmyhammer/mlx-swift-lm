@@ -56,7 +56,7 @@ private struct Inkling2CityFacts {
 /// What one `respond` call of a session reported to the executor's observer: the MTP outcome
 /// of its response entry, the completion of each generation-loop pass, and its usage.
 @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-private struct Inkling2MTPCall {
+struct Inkling2MTPCall {
     /// The metadata of the response entry of the call, which carries its MTP outcome.
     var metadata: [String: GeneratedContent] = [:]
 
@@ -101,7 +101,7 @@ private struct Inkling2MTPCall {
 /// Splits the observer events of a session into its calls: each call of a model with
 /// speculative decoding ends with the metadata of its response entry.
 @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-private final class Inkling2MTPCallLog: Sendable {
+final class Inkling2MTPCallLog: Sendable {
     /// The calls the observer has seen so far.
     private struct Calls {
         /// The calls that wrote their outcome, in order.

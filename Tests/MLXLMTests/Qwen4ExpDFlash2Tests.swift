@@ -148,10 +148,48 @@ struct Qwen4ExpDFlash2Tests {
         #expect(model.model.compiledDecodeSegmentCount > 0)
     }
 
+    @Test("Each draft carries the probability of the best candidate of its slot")
+    func walkGivesTheConfidenceOfEachDraft() {
+        // Two slots of two candidates, scored after each candidate of the slot before. The first
+        // slot takes token 5 at 3 to 1; after it, the second slot takes token 7 at 9 to 1.
+        let candidates = MLXArray([Int32(4), 5, 7, 6]).reshaped(1, 2, 2)
+        let scores = MLXArray([0, log(3), 0, log(3), 0, 0, log(9), 0] as [Float])
+            .reshaped(1, 2, 2, 2)
+        let (tokens, confidences) = DFlash2DraftModel.walk(
+            candidates: candidates, scores: scores, vocabularySize: 8, sampler: ArgMaxSampler())
+        #expect(tokens.flattened().asArray(Int32.self) == [5, 7])
+        #expect(confidences.map { ($0.item(Float.self) * 100).rounded() } == [75, 90])
+    }
+
+    @Test(
+        "A confidence floor keeps the drafts before the first one below it, and at least one",
+        arguments: [(Float(0.4), 4), (0.6, 2), (0.61, 1), (0.95, 1)])
+    func floorKeepsTheConfidentDrafts(floor: Float, kept: Int) {
+        #expect(DFlash2DraftModel.confidentDrafts([0.9, 0.6, 0.4, 0.8], floor: floor) == kept)
+    }
+
+    @Test("The drafter state's floor shortens the block and changes no draft")
+    func stateFloorShortensTheBlock() async throws {
+        let target = try await Qwen4ExpTinyFixture.loadModel()
+        let drafter = try Self.drafter()
+        let drafts = [Float(0), 0.01, 1].map { floor in
+            var state = drafter.makeState(parameters: nil)
+            state.minimumDraftProbability = floor
+            return drafter.draftBlock(
+                target: target, lastToken: MLXArray([Int32(4)]), lastHidden: MLXArray(0),
+                sharedKV: [:], positionDeltas: nil, queryOffset: 0, blockSize: 8, state: &state,
+                sampler: ArgMaxSampler()
+            ).flattened().asArray(Int32.self)
+        }
+        #expect(drafts[0].count == 7)
+        #expect(drafts[1] == drafts[0])
+        #expect(drafts[2] == [drafts[0][0]])
+    }
+
     @Test(
         "Greedy DFlash 2 decodes the tokens of plain greedy decoding, in rounds the target rewinds",
-        arguments: [2, 4, 8])
-    func greedyMatchesPlainGreedy(blockSize: Int) async throws {
+        arguments: [2, 4, 8], [Float(0), 0.3, 1])
+    func greedyMatchesPlainGreedy(blockSize: Int, floor: Float) async throws {
         let target = try await Qwen4ExpTinyFixture.loadModel()
         let parameters = GenerateParameters(maxTokens: 48, temperature: 0)
         let input = LMInput(tokens: MLXArray(Self.prompt))
@@ -159,7 +197,7 @@ struct Qwen4ExpDFlash2Tests {
             try TokenIterator(input: input, model: target, parameters: parameters))
         var iterator = try MTPSpeculativeTokenIterator(
             input: input, mainModel: target, drafter: try Self.drafter(), parameters: parameters,
-            blockSize: blockSize)
+            blockSize: blockSize, minimumDraftProbability: floor)
 
         var output: [Int] = []
         while let token = iterator.next() { output.append(token) }

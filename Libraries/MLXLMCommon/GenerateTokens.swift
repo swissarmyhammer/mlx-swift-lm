@@ -172,7 +172,7 @@ public func generateTokens(
     mtpDrafter: any MTPDrafterModel,
     mtpContinuation: MTPDrafterContinuation? = nil,
     blockSize: Int? = nil,
-    minimumDraftProbability: Float = SpeculativeDecodingConfig.defaultMTPMinimumDraftProbability,
+    minimumDraftProbability: Float? = nil,
     components: GenerationComponents = .init(),
     wiredMemoryTicket: WiredMemoryTicket? = nil
 ) throws -> AsyncStream<TokenGeneration> {
@@ -207,7 +207,7 @@ public func generateTokensTask(
     mtpDrafter: any MTPDrafterModel,
     mtpContinuation: MTPDrafterContinuation? = nil,
     blockSize: Int? = nil,
-    minimumDraftProbability: Float = SpeculativeDecodingConfig.defaultMTPMinimumDraftProbability,
+    minimumDraftProbability: Float? = nil,
     components: GenerationComponents = .init(),
     wiredMemoryTicket: WiredMemoryTicket? = nil
 ) throws -> (AsyncStream<TokenGeneration>, Task<MTPDrafterContinuation?, Never>) {

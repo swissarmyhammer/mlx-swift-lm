@@ -25,11 +25,14 @@ package struct MTPSpeculation {
     ///   - blockSize: the tokens of each round, or `nil` for the drafter's
     ///     ``MTPDrafterModel/preferredBlockSize``, else
     ///     ``SpeculativeDecodingConfig/defaultMTPBlockSize``.
-    ///   - minimumDraftProbability: the confidence floor of a chaining drafter.
-    package init(drafter: any MTPDrafterModel, blockSize: Int?, minimumDraftProbability: Float) {
+    ///   - minimumDraftProbability: the confidence floor of a chaining drafter, or `nil` for the
+    ///     drafter's ``MTPDrafterModel/preferredMinimumDraftProbability``, else
+    ///     ``SpeculativeDecodingConfig/defaultMTPMinimumDraftProbability``.
+    package init(drafter: any MTPDrafterModel, blockSize: Int?, minimumDraftProbability: Float?) {
         self.drafter = drafter
         self.blockSize = SpeculativeDecodingConfig.mtpBlockSize(blockSize, for: drafter)
-        self.minimumDraftProbability = minimumDraftProbability
+        self.minimumDraftProbability = SpeculativeDecodingConfig.mtpMinimumDraftProbability(
+            minimumDraftProbability, for: drafter)
     }
 
     /// The drafter when it can resume a drafter state across generations, or `nil`.

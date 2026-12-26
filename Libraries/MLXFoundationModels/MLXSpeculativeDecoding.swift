@@ -56,8 +56,10 @@ public struct MLXSpeculativeDecoding: Sendable {
     public let blockSize: Int?
 
     /// The drafter top-1 probability below which a chaining drafter (Qwen MTP) stops a round's
-    /// chain early; 0 drafts the whole block every round.
-    public let minimumDraftProbability: Float
+    /// chain early; 0 drafts the whole block every round. `nil` takes the drafter's
+    /// `MTPDrafterModel.preferredMinimumDraftProbability`, else
+    /// `SpeculativeDecodingConfig.defaultMTPMinimumDraftProbability`.
+    public let minimumDraftProbability: Float?
 
     /// The estimated resident parameter bytes of the drafter, which ``memoryPolicy`` weighs
     /// before the drafter loads, or `nil` to weigh the parameters of the loaded drafter.
@@ -80,7 +82,8 @@ public struct MLXSpeculativeDecoding: Sendable {
     /// - Parameters:
     ///   - drafterConfiguration: the drafter checkpoint, as a model id or a local directory.
     ///   - blockSize: the tokens of each round, or `nil` for the drafter's preferred block.
-    ///   - minimumDraftProbability: the confidence floor of a chaining drafter, from 0 to 1.
+    ///   - minimumDraftProbability: the confidence floor of a chaining drafter, from 0 to 1, or
+    ///     `nil` for the floor the drafter prefers.
     ///   - drafterBytes: the estimated resident parameter bytes of the drafter, which
     ///     `memoryPolicy` weighs before the drafter loads, or `nil`. A negative estimate counts
     ///     as zero.
@@ -93,8 +96,7 @@ public struct MLXSpeculativeDecoding: Sendable {
     public init(
         drafterConfiguration: ModelConfiguration,
         blockSize: Int? = nil,
-        minimumDraftProbability: Float =
-            SpeculativeDecodingConfig.defaultMTPMinimumDraftProbability,
+        minimumDraftProbability: Float? = nil,
         drafterBytes: Int? = nil,
         memoryPolicy: SpeculativeDecodingMemoryPolicy? = nil,
         loadDrafter: @escaping DrafterLoader
@@ -126,7 +128,8 @@ public struct MLXSpeculativeDecoding: Sendable {
     ///   - registration: the factory that loads the drafter, and the registration of its
     ///     drafter model types that runs before the load.
     ///   - blockSize: the tokens of each round, or `nil` for the drafter's preferred block.
-    ///   - minimumDraftProbability: the confidence floor of a chaining drafter, from 0 to 1.
+    ///   - minimumDraftProbability: the confidence floor of a chaining drafter, from 0 to 1, or
+    ///     `nil` for the floor the drafter prefers.
     ///   - drafterBytes: the estimated resident parameter bytes of the drafter, which
     ///     `memoryPolicy` weighs before the drafter loads, or `nil`. A negative estimate counts
     ///     as zero.
@@ -139,8 +142,7 @@ public struct MLXSpeculativeDecoding: Sendable {
         using tokenizerLoader: any TokenizerLoader,
         registration: MTPDrafterRegistration,
         blockSize: Int? = nil,
-        minimumDraftProbability: Float =
-            SpeculativeDecodingConfig.defaultMTPMinimumDraftProbability,
+        minimumDraftProbability: Float? = nil,
         drafterBytes: Int? = nil,
         memoryPolicy: SpeculativeDecodingMemoryPolicy? = nil
     ) throws {
@@ -157,14 +159,17 @@ public struct MLXSpeculativeDecoding: Sendable {
     /// Creates MTP speculative decoding whose target picks the loader of its drafter, after
     /// checking the block size and the confidence floor.
     private init(
-        drafterConfiguration: ModelConfiguration, blockSize: Int?, minimumDraftProbability: Float,
+        drafterConfiguration: ModelConfiguration, blockSize: Int?, minimumDraftProbability: Float?,
         drafterBytes: Int?, memoryPolicy: SpeculativeDecodingMemoryPolicy?,
         pickDrafterLoader: @escaping @Sendable (any LanguageModel) -> DrafterLoader
     ) throws {
         if let blockSize {
             try SpeculativeDecodingConfig.validate(mtpBlockSize: blockSize)
         }
-        try SpeculativeDecodingConfig.validate(minimumDraftProbability: minimumDraftProbability)
+        if let minimumDraftProbability {
+            try SpeculativeDecodingConfig.validate(
+                minimumDraftProbability: minimumDraftProbability)
+        }
         self.drafterConfiguration = drafterConfiguration
         self.blockSize = blockSize
         self.minimumDraftProbability = minimumDraftProbability

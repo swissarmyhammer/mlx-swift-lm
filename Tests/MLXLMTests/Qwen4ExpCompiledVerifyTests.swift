@@ -156,19 +156,31 @@ struct Qwen4ExpCompiledVerifyTests {
 
     /// A tap adds outputs to a trace, and must change none of the others: MTP and DFlash 2 verify
     /// the same tokens.
-    @Test("a verify that a draft taps has the bits of a verify without taps")
-    func tapsLeaveTheVerifyAsItIs() async throws {
-        let model = try await Qwen4ExpTinyFixture.model(.quantizedBFloat16)
-        let tokenCount = CompiledVerifyShape.tokenRange.upperBound
-        let plain = try Self.verify(
-            model, tokenCount: tokenCount, rollingBack: Self.noRollback, compiled: true)
-        let tapped = try Self.verify(
-            model, tokenCount: tokenCount, rollingBack: Self.noRollback, compiled: true,
-            taps: Qwen4ExpDFlash2Tests.taps)
+    @Test(
+        "a verify that a draft taps has the bits of a verify without taps, and leaves its caches",
+        arguments: Qwen4ExpTinyFixture.Build.allCases, CompiledVerifyShape.tokenRange)
+    func tapsLeaveTheVerifyAsItIs(
+        build: Qwen4ExpTinyFixture.Build, tokenCount: Int
+    ) async throws {
+        let model = try await Qwen4ExpTinyFixture.model(build)
+        for rollback in noRollbackThrough(tokenCount) {
+            let plain = try Self.verify(
+                model, tokenCount: tokenCount, rollingBack: rollback, compiled: true)
+            let tapped = try Self.verify(
+                model, tokenCount: tokenCount, rollingBack: rollback, compiled: true,
+                taps: Qwen4ExpDFlash2Tests.taps)
 
-        #expect(plain.features.isEmpty)
-        #expect(arrayEqual(plain.streams, tapped.streams).item(Bool.self))
-        #expect(arrayEqual(plain.merged, tapped.merged).item(Bool.self))
+            #expect(plain.features.isEmpty)
+            #expect(tapped.features.count == Qwen4ExpDFlash2Tests.taps.count)
+            let plainArrays = [plain.streams, plain.merged] + plain.caches.flatMap(\.state)
+            let tappedArrays = [tapped.streams, tapped.merged] + tapped.caches.flatMap(\.state)
+            try #require(plainArrays.count == tappedArrays.count)
+            for (index, (plain, tapped)) in zip(plainArrays, tappedArrays).enumerated() {
+                #expect(
+                    arrayEqual(plain, tapped).item(Bool.self),
+                    "rollback \(rollback), array \(index)")
+            }
+        }
     }
 
     /// A speculative verify must accept the token the decode step would write. The kernels give
