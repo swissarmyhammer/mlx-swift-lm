@@ -80,6 +80,35 @@ public struct SignedBlockHadamard: Sendable, Equatable {
 
 // MARK: - Kernel
 
+/// The unscaled Hadamard transform of `L * R` values over the `L` lanes of a simdgroup, where a
+/// lane holds the values `r * L + lane`, for the kernels that rotate.
+package let signedBlockHadamardHeader = """
+    template <int L, int R>
+    inline void hadamard_butterflies(thread float (&v)[R], uint lane) {
+        #pragma clang loop unroll(full)
+        for (int h = 1; h < R; h <<= 1) {
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < R; ++r) {
+                if ((r & h) == 0) {
+                    const float a = v[r];
+                    const float b = v[r + h];
+                    v[r] = a + b;
+                    v[r + h] = a - b;
+                }
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (ushort m = 1; m < L; m <<= 1) {
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < R; ++r) {
+                const float p = simd_shuffle_xor(v[r], m);
+                v[r] = (lane & m) ? p - v[r] : v[r] + p;
+            }
+        }
+    }
+
+    """
+
 /// The rotation as one Metal pass: read, flip signs, transform and round in a single kernel.
 ///
 /// The three-op form (`asType(.float32) * signs`, `hadamardTransform`, `asType`) moves every
@@ -132,26 +161,7 @@ private enum SignedBlockHadamardKernel {
                     v[r] *= float(signs[column + r * L + lane]);
                 }
             }
-            #pragma clang loop unroll(full)
-            for (int h = 1; h < R; h <<= 1) {
-                #pragma clang loop unroll(full)
-                for (int r = 0; r < R; ++r) {
-                    if ((r & h) == 0) {
-                        const float a = v[r];
-                        const float b = v[r + h];
-                        v[r] = a + b;
-                        v[r + h] = a - b;
-                    }
-                }
-            }
-            #pragma clang loop unroll(full)
-            for (ushort m = 1; m < L; m <<= 1) {
-                #pragma clang loop unroll(full)
-                for (int r = 0; r < R; ++r) {
-                    const float p = simd_shuffle_xor(v[r], m);
-                    v[r] = (lane & m) ? p - v[r] : v[r] + p;
-                }
-            }
+            hadamard_butterflies<L>(v, lane);
             if (S > 1) {
                 #pragma clang loop unroll(full)
                 for (int r = 0; r < R; ++r) {
@@ -179,7 +189,8 @@ private enum SignedBlockHadamardKernel {
                 }
                 out[base + r * L + lane] = static_cast<T>(y);
             }
-            """)
+            """,
+        header: signedBlockHadamardHeader)
 }
 
 // MARK: - Layers

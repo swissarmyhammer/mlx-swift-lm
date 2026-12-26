@@ -2024,6 +2024,18 @@ func inkling2ExpertConvolution(
 
 // MARK: - Routed experts
 
+/// The softcapped SwiGLU of one expert channel, for every kernel that computes an expert.
+let inkling2SwiGLUHeader = """
+    inline float inkling2_softcapped_swiglu(float gate, float up, float gate_cap, float up_cap) {
+        const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(gate)));
+        const float sig = gate < 0 ? y : 1.0f - y;
+        const float gc = metal::precise::tanh(gate / gate_cap) * gate_cap;
+        const float uc = metal::precise::tanh(up / up_cap) * up_cap;
+        return gc * sig * uc;
+    }
+
+    """
+
 /// Dot products of quantized rows with a vector, 16 weights per lane and step. The fp modes
 /// decode e2m1 and e4m3 through `half`, as MLX does.
 private let expertHeader = """
@@ -2115,11 +2127,7 @@ private let expertGateUpSource = """
             const float s = HAS_GS ? global_scale[e] / (448.0f * 6.0f) : 1.0f;
             const float gate = float(T(g * s));
             const float up = float(T(u * s));
-            const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(gate)));
-            const float sig = gate < 0 ? y : 1.0f - y;
-            const float gc = metal::precise::tanh(gate / caps[0]) * caps[0];
-            const float uc = metal::precise::tanh(up / caps[1]) * caps[1];
-            act[size_t(bj) * I + c] = T(gc * sig * uc);
+            act[size_t(bj) * I + c] = T(inkling2_softcapped_swiglu(gate, up, caps[0], caps[1]));
         }
     """
 
@@ -2200,11 +2208,7 @@ private let expertRoutedGateUpSource = """
             const float s = HAS_GS ? global_scale[e] / (448.0f * 6.0f) : 1.0f;
             const float gate = float(T(g * s));
             const float up = float(T(u * s));
-            const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(gate)));
-            const float sig = gate < 0 ? y : 1.0f - y;
-            const float gc = metal::precise::tanh(gate / caps[0]) * caps[0];
-            const float uc = metal::precise::tanh(up / caps[1]) * caps[1];
-            act[size_t(bj) * I + c] = T(gc * sig * uc);
+            act[size_t(bj) * I + c] = T(inkling2_softcapped_swiglu(gate, up, caps[0], caps[1]));
         }
     """
 
@@ -2404,7 +2408,8 @@ private final class Inkling2DecodeKernels: Sendable {
         let experts = ["w", "scales", "biases", "global_scale", "indices"]
         expertGateUp = MLXFast.metalKernel(
             name: "inkling2_expert_gate_up", inputNames: ["x"] + experts + ["caps"],
-            outputNames: ["act"], source: expertGateUpSource, header: expertHeader)
+            outputNames: ["act"], source: expertGateUpSource,
+            header: inkling2SwiGLUHeader + expertHeader)
         routedExpertGateUp = MLXFast.metalKernel(
             name: "inkling2_routed_expert_gate_up",
             inputNames: [
@@ -2412,7 +2417,7 @@ private final class Inkling2DecodeKernels: Sendable {
                 "scale", "caps",
             ],
             outputNames: ["act", "inds", "weights"], source: expertRoutedGateUpSource,
-            header: expertHeader)
+            header: inkling2SwiGLUHeader + expertHeader)
         expertDown = MLXFast.metalKernel(
             name: "inkling2_expert_down",
             inputNames: ["act"] + experts + [
