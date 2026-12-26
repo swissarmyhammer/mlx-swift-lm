@@ -65,6 +65,14 @@ public enum WiredMemoryUtils {
         return tokens
     }
 
+    /// The bytes of the weights of `model` that MLX counts as active memory: its parameters and
+    /// the tables it reads from mapped checkpoint files.
+    private static func weightBytes(of model: any LanguageModel) -> Int {
+        let tables = (model as? any MappedRowTablesProviding)?.mappedRowTables ?? []
+        return tables.reduce(0) { $0 + $1.region.nbytes }
+            + model.parameters().flattened().reduce(0) { $0 + $1.1.nbytes }
+    }
+
     /// Create a minimal `LMInput` with exactly `count` tokens.
     ///
     /// - Note: This is intended for text-only models. Multimodal models should
@@ -134,7 +142,7 @@ public enum WiredMemoryUtils {
         seedText: String = " hello",
         resetPeakMemory: Bool = true
     ) async throws -> WiredMemoryMeasurement {
-        let weights = context.model.parameters().flattened().reduce(0) { $0 + $1.1.nbytes }
+        let weights = weightBytes(of: context.model)
 
         let input = makeTokenInput(
             count: tokenCount,
@@ -184,7 +192,7 @@ public enum WiredMemoryUtils {
         parameters: GenerateParameters,
         resetPeakMemory: Bool = true
     ) async throws -> WiredMemoryMeasurement {
-        let weights = context.model.parameters().flattened().reduce(0) { $0 + $1.1.nbytes }
+        let weights = weightBytes(of: context.model)
 
         let startActive = Memory.activeMemory
         if resetPeakMemory {

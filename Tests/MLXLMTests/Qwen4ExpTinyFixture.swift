@@ -177,8 +177,18 @@ enum Qwen4ExpTinyFixture {
         /// n-gram table per head.
         case perHeadTables
 
-        /// The bits of the n-gram tables.
-        var tableBits: Int { self == .affine8 ? 8 : 4 }
+        /// The tensors dequantized, with no quantization in the config, as a model conversion
+        /// takes them.
+        case floatingPoint
+
+        /// The bits of the n-gram tables, or `nil` for floating-point rows.
+        var tableBits: Int? {
+            switch self {
+            case .affine8: 8
+            case .fusedExperts, .perHeadTables: 4
+            case .floatingPoint: nil
+            }
+        }
     }
 
     /// Calls `body` with a directory that holds the tiny checkpoint in `layout`, and removes it.
@@ -205,6 +215,9 @@ enum Qwen4ExpTinyFixture {
             let settings = BaseConfiguration.Quantization(groupSize: 32, bits: 8)
             weights = try affine8Weights(settings)
             config["quantization"] = json(of: settings)
+        case .floatingPoint:
+            weights = try dequantizedWeights().weights
+            config["quantization"] = nil
         case .fusedExperts:
             weights = try fusingExperts(of: rawCheckpoint().weights)
         case .perHeadTables:
@@ -238,22 +251,40 @@ enum Qwen4ExpTinyFixture {
     private static func affine8Weights(_ settings: BaseConfiguration.Quantization) throws
         -> [String: MLXArray]
     {
-        let raw = try rawCheckpoint()
-        var weights = raw.weights
-        for name in raw.weights.keys where name.hasSuffix(".scales") {
-            let layer = String(name.dropLast(".scales".count))
-            let stored = try #require(raw.perLayerQuantization?.quantization(layer: layer))
-            let table = dequantized(
-                try #require(weights["\(layer).weight"]),
-                scales: try #require(weights[name]), biases: weights["\(layer).biases"],
-                groupSize: stored.groupSize, bits: stored.bits)
-            let packed = quantized(table, groupSize: settings.groupSize, bits: settings.bits)
+        var (weights, quantizedLayers) = try dequantizedWeights()
+        for layer in quantizedLayers {
+            let packed = quantized(
+                try #require(weights["\(layer).weight"]), groupSize: settings.groupSize,
+                bits: settings.bits)
             weights["\(layer).weight"] = packed.wq
-            weights[name] = packed.scales.asType(.bfloat16)
+            weights["\(layer).scales"] = packed.scales.asType(.bfloat16)
             weights["\(layer).biases"] = packed.biases?.asType(.bfloat16)
         }
         return try Dictionary(
             uniqueKeysWithValues: fusingExperts(of: weights).map { (hfName($0), $1) })
+    }
+
+    /// The tensors of the tiny checkpoint in floating point, and the layers it quantizes.
+    private static func dequantizedWeights() throws
+        -> (weights: [String: MLXArray], quantizedLayers: [String])
+    {
+        let raw = try rawCheckpoint()
+        var weights = raw.weights
+        let scales = ".scales"
+        let layers = weights.keys.filter { $0.hasSuffix(scales) }.map {
+            String($0.dropLast(scales.count))
+        }
+        for layer in layers {
+            let stored = try #require(raw.perLayerQuantization?.quantization(layer: layer))
+            let packed = try #require(weights["\(layer).weight"])
+            let packedScales = try #require(raw.weights["\(layer)\(scales)"])
+            weights["\(layer)\(scales)"] = nil
+            weights["\(layer).weight"] = dequantized(
+                packed, scales: packedScales,
+                biases: weights.removeValue(forKey: "\(layer).biases"),
+                groupSize: stored.groupSize, bits: stored.bits)
+        }
+        return (weights, layers)
     }
 
     /// `weights` with the gate and up projections of the experts fused under the HF name,

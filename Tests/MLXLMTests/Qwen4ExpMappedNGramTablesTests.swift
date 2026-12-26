@@ -94,6 +94,39 @@ struct Qwen4ExpMappedNGramTablesTests {
         }
     }
 
+    @Test("quantized tables without a quantization in the config do not load")
+    func refusesQuantizedTablesWithoutSettings() async throws {
+        let model = try Qwen4ExpTinyFixture.model()
+        let directory = try Qwen4ExpTinyFixture.directory()
+
+        let error = await #expect(throws: Qwen4ExpCheckpointError.self) {
+            try await loadWeights(modelDirectory: directory, model: model)
+        }
+
+        guard case .ngramQuantizationMissing(let layer) = error else {
+            Issue.record("unexpected error \(String(describing: error))")
+            return
+        }
+        #expect(layer.hasSuffix(".ngram_embedding.0"))
+    }
+
+    @Test("a converted model keeps its n-gram tables")
+    func aConversionSavesTheTables() async throws {
+        try await Qwen4ExpTinyFixture.withCheckpoint(.floatingPoint) { directory in
+            let output = directory.deletingLastPathComponent()
+                .appending(component: "qwen4-converted-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: output) }
+            _ = try await convert(
+                modelDirectory: directory, model: Qwen4ExpTinyFixture.model(), to: output,
+                bits: 4, groupSize: 32)
+
+            let converted = try await Qwen4ExpTinyFixture.loadModel(from: output)
+
+            #expect(converted.mappedRowTables.count == converted.ngramHashers.count)
+            #expect(try Self.embedding(of: converted).mappedTables?.quantization?.bits == 4)
+        }
+    }
+
     @Test("per-head tables with too few rows do not load")
     func refusesShortHeadTables() throws {
         let hasher = try #require(try Qwen4ExpTinyFixture.model().ngramHashers.first)

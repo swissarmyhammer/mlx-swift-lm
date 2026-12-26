@@ -69,6 +69,10 @@ public enum Qwen4ExpCheckpointError: Error, Equatable, LocalizedError {
     /// or a row shard before the last is shorter or longer than the first.
     case ngramRowsMissing(key: String)
 
+    /// The n-gram tables of a layer are stored quantized, but the config states no quantization
+    /// for them, so their packed rows cannot be read.
+    case ngramQuantizationMissing(layer: String)
+
     /// A linear layer that a merge concatenates lacks a part (weight, scales or biases) that
     /// the other layers of the merge have, so the merge would leave tensors unmerged.
     case linearPartMissing(key: String)
@@ -95,6 +99,9 @@ public enum Qwen4ExpCheckpointError: Error, Equatable, LocalizedError {
         case .ngramRowsMissing(let key):
             "\(key): the n-gram tables of this layer do not hold the rows that "
                 + "ngram_vocab_size_base states"
+        case .ngramQuantizationMissing(let layer):
+            "\(layer): the n-gram table is quantized, but the config states no quantization for "
+                + "it"
         case .linearPartMissing(let key):
             "\(key): missing, but the other layers of its merge have this part"
         case .ngramWeightScaleNotOne(let key, let value):

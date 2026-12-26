@@ -76,7 +76,7 @@ func fileBackedArrays(in module: Module) -> [MLXArray] {
 /// The bytes of the pages of `arrays` that are paged in. Each buffer counts once.
 func pagedBytes(of arrays: [MLXArray]) -> Int {
     #if canImport(Darwin)
-    let page = Int(getpagesize())
+    let page = FilePages.size
     var counted = Set<UInt>()
     var pages = 0
     for array in arrays {
@@ -130,27 +130,11 @@ func fileBackedArray(
 func fileBackedArray(
     like template: MLXArray, mapping descriptor: Int32, offset: Int64
 ) throws -> MLXArray {
-    let page = Int(getpagesize())
-    let leading = Int(offset % Int64(page))
-    let length = try mappingLength(of: template, leading: leading)
-    guard
-        let pointer = mmap(
-            nil, length, PROT_READ | PROT_WRITE, MAP_PRIVATE, descriptor, offset - Int64(leading)),
-        pointer != MAP_FAILED
-    else { throw POSIXError.lastError }
-    // Sparse lookups do not need read-ahead for neighboring rows.
-    _ = madvise(pointer, length, MADV_RANDOM)
-    let storage = MLXArray(
-        rawPointer: pointer, [length / page, page / template.itemSize], dtype: template.dtype
-    ) {
-        munmap(pointer, length)
-    }
-    guard
-        storage.asData(access: .noCopy).data.withUnsafeBytes({ $0.baseAddress })
-            == UnsafeRawPointer(pointer)
-    else { throw POSIXError(.ENOTSUP) }
+    let pages = try mappingPages(of: template, at: Int(offset))
+    let storage = try FilePages.array(
+        owning: pages.map(descriptor), length: pages.length, dtype: template.dtype)
     let array = asStrided(
-        storage, template.shape, offset: leading / template.itemSize, stream: .cpu)
+        storage, template.shape, offset: pages.leading / template.itemSize, stream: .cpu)
     eval(array)
     return array
 }
@@ -158,23 +142,19 @@ func fileBackedArray(
 // Bytes per read or write. Smaller chunks made cold loads measurably slower.
 private let chunkSize = 32 * 1024 * 1024
 
-/// The page-rounded length of a mapping that holds `template` after `leading` bytes.
-private func mappingLength(of template: MLXArray, leading: Int) throws -> Int {
-    guard template.nbytes > 0 else { throw POSIXError(.EINVAL) }
-    let page = Int(getpagesize())
-    let (extent, overflow) = template.nbytes.addingReportingOverflow(leading + page - 1)
-    let length = extent / page * page
-    guard !overflow, length / template.itemSize <= Int32.max,
-        length <= GPU.deviceInfo().maxBufferSize
-    else { throw POSIXError(.EOVERFLOW) }
-    return length
+/// The pages of a file that hold the bytes of `template` at `offset`, checked to fit an array.
+private func mappingPages(of template: MLXArray, at offset: Int) throws -> FilePages {
+    let pages = try FilePages(offset: offset, byteCount: template.nbytes)
+    guard pages.length / template.itemSize <= Int32.max else { throw POSIXError(.EOVERFLOW) }
+    try FilePages.checkBufferLength(pages.length)
+    return pages
 }
 
 /// An array shaped like `template` in an unlinked temporary file that `fill` writes.
 private func temporaryFileArray(
     like template: MLXArray, directory: URL, fill: (Int32) throws -> Void
 ) throws -> MLXArray {
-    let length = try mappingLength(of: template, leading: 0)
+    let length = try mappingPages(of: template, at: 0).length
     var path = Array(directory.appendingPathComponent("mlx-embedding-XXXXXX").path.utf8CString)
     let descriptor = mkstemp(&path)
     guard descriptor >= 0 else { throw POSIXError.lastError }
@@ -193,7 +173,7 @@ private func copyFileBytes(
 ) throws {
     // Page alignment lets the writes bypass the file cache.
     let buffer = UnsafeMutableRawPointer.allocate(
-        byteCount: min(chunkSize, count), alignment: Int(getpagesize()))
+        byteCount: min(chunkSize, count), alignment: FilePages.size)
     defer { buffer.deallocate() }
     var copied = 0
     while copied < count {
@@ -216,13 +196,6 @@ private func transfer(_ count: Int, _ step: (Int) -> Int) throws {
         if result < 0 && errno == EINTR { continue }
         guard result > 0 else { throw result < 0 ? POSIXError.lastError : POSIXError(.EIO) }
         done += result
-    }
-}
-
-extension POSIXError {
-    /// The error for the current `errno`.
-    fileprivate static var lastError: POSIXError {
-        POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
     }
 }
 

@@ -260,7 +260,10 @@ public func convert(
         modelDirectory: modelDirectory,
         model: model,
         perLayerQuantization: perLayerQuantization,
-        componentLoading: .immediate)
+        componentLoading: .immediate,
+        // A table that the model reads from the mapped checkpoint is not among the parameters
+        // that this saves.
+        embeddingStorage: .resident)
 
     progressHandler(.init(stage: .quantizing))
     let quantizationResult = quantizeForModelConversion(

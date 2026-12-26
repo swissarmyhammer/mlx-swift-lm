@@ -51,19 +51,21 @@ extension ModelLoadingSuite {
 
         @Test("Memory, prefill and decode of the 4-bit checkpoint, on text it has not seen")
         func unseenText4Bit() async throws {
-            try await Self.measure(Qwen4Workload.checkpoint)
+            try await Self.measure { try await loadLLMContext(Qwen4Workload.checkpoint) }
         }
 
+        /// The MTP head of the checkpoint loads too, and does not draft.
         @Test("Memory, prefill and decode of the 8-bit checkpoint, on text it has not seen")
         func unseenText8Bit() async throws {
-            try await Self.measure(Qwen4MoEMTPCheckpoint.affine8.configuration)
+            try await Self.measure { try await Qwen4MoEMTPCheckpoint.affine8.load().target }
         }
 
-        /// Loads `checkpoint` and prints its memory, and the speed and the tokens of each prompt.
-        private static func measure(_ checkpoint: ModelConfiguration) async throws {
+        /// Prints the memory of the model that `load` gives, and the speed and the tokens of each
+        /// prompt.
+        private static func measure(_ load: () async throws -> ModelContext) async throws {
             let clock = ContinuousClock()
             let start = clock.now
-            let context = try await loadLLMContext(checkpoint)
+            let context = try await load()
             print("\(Self.label): load \(clock.now - start)")
             try Self.report("after the load", context.model)
 

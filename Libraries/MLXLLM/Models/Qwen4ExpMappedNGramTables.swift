@@ -102,11 +102,13 @@ extension Qwen4ExpModel: MappedRowTablesProviding {
         }
         for stored in storedTables {
             let isQuantized = stored.parts.contains { $0.name == "scales" }
-            let tables = try Qwen4ExpMappedNGramTables(
-                stored,
-                quantization: isQuantized
-                    ? checkpoint.perLayerQuantization?.quantization(layer: "\(stored.prefix)0")
-                    : nil)
+            let table = "\(stored.prefix)0"
+            let quantization =
+                isQuantized ? checkpoint.perLayerQuantization?.quantization(layer: table) : nil
+            guard isQuantized == (quantization != nil) else {
+                throw Qwen4ExpCheckpointError.ngramQuantizationMissing(layer: table)
+            }
+            let tables = try Qwen4ExpMappedNGramTables(stored, quantization: quantization)
             try model.layers[stored.layer].ple?.update(
                 modules: ModuleChildren(values: [
                     "ple_embedding": .value(

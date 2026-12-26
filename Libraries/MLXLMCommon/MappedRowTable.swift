@@ -59,22 +59,12 @@ public enum MappedRowTableError: Error, Equatable, LocalizedError {
     /// A tensor reaches past the end of its file.
     case truncatedFile(URL)
 
-    /// The table is larger than the largest buffer of the GPU.
-    case tooLarge(bytes: Int)
-
-    /// The system did not open or map a checkpoint file.
-    case unmappable(errno: Int32)
-
     public var errorDescription: String? {
         switch self {
         case .mismatchedShards:
             "The parts of a mapped table are not split into the same row shards of one row type."
         case .truncatedFile(let url):
             "\(url.path) ends before a tensor that its header names."
-        case .tooLarge(let bytes):
-            "A mapped table of \(bytes) bytes is larger than the largest buffer of the GPU."
-        case .unmappable(let code):
-            "A checkpoint file cannot be mapped: \(String(cString: strerror(code)))."
         }
     }
 }
@@ -134,7 +124,8 @@ public final class MappedRowTable {
     /// - Parameter parts: For each part, its shards in row order. Shard `k` has the
     ///   same number of rows in every part, and the shards of a part have rows of one width and
     ///   type.
-    /// - Throws: ``MappedRowTableError``.
+    /// - Throws: ``MappedRowTableError``, or a `POSIXError` for a file the system does not open or
+    ///   map, or a table larger than the largest buffer of the GPU.
     public init(parts: [[CheckpointTensorLocation]]) throws {
         guard let first = parts.first, !first.isEmpty,
             first.allSatisfy({ $0.shape.count == 2 && $0.shape[0] > 0 }),
@@ -176,7 +167,7 @@ public final class MappedRowTable {
     ///   elements of the row.
     public func callAsFunction(shards: MLXArray, rows: MLXArray) -> [MLXArray] {
         Device.withDefaultDevice(.cpu) {
-            let pageSize = MLXArray(Int64(MappedPages.size))
+            let pageSize = MLXArray(Int64(FilePages.size))
             return parts.map { part in
                 let address = part.shardAddresses[shards] + rows * MLXArray(Int64(part.rowBytes))
                 let page = floorDivide(address, pageSize)
@@ -209,44 +200,37 @@ public final class MappedRowTable {
     }
 
     #if canImport(Darwin)
+    /// The bytes one read-ahead request asks for.
+    private static let readAheadBytes = 32 << 20
+
     /// Asks the system to read `range` of `file`, in requests that it fills with long reads. The
     /// faults of ``touchPages(of:in:)`` alone would read page by page.
     private static func readAhead(_ range: FileRange, of file: FileHandle) {
         let end = range.offset + range.byteCount
-        for start in stride(from: range.offset, to: end, by: MappedPages.readAheadBytes) {
+        for start in stride(from: range.offset, to: end, by: readAheadBytes) {
             var advice = radvisory(
                 ra_offset: off_t(start),
-                ra_count: Int32(min(MappedPages.readAheadBytes, end - start)))
+                ra_count: Int32(min(readAheadBytes, end - start)))
             _ = fcntl(file.fileDescriptor, F_RDADVISE, &advice)
         }
     }
 
     /// Reads the first word of each page of `range`, which maps the page.
     private static func touchPages(of range: FileRange, in region: UnsafeRawBufferPointer) {
-        let first = range.address / MappedPages.size * MappedPages.size
-        let length = MappedPages.roundedUp(range.address + range.byteCount) - first
-        let words = UnsafeRawBufferPointer(rebasing: region[first ..< first + length])
-            .bindMemory(to: Float.self)
+        guard let pages = try? FilePages(offset: range.address, byteCount: range.byteCount) else {
+            return
+        }
+        let words = UnsafeRawBufferPointer(
+            rebasing: region[pages.offset ..< pages.offset + pages.length]
+        ).bindMemory(to: Float.self)
         guard let start = words.baseAddress else { return }
         // Nothing uses the sum. The compiler would remove a loop of its own, but not the call.
         var sum: Float = 0
         vDSP_sve(
-            start, MappedPages.size / MemoryLayout<Float>.stride, &sum,
-            vDSP_Length(length / MappedPages.size))
+            start, FilePages.size / MemoryLayout<Float>.stride, &sum,
+            vDSP_Length(pages.length / FilePages.size))
     }
     #endif
-}
-
-/// The pages of a mapping.
-private enum MappedPages {
-    /// The bytes of a page.
-    static let size = Int(getpagesize())
-
-    /// The bytes one read-ahead request asks for.
-    static let readAheadBytes = 32 << 20
-
-    /// `bytes` rounded up to whole pages.
-    static func roundedUp(_ bytes: Int) -> Int { (bytes + size - 1) / size * size }
 }
 
 /// One address range that maps checkpoint tensors one after the other, each from the start of
@@ -261,71 +245,40 @@ private struct Mapping {
     /// - Parameter tensors: The tensors to map.
     init(_ tensors: [CheckpointTensorLocation]) throws {
         #if canImport(Darwin)
-        let page = MappedPages.size
-        var addresses: [Int] = []
-        var length = 0
-        for tensor in tensors {
-            addresses.append(length + tensor.byteOffset % page)
-            length = MappedPages.roundedUp(addresses[addresses.count - 1] + tensor.byteCount)
+        let pages = try tensors.map {
+            try FilePages(offset: $0.byteOffset, byteCount: $0.byteCount)
         }
         // A run may start at the last byte of a page and end in the next one, so the range ends
         // with a page that no tensor uses.
-        length += page
-        guard length <= GPU.deviceInfo().maxBufferSize else {
-            throw MappedRowTableError.tooLarge(bytes: length)
-        }
-        guard
-            let base = mmap(
-                nil, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0),
-            base != MAP_FAILED
-        else { throw MappedRowTableError.unmappable(errno: errno) }
+        let length = pages.reduce(FilePages.size) { $0 + $1.length }
+        try FilePages.checkBufferLength(length)
+        let base = try FilePages.reserve(length)
+        var addresses: [Int] = []
         do {
-            try Self.map(tensors, at: addresses.map { base + $0 / page * page })
+            var files: [URL: (handle: FileHandle, byteCount: UInt64)] = [:]
+            var start = 0
+            for (tensor, pages) in zip(tensors, pages) {
+                if files[tensor.url] == nil {
+                    let handle = try FileHandle(forReadingFrom: tensor.url)
+                    files[tensor.url] = (handle, try handle.seekToEnd())
+                }
+                guard let file = files[tensor.url],
+                    tensor.byteOffset + tensor.byteCount <= file.byteCount
+                else { throw MappedRowTableError.truncatedFile(tensor.url) }
+                try pages.map(file.handle.fileDescriptor, at: base + start)
+                addresses.append(start + pages.leading)
+                start += pages.length
+            }
         } catch {
             munmap(base, length)
             throw error
         }
-        region = MLXArray(rawPointer: base, [length / page, page], dtype: .uint8) {
-            munmap(base, length)
-        }
-        // MLX copies memory that Metal does not take as a buffer.
-        guard
-            region.asData(access: .noCopy).data.withUnsafeBytes({ $0.baseAddress })
-                == UnsafeRawPointer(base)
-        else { throw MappedRowTableError.unmappable(errno: ENOTSUP) }
+        region = try FilePages.array(owning: base, length: length, dtype: .uint8)
         self.addresses = addresses
         #else
-        throw MappedRowTableError.unmappable(errno: ENOTSUP)
+        throw POSIXError(.ENOTSUP)
         #endif
     }
-
-    #if canImport(Darwin)
-    /// Maps the pages of each tensor over the reserved range.
-    private static func map(
-        _ tensors: [CheckpointTensorLocation], at pointers: [UnsafeMutableRawPointer]
-    ) throws {
-        var files: [URL: (handle: FileHandle, byteCount: UInt64)] = [:]
-        defer { files.values.forEach { try? $0.handle.close() } }
-        for (tensor, pointer) in zip(tensors, pointers) {
-            if files[tensor.url] == nil {
-                let handle = try FileHandle(forReadingFrom: tensor.url)
-                files[tensor.url] = (handle, try handle.seekToEnd())
-            }
-            guard let file = files[tensor.url],
-                tensor.byteOffset + tensor.byteCount <= file.byteCount
-            else { throw MappedRowTableError.truncatedFile(tensor.url) }
-            let leading = tensor.byteOffset % MappedPages.size
-            let length = MappedPages.roundedUp(leading + tensor.byteCount)
-            guard
-                mmap(
-                    pointer, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED,
-                    file.handle.fileDescriptor, off_t(tensor.byteOffset - leading)) != MAP_FAILED
-            else { throw MappedRowTableError.unmappable(errno: errno) }
-            // A lookup reads single rows, so the pages beside a row are no use to it.
-            _ = madvise(pointer, length, MADV_RANDOM)
-        }
-    }
-    #endif
 
     /// Every run of `count` bytes of the range, by page and byte in the page.
     func runs(of count: Int) -> MLXArray {
