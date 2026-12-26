@@ -28,7 +28,7 @@ let qwen4MoEFourBit = ModelConfiguration(
     id: "mlx-community/Qwen4-35B-A3B-4bit", revision: qwen4MoEFourBitRevision)
 
 /// The revision of `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` the tests pin.
-private let qwen4MoEOQ4eMTPRevision = "1818a053e7a73515b84be7661dd628c4db7e375f"
+private let qwen4MoEOQ4eMTPRevision = "b2ba2a33a33b9885ec2795ad418bcf54735499d1"
 
 /// `mlx-community/Qwen4-35B-A3B-oQ4e-mtp`, pinned, with the tokenizer of the 4-bit checkpoint.
 private let qwen4MoEOQ4eMTP = ModelConfiguration(
@@ -82,6 +82,9 @@ struct Qwen4MoEMTPCheckpoint: Sendable, CustomTestStringConvertible {
 
     var testDescription: String { label }
 
+    static let oQ4e = Qwen4MoEMTPCheckpoint(
+        configuration: qwen4MoEOQ4eMTP, revision: qwen4MoEOQ4eMTPRevision, label: "oQ4e")
+
     static let affine8 = Qwen4MoEMTPCheckpoint(
         configuration: qwen4MoEAffine8MTP, revision: qwen4MoEAffine8MTPRevision,
         label: "affine8")
@@ -114,8 +117,7 @@ private let qwen4MoEMTPCheckpoints = [
         // Fibonacci prompt plain decode writes 264 where the cold forward and MTP write 449,
         // at 26.625 against 25.75.
         nearTieLogitGap: 1.0),
-    Qwen4MoEMTPCheckpoint(
-        configuration: qwen4MoEOQ4eMTP, revision: qwen4MoEOQ4eMTPRevision, label: "oQ4e"),
+    .oQ4e,
     Qwen4MoEMTPCheckpoint(
         configuration: qwen4MoEOQ8eMTP, revision: qwen4MoEOQ8eMTPRevision, label: "oQ8e"),
     .affine8,

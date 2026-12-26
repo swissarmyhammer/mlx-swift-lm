@@ -137,11 +137,14 @@ extension ModelLoadingSuite {
             Self.expectKernels(in: model.layers, mixer: model.hyperConnectionMixer)
         }
 
+        /// The router of the 8-bit checkpoint is packed, that of oQ4e is dense beside experts and a
+        /// shared expert of other bits.
         @Test(
-            "Every decoder layer of the 8-bit checkpoint (packed router) and its drafter runs in the kernels"
-        )
-        func everyLayerOfTheDrafterRunsInTheKernels() async throws {
-            let (target, drafter) = try await Qwen4MoEMTPCheckpoint.affine8.load()
+            "Every decoder layer of a checkpoint and of its drafter runs in the kernels",
+            arguments: [Qwen4MoEMTPCheckpoint.oQ4e, .affine8])
+        func everyLayerOfTheDrafterRunsInTheKernels(checkpoint: Qwen4MoEMTPCheckpoint) async throws
+        {
+            let (target, drafter) = try await checkpoint.load()
             let model = try #require(target.model as? Qwen4ExpModel).model
             let head = try #require(drafter.model as? Qwen4ExpMTPDraftModel).mtp
             Self.expectKernels(in: model.layers, mixer: model.hyperConnectionMixer)
@@ -173,10 +176,19 @@ extension ModelLoadingSuite {
             "The compiled decode and verify are as near the float32 forward pass as the operations",
             arguments: [Qwen4Workload.checkpoint, Qwen4MoEMTPCheckpoint.affine8.configuration])
         func compiledDecodeIsAccurate(checkpoint: ModelConfiguration) async throws {
-            let (texts, decodes) = try await Self.decodes(checkpoint)
+            try await Self.expectAccurateDecode(of: checkpoint)
+        }
+
+        @Test("The compiled decode and verify of oQ4e are as near the float32 forward pass")
+        func oQ4eDecodeIsAccurate() async throws {
+            try await Self.expectAccurateDecode(of: Qwen4MoEMTPCheckpoint.oQ4e.configuration)
+        }
+
+        private static func expectAccurateDecode(of checkpoint: ModelConfiguration) async throws {
+            let (texts, decodes) = try await decodes(checkpoint)
             // Two copies of the 8-bit checkpoint do not fit.
             await TestModelManager.shared.unload()
-            let references = try await Self.referenceLogits(of: texts, checkpoint)
+            let references = try await referenceLogits(of: texts, checkpoint)
 
             var agreements = [Path: [LogitAgreement]]()
             for (index, text) in texts.enumerated() {
@@ -198,7 +210,7 @@ extension ModelLoadingSuite {
                         + "\(ratio)")
                 return ratio
             }
-            for measure in Self.measures {
+            for measure in measures {
                 #expect(try ratio(measure, of: .compiled, over: .operations) < measure.limit)
                 #expect(try ratio(measure, of: .verify, over: .operations) < measure.limit)
                 #expect(

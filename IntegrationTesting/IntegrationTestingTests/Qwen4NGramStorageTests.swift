@@ -1,9 +1,9 @@
 // Copyright © 2026 Apple Inc.
 //
-// What the n-gram tables of Qwen4-35B-A3B (4-bit and 8-bit) cost in memory and in speed. The model reads them row
-// by row from the mapped checkpoint; a row that nothing has read yet is a page fault, so the
-// prefill here is of text the process has not seen. Build for Release and run the suite by
-// itself, as `Qwen4EngineComparisonTests` says.
+// What the n-gram tables of the oQ4e checkpoint of Qwen4-35B-A3B cost in memory and in speed. The
+// model reads them row by row from the mapped checkpoint; a row that nothing has read yet is a
+// page fault, so the prefill here is of text the process has not seen. Build for Release and run
+// the suite by itself, as `Qwen4EngineComparisonTests` says.
 //
 // Each line starts with `QWEN4 STORAGE:`.
 
@@ -49,23 +49,13 @@ extension ModelLoadingSuite {
                     + "\(gibibytes(memory.paged)) GiB")
         }
 
-        @Test("Memory, prefill and decode of the 4-bit checkpoint, on text it has not seen")
-        func unseenText4Bit() async throws {
-            try await Self.measure { try await loadLLMContext(Qwen4Workload.checkpoint) }
-        }
-
-        /// The MTP head of the checkpoint loads too, and does not draft.
-        @Test("Memory, prefill and decode of the 8-bit checkpoint, on text it has not seen")
-        func unseenText8Bit() async throws {
-            try await Self.measure { try await Qwen4MoEMTPCheckpoint.affine8.load().target }
-        }
-
-        /// Prints the memory of the model that `load` gives, and the speed and the tokens of each
-        /// prompt.
-        private static func measure(_ load: () async throws -> ModelContext) async throws {
+        /// Prints the memory of the model, and the speed and the tokens of each prompt. The MTP
+        /// head of the checkpoint loads too, and does not draft.
+        @Test("Memory, prefill and decode of the oQ4e checkpoint, on text it has not seen")
+        func unseenTextOQ4e() async throws {
             let clock = ContinuousClock()
             let start = clock.now
-            let context = try await load()
+            let context = try await Qwen4MoEMTPCheckpoint.oQ4e.load().target
             print("\(Self.label): load \(clock.now - start)")
             try Self.report("after the load", context.model)
 

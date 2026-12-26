@@ -38,15 +38,31 @@ extension ModelLoadingSuite {
             }
         }
 
-        /// The checkpoint with its own MTP head. The inferrax example does not read it.
+        /// The block sizes of the MTP runs, and `nil` for the plain decode.
+        private static let blockSizes = [nil, 2, 3, 4]
+
         @Test(
             "Greedy decode speed of the 8-bit checkpoint, plain and with the drafts of its MTP head",
-            arguments: Qwen4Workload.all, [nil, 2, 3, 4])
+            arguments: Qwen4Workload.all, blockSizes)
         func eightBitDecode(workload: Qwen4Workload, blockSize: Int?) async throws {
-            let (target, drafter) = try await Qwen4MoEMTPCheckpoint.affine8.load()
+            try await Self.measure(.affine8, workload, blockSize: blockSize)
+        }
+
+        @Test(
+            "Greedy decode speed of the oQ4e checkpoint, plain and with the drafts of its MTP head",
+            arguments: Qwen4Workload.all, blockSizes)
+        func oQ4eDecode(workload: Qwen4Workload, blockSize: Int?) async throws {
+            try await Self.measure(.oQ4e, workload, blockSize: blockSize)
+        }
+
+        /// Times `checkpoint` with its own MTP head. The inferrax example does not read it.
+        private static func measure(
+            _ checkpoint: Qwen4MoEMTPCheckpoint, _ workload: Qwen4Workload, blockSize: Int?
+        ) async throws {
+            let (target, drafter) = try await checkpoint.load()
             let path = blockSize.map { "MTP block \($0)" } ?? "plain"
-            try await Self.bench.measureGeneration(
-                "8-bit \(path) \(workload.name)",
+            try await bench.measureGeneration(
+                "\(checkpoint.label) \(path) \(workload.name)",
                 prompt: workload.promptTokens(target.tokenizer), drafts: blockSize != nil
             ) { input, parameters in
                 guard let blockSize else {
