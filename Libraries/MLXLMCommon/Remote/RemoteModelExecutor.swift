@@ -647,7 +647,7 @@ struct CheckpointFields: Decodable {
     /// - Parameter modelDirectory: The checkpoint directory.
     /// - Throws: The error of the read or of the decode.
     init(modelDirectory: URL) throws {
-        let data = try Data(contentsOf: modelDirectory.appending(component: "config.json"))
+        let data = try checkpointConfiguration(in: modelDirectory)
         self = try JSONDecoder.json5().decode(Self.self, from: data)
     }
 

@@ -473,7 +473,7 @@ public final class VLMModelFactory: GenericModelFactory {
         let configurationURL = modelDirectory.appending(component: "config.json")
         let configData: Data
         do {
-            configData = try Data(contentsOf: configurationURL)
+            configData = try checkpointConfiguration(in: modelDirectory)
         } catch {
             throw ModelFactoryError.configurationFileError(
                 configurationURL.lastPathComponent, configuration.name, error)

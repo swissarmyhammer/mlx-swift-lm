@@ -31,6 +31,9 @@ public enum SafetensorsHeaderError: Error, Equatable, Sendable {
 /// Reading the header reads no tensor data. The MLX safetensors load is lazy and reads the bytes
 /// of a tensor only when its array is evaluated, thus a caller reads the header to plan the load
 /// or to check that the file is whole before any array is made.
+///
+/// The header of a weights file that also describes its model, such as Neutrino-2's, reads the same
+/// way: its tensors, and in ``configuration`` what it says of the model.
 public struct SafetensorsHeader: Equatable, Sendable {
 
     /// One tensor of the file.
@@ -81,9 +84,27 @@ public struct SafetensorsHeader: Equatable, Sendable {
     /// The number of bytes of the JSON header.
     public let headerByteCount: Int
 
+    /// What the file says of itself beside its tensors, or `nil` for a safetensors file.
+    let selfDescription: SelfDescribingWeights?
+
+    /// The configuration of the model, a JSON object that completes `config.json`, or `nil` for a
+    /// file that does not carry it.
+    public var configuration: Data? { selfDescription?.configuration }
+
+    /// The number of bytes before the JSON header.
+    private var prefixByteCount: Int {
+        Self.lengthPrefixByteCount
+            + (selfDescription == nil ? 0 : SelfDescribingWeights.magic.count)
+    }
+
     /// The number of bytes of the whole file: the length prefix, the header and the data.
     public var fileByteCount: Int {
-        Self.lengthPrefixByteCount + headerByteCount + Int(dataByteCount)
+        prefixByteCount + headerByteCount + Int(dataByteCount)
+    }
+
+    public static func == (a: Self, b: Self) -> Bool {
+        a.tensors == b.tensors && a.headerByteCount == b.headerByteCount
+            && a.configuration == b.configuration
     }
 
     /// The number of data bytes the header names: the largest end of a tensor range, or zero
@@ -92,7 +113,7 @@ public struct SafetensorsHeader: Equatable, Sendable {
         tensors.map(\.dataOffsets.upperBound).max() ?? 0
     }
 
-    /// Parses the JSON header of a safetensors file.
+    /// Parses the JSON header of a safetensors file, or of a weights file that describes its model.
     ///
     /// - Parameter json: The header bytes, without the length prefix.
     /// - Throws: The error of the JSON parser for bytes that are not JSON,
@@ -104,6 +125,13 @@ public struct SafetensorsHeader: Equatable, Sendable {
             throw SafetensorsHeaderError.headerNotAnObject
         }
         headerByteCount = json.count
+        if SelfDescribingWeights.describes(entries) {
+            let selfDescription = try SelfDescribingWeights(json: json)
+            self.selfDescription = selfDescription
+            tensors = selfDescription.tensors
+            return
+        }
+        selfDescription = nil
         tensors = try entries.filter { $0.key != Self.metadataKey }
             .map { name, entry in try Self.tensor(named: name, entry: entry) }
             .sorted { $0.dataOffsets.lowerBound < $1.dataOffsets.lowerBound }
@@ -132,12 +160,17 @@ public struct SafetensorsHeader: Equatable, Sendable {
     /// Reads the length prefix at the current position of `handle`: the length of the JSON
     /// header that follows it.
     ///
+    /// The magic of a file that describes its model comes before the length, and is skipped.
+    ///
     /// - Parameter handle: A handle at the start of a safetensors file.
     /// - Returns: The header length in bytes.
     /// - Throws: ``SafetensorsHeaderError/lengthPrefixMissing(byteCount:)`` when the file ends
     ///   before the prefix does, or the error of the file handle.
     public static func readLength(from handle: FileHandle) throws -> UInt64 {
-        let prefix = try handle.read(upToCount: lengthPrefixByteCount) ?? Data()
+        var prefix = try handle.read(upToCount: lengthPrefixByteCount) ?? Data()
+        if prefix == SelfDescribingWeights.magic {
+            prefix = try handle.read(upToCount: lengthPrefixByteCount) ?? Data()
+        }
         guard prefix.count == lengthPrefixByteCount else {
             throw SafetensorsHeaderError.lengthPrefixMissing(byteCount: prefix.count)
         }

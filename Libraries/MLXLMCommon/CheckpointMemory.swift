@@ -91,11 +91,14 @@ public struct CheckpointManifest: Sendable {
     /// The header of each safetensors file, by its path in the checkpoint.
     public let headers: [String: SafetensorsHeader]
 
+    /// A header that describes its model completes `configuration`.
     public init(
         location: URL, configuration: Data, index: Data?, headers: [String: SafetensorsHeader]
     ) {
         self.location = location
-        self.configuration = configuration
+        self.configuration =
+            headers.values.lazy.compactMap(\.selfDescription).first
+            .flatMap { try? $0.completed(configuration) } ?? configuration
         self.index = index
         self.headers = headers
     }

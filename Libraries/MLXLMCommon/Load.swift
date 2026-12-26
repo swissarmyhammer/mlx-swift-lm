@@ -183,11 +183,17 @@ func loadModelCheckpoint(
 /// Only tensors whose names pass `isRead` are read. With ``WeightEvaluation/atLoad`` each work
 /// item evaluates its tensors; with ``WeightEvaluation/deferred`` they stay lazy. Tensors that
 /// pass `leavesUnread` are returned unevaluated, so they are read only if they are used.
+///
+/// The tensors of a file that describes itself (``SelfDescribingWeights``) are mapped, not read.
 func loadModelCheckpoint(
     urls: [URL], evaluation: WeightEvaluation = .atLoad,
     leavesUnread: @escaping @Sendable (String, MLXArray) -> Bool = { _, _ in false },
     isRead: @escaping @Sendable (String) -> Bool
 ) throws -> ModelCheckpoint {
+    let mapped = try urls.filter(SelfDescribingWeights.isFile).map {
+        try SelfDescribingWeights.mappedTensors(of: $0, isRead: isRead)
+    }
+    let urls = mapped.isEmpty ? urls : urls.filter { !SelfDescribingWeights.isFile($0) }
     struct WorkItem {
         let file: Int
         let url: URL
@@ -270,7 +276,9 @@ func loadModelCheckpoint(
             state.record(error: error)
         }
     }
-    return try state.result()
+    var checkpoint = try state.result()
+    mapped.forEach { checkpoint.weights.merge($0) { _, mapped in mapped } }
+    return checkpoint
 }
 
 // MARK: - Weight file selection
@@ -462,8 +470,10 @@ struct WeightFileListing {
             modelDirectory.appendingPathComponent(name).path
         }
         location = modelDirectory
-        topLevel = contents.filter { $0.pathExtension == "safetensors" }
-            .map(\.lastPathComponent).sorted()
+        topLevel = contents.filter {
+            $0.pathExtension == "safetensors" || SelfDescribingWeights.isFile($0)
+        }
+        .map(\.lastPathComponent).sorted()
         contains = { FileManager.default.fileExists(atPath: path($0)) }
         index = {
             guard FileManager.default.fileExists(atPath: path(Self.indexName)) else { return nil }

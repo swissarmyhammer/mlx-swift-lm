@@ -36,10 +36,18 @@ struct FilePages {
 
 /// A range of addresses over pages of files. Its last reference unmaps it.
 ///
-/// The mapping is private, and expects reads of single rows: the system reads no pages ahead.
+/// The mapping is private.
 /// The arrays that ``array(dtype:)`` returns keep the mapping. Everything else that reads the pages
 /// must hold the mapping for as long as it reads.
 final class FileMapping: @unchecked Sendable {
+    /// How the pages of a file are read.
+    enum Access {
+        /// In single rows. The pages beside a row are no use, so the system reads none ahead.
+        case rows
+        /// Whole, and soon: the system starts to read the pages at once.
+        case whole
+    }
+
     /// The bytes of the range.
     let bytes: UnsafeMutableRawBufferPointer
 
@@ -68,13 +76,18 @@ final class FileMapping: @unchecked Sendable {
     ///   - pages: The pages.
     ///   - descriptor: The open file. The mapping outlives it.
     ///   - start: The page of the range that the first of them takes.
-    func map(_ pages: FilePages, of descriptor: Int32, at start: Int) throws {
+    ///   - access: How the pages are read.
+    func map(
+        _ pages: FilePages, of descriptor: Int32, at start: Int, reading access: Access = .rows
+    ) throws {
         let target = UnsafeMutableRawBufferPointer(rebasing: bytes[start ..< start + pages.length])
         let pointer = try Self.mapped(
             target.baseAddress, pages.length, MAP_PRIVATE | MAP_FIXED, descriptor,
             off_t(pages.offset))
-        // A lookup reads single rows, so the pages beside a row are no use to it.
-        _ = madvise(pointer, pages.length, MADV_RANDOM)
+        switch access {
+        case .rows: _ = madvise(pointer, pages.length, MADV_RANDOM)
+        case .whole: _ = madvise(pointer, pages.length, MADV_WILLNEED)
+        }
     }
 
     /// The range as an array, `[pages, elements of a page]`, that keeps the mapping.

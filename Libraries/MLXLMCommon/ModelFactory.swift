@@ -5,7 +5,13 @@ import MLXNN
 
 /// File patterns required to resolve a tokenizer without downloading model weights.
 package let tokenizerDownloadPatterns = ["*.json", "*.jinja"]
-package let modelDownloadPatterns = ["*.safetensors"] + tokenizerDownloadPatterns
+
+/// File patterns of a whole model.
+///
+/// `*-mac.weights` is the file for Macs of a ``SelfDescribingWeights`` repository, which holds those
+/// for other machines beside it.
+package let modelDownloadPatterns =
+    ["*.safetensors", "*-mac.weights"] + tokenizerDownloadPatterns
 
 public enum ModelFactoryError: LocalizedError {
     case unsupportedModelType(String)
