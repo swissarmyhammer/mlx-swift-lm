@@ -36,6 +36,23 @@ private final class HeadOnlyModel: Module, BaseLanguageModel, ExclusiveWeightFil
     var exclusiveWeightFiles: [String] { ["model-mtp-00001-of-00001.safetensors"] }
 }
 
+/// A model of the head alone, which names its keys, as an MTP drafter does whose tensors share
+/// files with its target.
+private final class HeadKeysModel: Module, BaseLanguageModel, IndexedWeightKeyPrefixesProviding {
+    @ModuleInfo(key: "projector") var projector: Linear
+
+    override init() {
+        _projector.wrappedValue = Linear(weight: MLXArray.zeros([2, 2]))
+    }
+
+    var indexedWeightKeyPrefixes: [String] { ["projector."] }
+
+    /// Drops the target, as a drafter does with the names it does not know.
+    func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+        weights.filter { $0.key.hasPrefix("projector.") }
+    }
+}
+
 private final class PreparedSidecarDeclaringModel: TwoLayerModel,
     AdditionalWeightFilesProviding, LanguageModel, KVCacheDimensionProvider
 {
@@ -640,6 +657,31 @@ final class LoadWeightsTests: XCTestCase {
             try safetensorWeightURLs(in: directory, selection: .indexedKeyPrefixes(["mtp."]))
                 .map(\.lastPathComponent),
             ["model-00002-of-00003.safetensors", "model-00003-of-00003.safetensors"])
+    }
+
+    // The head shares its file with a large tensor of the target. The load of the head must not
+    // read that tensor: a drafter that read its target's shards held 13 GiB beside the target.
+    func testIndexedKeyPrefixesLoadReadsNoOtherTensorOfItsFiles() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = "model-00001-of-00001.safetensors"
+        let targetBytes = 64 << 20
+        try save(
+            arrays: [
+                "layer.weight": MLXArray.zeros([targetBytes], type: UInt8.self),
+                "projector.weight": MLXArray(converting: [1, 2, 3, 4]).reshaped(2, 2),
+            ],
+            url: directory.appendingPathComponent(file))
+        try writeIndex(["layer.weight": file, "projector.weight": file], in: directory)
+        let model = HeadKeysModel()
+        Memory.clearCache()
+        let baseline = Memory.activeMemory
+        Memory.peakMemory = 0
+
+        try await loadWeights(modelDirectory: directory, model: model)
+
+        XCTAssertLessThan(Memory.peakMemory - baseline, targetBytes / 2)
+        XCTAssertEqual(model.projector.weight.asArray(Float.self), [1, 2, 3, 4])
     }
 
     func testIndexedKeyPrefixesWithoutAnIndexUseTheConventionalNames() throws {

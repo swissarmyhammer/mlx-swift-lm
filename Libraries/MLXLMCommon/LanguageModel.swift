@@ -78,7 +78,7 @@ public protocol ExclusiveWeightFilesProviding {
 /// `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` maps its 76 `mtp.*` tensors into 3 of its 7 target
 /// shards, and `mlx-community/Qwen3.8-Flash-Next-4bit-mtp` maps its 54 into
 /// `model-mtp-00001-of-00001.safetensors` alone. A drafter that conforms opens the files that
-/// hold its keys in either layout, never every shard of the target.
+/// hold its keys in either layout, never every shard of the target, and reads no other key of them.
 ///
 /// A model that conforms loads with ``WeightFileSelection/indexedKeyPrefixes(_:)`` of these
 /// prefixes, for every caller selection but ``WeightFileSelection/skipped``. It takes precedence

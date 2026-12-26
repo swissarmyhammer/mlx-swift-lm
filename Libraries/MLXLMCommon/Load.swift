@@ -169,12 +169,14 @@ func loadWeightArrays(urls: [URL]) throws -> (
 /// With ``WeightEvaluation/deferred`` every tensor stays lazy: it reads its bytes when it
 /// evaluates. Tensors that pass `leavesUnread` are returned unevaluated in either mode.
 func loadModelCheckpoint(
-    urls: [URL], excludedNamespaces: [String] = [], evaluation: WeightEvaluation = .atLoad,
+    urls: [URL], excludedNamespaces: [String] = [], keyPrefixes: [String]? = nil,
+    evaluation: WeightEvaluation = .atLoad,
     leavesUnread: @escaping @Sendable (String, MLXArray) -> Bool = { _, _ in false }
 ) throws -> ModelCheckpoint {
     let exclusions = CheckpointNameMapping(excludedNamespaces.map { .excludePrefix($0) })
     return try loadModelCheckpoint(urls: urls, evaluation: evaluation, leavesUnread: leavesUnread) {
-        exclusions.mapName($0) != nil
+        name in
+        exclusions.mapName(name) != nil && keyPrefixes?.contains(where: name.hasPrefix) ?? true
     }
 }
 
@@ -680,7 +682,8 @@ package func weightFileBytes(of weightURLs: [URL]) -> Int {
 /// ``ModelComponentsProviding``. Its on-demand components load the first time an input
 /// needs them, unless `componentLoading` is ``ComponentLoading/immediate``. Tensors of components
 /// that do not load now and of the model's ``BaseLanguageModel/excludedCheckpointNamespaces`` are
-/// not read.
+/// not read, nor is a tensor outside the prefixes of an ``IndexedWeightKeyPrefixesProviding``
+/// model, such as a target's in the files that also hold its drafter.
 ///
 /// Supported frozen tables declared by ``InputOnlyEmbeddingsProviding`` use file-backed
 /// storage when the checkpoint is larger than the recommended GPU working set. Select
@@ -795,7 +798,10 @@ private func installWeights(
     let mappedNames = Set(mappedSpans.keys)
     do {
         var checkpoint = try loadModelCheckpoint(
-            urls: weightURLs, excludedNamespaces: excludedNamespaces, evaluation: evaluation,
+            urls: weightURLs, excludedNamespaces: excludedNamespaces,
+            keyPrefixes: (model as? any IndexedWeightKeyPrefixesProviding)?
+                .indexedWeightKeyPrefixes,
+            evaluation: evaluation,
             leavesUnread: { [isCandidate = checkpointStorage?.isCandidate] name, tensor in
                 mappedNames.contains(name) || isCandidate?(tensor) ?? false
             })
