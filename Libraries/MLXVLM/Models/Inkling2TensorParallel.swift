@@ -137,7 +137,10 @@ extension Inkling2DecoderLayer {
     ///   the first projection that does not split.
     func requireWholeShares(_ plan: Inkling2TensorParallelPlan) throws {
         try splitProjections().requireWholeShares(across: plan.groupSize)
-        let experts = mlp.experts
+        guard let experts = mlp.experts as? Inkling2Experts else {
+            throw TensorParallelShardingError.unsupported(
+                feature: "\(type(of: mlp.experts)) at mlp.experts")
+        }
         try TensorParallel.requireWholeRows(
             experts.gateUpProj.weight.dim(Inkling2TensorParallelPlan.gateUpRowAxis),
             at: "mlp.experts.gate_up_proj", across: plan.groupSize)

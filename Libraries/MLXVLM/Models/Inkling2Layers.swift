@@ -180,8 +180,9 @@ func rowwiseMatvecInput(_ x: MLXArray) -> MLXArray {
 ///   - x: the rows, `[L, 1, D]`.
 ///   - layer: the projection.
 /// - Returns: the projection of each row, `[L, 1, N]`.
-func rowwiseProjection(_ x: MLXArray, by layer: Linear) -> MLXArray {
-    guard MultiRowQuantizedMatvec.canRun(x, layer) else {
+func rowwiseProjection(_ x: MLXArray, by layer: any UnaryLayer) -> MLXArray {
+    if layer is any Inkling2RowwiseLayer { return layer(x) }
+    guard let layer = layer as? Linear, MultiRowQuantizedMatvec.canRun(x, layer) else {
         return layer(rowwiseMatvecInput(x))
     }
     return MultiRowQuantizedMatvec.quantizedMatmulRows(x, layer)

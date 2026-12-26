@@ -375,7 +375,7 @@ private final class Inkling2DraftFold: Sendable {
     /// The fold of one target.
     struct Projection {
         /// The target's vocabulary projection the fold belongs to.
-        weak var head: Linear?
+        weak var head: Module?
         /// `head @ hidden_out.weight`, `[V, rank]`.
         let weight: MLXArray
         /// `head @ hidden_out.bias`, `[V]`.
@@ -386,7 +386,7 @@ private final class Inkling2DraftFold: Sendable {
     private let projection = OSAllocatedUnfairLock<Projection?>(uncheckedState: nil)
 
     /// The fold for `head`, computed by `make` when the drafter holds none for it.
-    func projection(for head: Linear, make: () -> (MLXArray, MLXArray)) -> Projection {
+    func projection(for head: Module, make: () -> (MLXArray, MLXArray)) -> Projection {
         projection.withLockUnchecked { projection in
             if let projection, projection.head === head {
                 return projection
@@ -663,7 +663,9 @@ public final class Inkling2DraftModel: Module, ResumableMTPDrafterModel,
     }
 
     /// The fold of the target's vocabulary projection, over the unpadded vocabulary.
-    private func foldedProjection(_ head: Linear) -> Inkling2DraftFold.Projection {
+    private func foldedProjection(_ head: any Module & UnaryLayer)
+        -> Inkling2DraftFold.Projection
+    {
         fold.projection(for: head) {
             let vocabulary = configuration.text.unpaddedVocabularySize
             let projection = markovHead.hiddenProjection
@@ -672,6 +674,13 @@ public final class Inkling2DraftModel: Module, ResumableMTPDrafterModel,
             let bias =
                 projection.bias.map { $0.asType(.float32) } ?? MLXArray.zeros([weight.dim(0)])
             let dtype = projection.weight.dtype
+            guard let head = head as? Linear else {
+                // The columns of the weight and the bias as the rows of one input.
+                let columns = concatenated([weight.T, bias.expandedDimensions(axis: 0)])
+                let folded = contiguous(head(columns)[0..., ..<vocabulary].T.asType(dtype))
+                eval(folded)
+                return (folded[0..., ..<weight.dim(1)], folded[0..., weight.dim(1)])
+            }
             let chunks = stride(from: 0, to: vocabulary, by: Self.foldRowsPerChunk).map { start in
                 let rows = denseRows(
                     of: head, start ..< Swift.min(start + Self.foldRowsPerChunk, vocabulary))

@@ -20,7 +20,7 @@ private final class Inkling2MessageInput: Module {
 }
 
 private final class Inkling2TextModel: Module {
-    @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
+    @ModuleInfo(key: "embed_tokens") var embedTokens: any Module & UnaryLayer
     @ModuleInfo(key: "embed_norm") var embedNorm: RMSNorm
     @ModuleInfo var layers: [Inkling2DecoderLayer]
     @ModuleInfo(key: "final_input") var finalInput: Inkling2BlockAttentionResidual
@@ -221,7 +221,7 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider,
 {
     @ModuleInfo(key: "language_model") private var languageModel: Inkling2TextModel
     @ModuleInfo(key: "vision_tower") private var visionTower: Inkling2VisionModel?
-    @ModuleInfo(key: "lm_head") private var lmHead: Linear
+    @ModuleInfo(key: "lm_head") private var lmHead: any Module & UnaryLayer
 
     public let config: Inkling2Configuration
 
@@ -258,7 +258,9 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider,
         config.textConfiguration.layerVisits.map { languageModel.layers[$0].attention.kvHeads }
     }
     public var kvCacheStart: KVCacheStart { .deferred }
-    public var inputOnlyEmbeddings: [Embedding] { [languageModel.embedTokens] }
+    public var inputOnlyEmbeddings: [Embedding] {
+        [languageModel.embedTokens].compactMap { $0 as? Embedding }
+    }
 
     public init(_ config: Inkling2Configuration) {
         self.config = config
@@ -449,7 +451,7 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider,
     }
 
     /// The vocabulary projection before the softcap, which an MTP drafter shares.
-    var vocabularyProjection: Linear { lmHead }
+    var vocabularyProjection: any Module & UnaryLayer { lmHead }
 
     public func prepare() throws {
         for layer in languageModel.layers {
@@ -459,11 +461,18 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider,
         }
     }
 
-    /// Maps an oMLX checkpoint onto the Hugging Face layout (`Inkling2OMLXLayout`), strips the
+    /// Installs the modules of a coded checkpoint (`Inkling2CodedLayout`). Of any other, maps an
+    /// oMLX checkpoint onto the Hugging Face layout (`Inkling2OMLXLayout`), strips the
     /// `model.` scope and sets each expert layer to its checkpoint's quantization.
     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
         var checkpoint = checkpoint
         var source = checkpoint.weights
+        if Inkling2CodedLayout.isLayout(of: source) {
+            let layout = try Inkling2CodedLayout(source, text: config.textConfiguration)
+            try update(modules: .unflattened(layout.modules), verify: .none)
+            checkpoint.weights = layout.weights
+            return checkpoint
+        }
         if Inkling2OMLXLayout.holdsOMLXLayout(source) {
             source = Inkling2OMLXLayout.remap(source, text: config.textConfiguration)
             checkpoint.perLayerQuantization = checkpoint.perLayerQuantization.map {
@@ -486,7 +495,9 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider,
             let down = Inkling2ExpertFormat(
                 path: "\(path).down_proj", weights: weights, inputDims: text.intermediateSize)
             let mlp = languageModel.layers[layer].mlp
-            if mlp.experts.gateUpProj.format != gateUp || mlp.experts.downProj.format != down {
+            if (mlp.experts as? Inkling2Experts).map({
+                $0.gateUpProj.format == gateUp && $0.downProj.format == down
+            }) != true {
                 let experts = Inkling2Experts(text, gateUp: gateUp, down: down)
                 try mlp.update(
                     modules: ModuleChildren(values: ["experts": .value(experts)]), verify: .none)

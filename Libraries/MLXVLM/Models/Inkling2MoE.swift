@@ -14,10 +14,11 @@ private let routeWeightEpsilon: Float = 1e-20
 
 /// `softcap(gate) * sigmoid(gate) * softcap(up)` in float32. The gate and up columns of
 /// the fused projection alternate.
-private func softcappedSwiGLU(gateSoftcap: Float, upSoftcap: Float)
+func inkling2SoftcappedSwiGLU(_ config: Inkling2TextConfiguration)
     -> @Sendable (MLXArray, MLXArray) -> MLXArray
 {
-    compile(shapeless: true) { gate, up in
+    let (gateSoftcap, upSoftcap) = (config.gateSoftcap, config.upSoftcap)
+    return compile(shapeless: true) { gate, up in
         let dtype = gate.dtype
         let gate = gate.asType(.float32)
         let up = up.asType(.float32)
@@ -25,6 +26,11 @@ private func softcappedSwiGLU(gateSoftcap: Float, upSoftcap: Float)
         let upCapped = tanh(up / upSoftcap) * upSoftcap
         return (gateCapped * sigmoid(gate) * upCapped).asType(dtype)
     }
+}
+
+/// float32 `[2]`: the gate and up softcaps, for the expert kernels.
+func inkling2Softcaps(_ config: Inkling2TextConfiguration) -> Inkling2ConstantBox {
+    Inkling2ConstantBox(MLXArray([config.gateSoftcap, config.upSoftcap]))
 }
 
 /// The routed experts' outputs `[..., K, D]` weighted by `[..., K, 1]` and summed in float32.
@@ -147,7 +153,43 @@ struct Inkling2ExpertFormat: Equatable, Sendable {
     }
 }
 
-final class Inkling2Experts: Module {
+/// The experts of a layer, in one of the forms a checkpoint stores them.
+protocol Inkling2ExpertBank: Module {
+    /// The expert outputs `[N * K, D]` of the rows of `x` and, when they are sorted by expert,
+    /// the row of each output: output `i` of the flattened `[..., K]` `indices` is at row
+    /// `order[i]`.
+    func outputs(_ x: MLXArray, _ indices: MLXArray) -> (MLXArray, order: MLXArray?)
+
+    /// The layer output `residual + conv(sum(weights * experts(x)))` of one token per row and
+    /// the next convolution state.
+    func decode(
+        _ x: MLXArray, indices: MLXArray, weights: MLXArray, residual: MLXArray, state: MLXArray,
+        convolutionWeight: MLXArray
+    ) -> (MLXArray, MLXArray)
+
+    /// ``decode(_:indices:weights:residual:state:convolutionWeight:)`` that routes inside its
+    /// first kernel, or `nil` when it has no such kernel for these shapes.
+    func decode(
+        _ x: MLXArray, logits: MLXArray, bias: MLXArray, topK: Int, scoreEps: Float,
+        routeScale: Float, residual: MLXArray, state: MLXArray, convolutionWeight: MLXArray
+    ) -> (MLXArray, MLXArray)?
+}
+
+extension Inkling2ExpertBank {
+    /// `[..., K, D]` outputs of the `[..., K]` experts of each row of `x`.
+    func callAsFunction(_ x: MLXArray, _ indices: MLXArray) -> MLXArray {
+        let (out, order) = outputs(x, indices)
+        guard let order else { return out.reshaped(indices.shape + [out.dim(-1)]) }
+        return scatterUnsort(x: out, invOrder: order, shape: indices.shape)
+    }
+
+    func decode(
+        _ x: MLXArray, logits: MLXArray, bias: MLXArray, topK: Int, scoreEps: Float,
+        routeScale: Float, residual: MLXArray, state: MLXArray, convolutionWeight: MLXArray
+    ) -> (MLXArray, MLXArray)? { nil }
+}
+
+final class Inkling2Experts: Module, Inkling2ExpertBank {
     /// The rows alternate between gate and up, as in the checkpoint.
     @ModuleInfo(key: "gate_up_proj") var gateUpProj: Inkling2ExpertProjection
     @ModuleInfo(key: "down_proj") var downProj: Inkling2ExpertProjection
@@ -165,8 +207,8 @@ final class Inkling2Experts: Module {
             format: gateUp)
         _downProj.wrappedValue = Inkling2ExpertProjection(
             experts: config.experts, inputDims: hidden, outputDims: dims, format: down)
-        activation = softcappedSwiGLU(gateSoftcap: config.gateSoftcap, upSoftcap: config.upSoftcap)
-        softcaps = Inkling2ConstantBox(MLXArray([config.gateSoftcap, config.upSoftcap]))
+        activation = inkling2SoftcappedSwiGLU(config)
+        softcaps = inkling2Softcaps(config)
         super.init()
     }
 
@@ -179,15 +221,6 @@ final class Inkling2Experts: Module {
     private static let fusedDecodeHiddenMultiple = 4
     private static let fusedDecodeWidthMultiple = 2
 
-    /// `[..., K, D]` outputs of the `[..., K]` experts of each row of `x`.
-    func callAsFunction(_ x: MLXArray, _ indices: MLXArray) -> MLXArray {
-        let (out, order) = outputs(x, indices)
-        guard let order else { return out.reshaped(indices.shape + [out.dim(-1)]) }
-        return scatterUnsort(x: out, invOrder: order, shape: indices.shape)
-    }
-
-    /// The expert outputs `[N * K, D]` of the rows of `x` and, when they are sorted by expert,
-    /// the row of each output: output `i` of the flattened `indices` is at row `order[i]`.
     func outputs(_ x: MLXArray, _ indices: MLXArray) -> (MLXArray, order: MLXArray?) {
         var x = MLX.expandedDimensions(x, axes: [matrixRowAxis, matrixRowAxis - 1])
         let sort = indices.size >= Self.sortedRowsThreshold
@@ -223,9 +256,7 @@ final class Inkling2Experts: Module {
         return (gateUp, down)
     }
 
-    /// The layer output `residual + conv(sum(weights * experts(x)))` of one token per row and
-    /// the next convolution state. Up to ``Inkling2/speculativeVerifyPositions`` rows run
-    /// through the fused expert kernels.
+    /// Up to ``Inkling2/speculativeVerifyPositions`` rows run through the fused expert kernels.
     func decode(
         _ x: MLXArray, indices: MLXArray, weights: MLXArray, residual: MLXArray, state: MLXArray,
         convolutionWeight: MLXArray
@@ -244,8 +275,6 @@ final class Inkling2Experts: Module {
             convolutionWeight: convolutionWeight)
     }
 
-    /// ``decode(_:indices:weights:residual:state:convolutionWeight:)`` that routes inside the
-    /// gate and up kernel, or `nil` when the fused kernels do not take these shapes.
     func decode(
         _ x: MLXArray, logits: MLXArray, bias: MLXArray, topK: Int, scoreEps: Float,
         routeScale: Float, residual: MLXArray, state: MLXArray, convolutionWeight: MLXArray
@@ -318,7 +347,7 @@ private final class Inkling2Router: Module {
 
 final class Inkling2SparseMoE: Module {
     @ModuleInfo(key: "gate") fileprivate var router: Inkling2Router
-    @ModuleInfo var experts: Inkling2Experts
+    @ModuleInfo var experts: any Module & Inkling2ExpertBank
 
     /// The group whose processes each hold a slice of every expert, or nil for whole experts.
     private(set) var group: MLXDistributed.Group?
@@ -360,7 +389,7 @@ final class Inkling2SparseMoE: Module {
             outputType: x.dtype, experts: (weights, order))
     }
 
-    /// ``Inkling2Experts/decode(_:indices:weights:residual:state:convolutionWeight:)``, routed
+    /// ``Inkling2ExpertBank/decode(_:indices:weights:residual:state:convolutionWeight:)``, routed
     /// from the float32 copy of the input.
     ///
     /// Sharded experts sum their partial outputs across the group before the convolution.

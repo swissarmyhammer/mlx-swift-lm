@@ -298,15 +298,20 @@ final class Inkling2Attention: Module {
     ///   - queryInput: the input of the query, relative, gate and sink projections.
     ///   - keyInput: the input of the key projection.
     ///   - valueInput: the input of the value projection.
-    ///   - apply: runs one projection over its input.
+    ///   - run: runs one projection over its input.
     /// - Returns: the projections.
     private func project(
         queryInput: MLXArray, keyInput: MLXArray, valueInput: MLXArray,
-        apply: (Linear, MLXArray) -> MLXArray = { $0($1) }
+        run: (Linear, MLXArray) -> MLXArray = { $0($1) }
     ) -> Projections {
         let queryDim = heads * headDim
         let relativeDim = relativeProj.weight.dim(0)
         let kvDim = kvHeads * headDim
+        var rotated = Inkling2RotatedInputs()
+        /// `run`, but the coded projections of one input share its rotation.
+        func apply(_ layer: Linear, _ x: MLXArray) -> MLXArray {
+            (layer as? Inkling2CodedLinear).map { rotated.project(x, by: $0) } ?? run(layer, x)
+        }
         func split(_ x: MLXArray, _ sizes: [Int]) -> [MLXArray] {
             var start = 0
             return sizes.map { size in
@@ -568,7 +573,7 @@ final class Inkling2Attention: Module {
             sequential
             ? project(
                 queryInput: queryInput, keyInput: keyInput, valueInput: valueInput,
-                apply: { rowwiseProjection($1, by: $0) })
+                run: { rowwiseProjection($1, by: $0) })
             : project(queryInput: queryInput, keyInput: keyInput, valueInput: valueInput)
         var states = states
         var windows: (MLXArray, MLXArray)?
