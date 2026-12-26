@@ -146,9 +146,9 @@ private let greedyTemperature = 0.0
 /// last round.
 private let coldControlRoundIndex = roundCount - 1
 
-/// The pallet count planted on every queried row, thus a tool answer that
-/// names it agrees with the report.
-private let plantedPalletCount = 4172
+/// The pallet count the tool gives for every bay. The report does not name
+/// it, thus the tool is its only source.
+private let palletCount = 4172
 
 /// The memory budget of the disk run: zero keeps no entry in memory, thus
 /// each round spills its cache to disk.
@@ -193,23 +193,20 @@ private func makeStockTool() -> Transcript.ToolDefinition {
 /// - Returns: the tool result as JSON text.
 private func stockToolResult(roundIndex: Int) -> String {
     let bay = queriedBays[min(roundIndex, queriedBays.count - 1)]
-    return #"{"bay":"bay \#(bay)","pallets":\#(plantedPalletCount),"status":"sealed"}"#
+    return #"{"bay":"bay \#(bay)","pallets":\#(palletCount),"status":"sealed"}"#
 }
 
 // MARK: - The conversation
 
 /// The stock report the agent reads, which is what makes the first render
-/// long enough for a real prefill.
+/// long enough for a real prefill. It names no pallet count: a model that
+/// finds the answer in the report has no reason to call the tool.
 ///
 /// - Returns: the report rows, one on each line.
 private func makeStockReportRows() -> String {
     (1 ... stockReportRowCount).map { index in
-        guard queriedBays.contains(index) else {
-            return "Row \(index): warehouse bay \(index) was audited last week, its seals "
-                + "were intact, and no damage was recorded against its pallets."
-        }
-        return "Row \(index): warehouse bay \(index) holds \(plantedPalletCount) pallets, "
-            + "its seals were intact, and no damage was recorded against them."
+        "Row \(index): warehouse bay \(index) was audited last week, its seals "
+            + "were intact, and no damage was recorded against its pallets."
     }.joined(separator: "\n")
 }
 
