@@ -1,11 +1,11 @@
 // Copyright © 2026 Apple Inc.
 //
-// Measures the MLX buffers that one MTP round of Qwen4-35B-A3B-oQ4e-mtp with its MTP
-// head allocates and gives back, at 2k, 32k and 100k context tokens. The cadence that clears the buffer pool is off, and the pool is cleared
-// before each step, so the pool after a step holds the bytes the step freed and did not take
-// back. Each round line also states the bytes of the sources the cache shapes predict: the
-// recurrent snapshot slots of the gated delta net layers, their states after the verify, the
-// copy of a selected slot, and the K/V buffers of the attention layers.
+// Measures the MLX buffers that one MTP round of Qwen4-35B-A3B-oQ4e-mtp with its MTP head allocates
+// and gives back, at 2k, 32k and 100k context tokens. The cadence that clears the buffer pool is
+// off, and the pool is cleared before each step, so the pool after a step holds the bytes the step
+// freed and did not take back. Each round line also states the bytes of the sources the cache
+// shapes predict: the recurrent snapshot slots of the gated delta net layers, their states after
+// the verify, the copy of a selected slot, and the K/V buffers of the attention layers.
 //
 // Run it in Release, one context at a time:
 // `xcodebuild test -project IntegrationTesting/IntegrationTesting.xcodeproj -scheme IntegrationTesting -destination 'platform=macOS,arch=arm64' -configuration Release ENABLE_TESTABILITY=YES ONLY_ACTIVE_ARCH=YES '-only-testing:IntegrationTestingTests/MTPRoundBufferChurnTests/bytesOfEachRound(contextTokenCount:)'`
