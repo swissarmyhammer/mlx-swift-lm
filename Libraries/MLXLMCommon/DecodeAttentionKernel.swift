@@ -775,7 +775,7 @@ package enum DecodeAttentionKernel {
                 mask, queries: queries, keyCount: keys.dim(HeadRowsAxis.row)),
             routeTakesTheKernels(queries: queries, keys: keys, callMask: callMask)
         else {
-            return MLXFast.scaledDotProductAttention(
+            return matrixFreeScaledDotProductAttention(
                 queries: queries, keys: keys, values: values, scale: scale, mask: mask)
         }
         return attention(queries: queries, keys: keys, values: values, scale: scale, mask: mask)

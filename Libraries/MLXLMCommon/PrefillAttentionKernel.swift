@@ -741,7 +741,8 @@ package enum PrefillAttentionKernel {
     /// its packed keys to
     /// ``QuantizedKVAttentionKernel/scaledDotProductAttention(queries:quantizedKeys:quantizedValues:scale:mask:groupSize:bits:mode:)``,
     /// which reads a decode step and a verify over an 8-bit cache in its
-    /// kernels and keeps the quantized path of MLX for every other call. A
+    /// kernels and gives every other call, a prefill among them, to
+    /// ``quantizedCacheAttention(queries:quantizedKeys:quantizedValues:scale:mask:groupSize:bits:mode:sinks:)``. A
     /// TurboQuant or cache-native cache, and a call with no cache, keep the
     /// route of
     /// ``MLXLMCommon/attentionWithCacheUpdate(queries:keys:values:cache:scale:mask:sinks:)``.

@@ -329,13 +329,17 @@ extension KVCacheTests {
         (headDim: 64, bits: 8, dtype: DType.bfloat16),
         (headDim: 128, bits: 4, dtype: DType.bfloat16),
         (headDim: 128, bits: 8, dtype: DType.float16),
+        (headDim: 192, bits: 8, dtype: DType.bfloat16),
+        (headDim: 256, bits: 4, dtype: DType.float16),
+        (headDim: 256, bits: 8, dtype: DType.bfloat16),
     ])
     func testQuantizedKVCachePrefillAttentionMatchesQuantizedMatmulPath(
         headDim: Int, bits: Int, dtype: DType
     ) {
-        // 64 queries over a 100-token quantized history take the dequantized fused route;
+        // A step over a 100-token quantized history takes the dequantized fused route;
         // it must agree with the quantized-matmul attention over the same cache contents
         // and stay close to full-precision attention over the unquantized history.
+        let tokens = headDim > 128 ? 256 : 64
         let fusedCache = QuantizedKVCache(groupSize: 64, bits: bits)
         let matmulCache = QuantizedKVCache(groupSize: 64, bits: bits)
         let plainCache = KVCacheSimple()
@@ -348,11 +352,12 @@ extension KVCacheTests {
         }
         _ = plainCache.update(keys: history.keys, values: history.values)
 
-        let queries = deterministicTensor(shape: [1, 4, 64, headDim], salt: 42).asType(dtype)
-        let keys = deterministicTensor(shape: [1, 2, 64, headDim], salt: 43).asType(dtype)
-        let values = deterministicTensor(shape: [1, 2, 64, headDim], salt: 44).asType(dtype)
+        let queries = deterministicTensor(shape: [1, 4, tokens, headDim], salt: 42).asType(dtype)
+        let keys = deterministicTensor(shape: [1, 2, tokens, headDim], salt: 43).asType(dtype)
+        let values = deterministicTensor(shape: [1, 2, tokens, headDim], salt: 44).asType(dtype)
         let scale = 1 / sqrt(Float(headDim))
-        #expect(usesDequantizedPrefillAttention(queries: queries, valueHeadDim: headDim))
+        #expect(
+            usesDequantizedPrefillAttention(queries: queries, keyCount: 256, valueHeadDim: headDim))
 
         let fused = attentionWithCacheUpdate(
             queries: queries, keys: keys, values: values, cache: fusedCache,
@@ -367,11 +372,11 @@ extension KVCacheTests {
             scale: scale, mask: .causal)
         eval(fused, viaMatmul, fullPrecision)
 
-        #expect(fused.shape == [1, 4, 64, headDim])
+        #expect(fused.shape == [1, 4, tokens, headDim])
         #expect(fused.dtype == dtype)
         #expect(relativeRMSError(fused, viaMatmul) < 1e-2)
         #expect(relativeRMSError(fused, fullPrecision) < (bits == 4 ? 5e-2 : 1e-2))
-        #expect(fusedCache.offset == 164)
+        #expect(fusedCache.offset == 100 + tokens)
     }
 
     @Test func testAttentionKVStateQuantizedRouteSharesPrefillDispatch() {
@@ -402,22 +407,37 @@ extension KVCacheTests {
     @Test func testDequantizedPrefillAttentionRouteGates() {
         #expect(
             !usesDequantizedPrefillAttention(
-                queries: deterministicTensor(shape: [1, 4, 1, 64], salt: 46), valueHeadDim: 64))
+                queries: deterministicTensor(shape: [1, 4, 1, 64], salt: 46), keyCount: 256,
+                valueHeadDim: 64))
         #expect(
             !usesDequantizedPrefillAttention(
-                queries: deterministicTensor(shape: [1, 4, 63, 64], salt: 47), valueHeadDim: 64))
+                queries: deterministicTensor(shape: [1, 4, 63, 64], salt: 47), keyCount: 256,
+                valueHeadDim: 64))
         #expect(
             usesDequantizedPrefillAttention(
-                queries: deterministicTensor(shape: [1, 4, 64, 64], salt: 48), valueHeadDim: 64))
-        // MLX runs head dim 256 unfused on most GPUs, so it keeps the quantized route.
+                queries: deterministicTensor(shape: [1, 4, 64, 64], salt: 48), keyCount: 256,
+                valueHeadDim: 64))
+        // The matmuls read a short call of wide heads faster than the kernel of MLX.
         #expect(
             !usesDequantizedPrefillAttention(
-                queries: deterministicTensor(shape: [1, 4, 64, 256], salt: 49),
+                queries: deterministicTensor(shape: [1, 4, 255, 256], salt: 49),
+                keyCount: 256,
                 valueHeadDim: 256))
+        #expect(
+            usesDequantizedPrefillAttention(
+                queries: deterministicTensor(shape: [1, 4, 256, 256], salt: 49),
+                keyCount: 256,
+                valueHeadDim: 256))
+        // A long context makes even their matrix too large.
+        #expect(
+            usesDequantizedPrefillAttention(
+                queries: deterministicTensor(shape: [1, 4, 255, 256], salt: 49),
+                keyCount: 262_144, valueHeadDim: 256))
         // MLA-style caches with narrower values than queries stay on the quantized route.
         #expect(
             !usesDequantizedPrefillAttention(
-                queries: deterministicTensor(shape: [1, 4, 64, 128], salt: 51), valueHeadDim: 64))
+                queries: deterministicTensor(shape: [1, 4, 64, 128], salt: 51), keyCount: 256,
+                valueHeadDim: 64))
     }
 
     @Test func testVarianceNormalizedKVCacheQuantizedTileAttentionSupportsGQA() {

@@ -1196,7 +1196,7 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
             guard let rawKeys, let rawValues else {
                 preconditionFailure("TurboQuant attention requires populated KV")
             }
-            return MLXFast.scaledDotProductAttention(
+            return matrixFreeScaledDotProductAttention(
                 queries: queries,
                 keys: rawKeys[.ellipsis, ..<offset, 0...],
                 values: rawValues[.ellipsis, ..<offset, 0...],
@@ -1289,7 +1289,7 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
                     guard let rk = rawKeys else { return queries }
                     keys = rk[.ellipsis, ..<tokenCount, 0...]
                 }
-                let rotatedOutput = MLXFast.scaledDotProductAttention(
+                let rotatedOutput = matrixFreeScaledDotProductAttention(
                     queries: queries, keys: keys.asType(queries.dtype),
                     values: decodedRotatedValues(dtype: queries.dtype),
                     scale: scale, mask: mask)
@@ -1437,7 +1437,7 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
                         norms: keyNorms![.ellipsis, ..<tokenCount],
                         packedIndices: keyPackedMSE![.ellipsis, ..<tokenCount, 0...],
                         tokenCount: tokenCount, dim: headDim, bits: keyBits))
-                let rotatedOutput = MLXFast.scaledDotProductAttention(
+                let rotatedOutput = matrixFreeScaledDotProductAttention(
                     queries: keyQueries.asType(queries.dtype),
                     keys: rotatedKeys.asType(queries.dtype),
                     values: decodedRotatedValues(dtype: queries.dtype),

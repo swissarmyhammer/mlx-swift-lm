@@ -850,7 +850,7 @@ public class VarianceNormalizedKVCache: BaseKVCache, KVCacheAttentionProtocol,
         }
         let keys = parts.count == 1 ? parts[0].0 : concatenated(parts.map(\.0), axis: 2)
         let values = parts.count == 1 ? parts[0].1 : concatenated(parts.map(\.1), axis: 2)
-        let output = MLXFast.scaledDotProductAttention(
+        let output = matrixFreeScaledDotProductAttention(
             queries: rotate(queries), keys: keys, values: values, scale: scale, mask: mask)
         return inverseRotate(output).asType(queries.dtype)
     }
@@ -863,7 +863,9 @@ public class VarianceNormalizedKVCache: BaseKVCache, KVCacheAttentionProtocol,
         let valueHeadDim =
             tailValues?.dim(-1) ?? (tileSlabs.first?.records ?? pendingTiles.first)?
             .valueColumnScales.dim(-1) ?? queries.dim(-1)
-        if usesDequantizedPrefillAttention(queries: queries, valueHeadDim: valueHeadDim) {
+        if usesDequantizedPrefillAttention(
+            queries: queries, keyCount: offset, valueHeadDim: valueHeadDim)
+        {
             return fusedRotatedAttention(queries: queries, scale: scale, mask: mask)
         }
         let rotatedQueries = rotate(queries)

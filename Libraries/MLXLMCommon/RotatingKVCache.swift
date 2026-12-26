@@ -456,14 +456,14 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
     ) -> MLXArray {
         guard rewindCapacity > 0, keys.dim(HeadRowsAxis.row) == 1, case .none = mask else {
             let (cachedKeys, cachedValues) = update(keys: keys, values: values)
-            return MLXFast.scaledDotProductAttention(
+            return matrixFreeScaledDotProductAttention(
                 queries: queries, keys: cachedKeys, values: cachedValues, scale: scale,
                 mask: mask, sinks: sinks)
         }
         wrappedFlag = wrapped
         let (ringKeys, ringValues) = updateInPlace(keys: keys, values: values)
         let windowMask = attentionWindowMask(rows: ringKeys.dim(HeadRowsAxis.row))
-        return MLXFast.scaledDotProductAttention(
+        return matrixFreeScaledDotProductAttention(
             queries: queries, keys: ringKeys, values: ringValues, scale: scale,
             mask: windowMask.map { .array($0) } ?? .none, sinks: sinks)
     }

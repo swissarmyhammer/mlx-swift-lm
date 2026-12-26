@@ -148,7 +148,8 @@ final class Qwen3PrefillLogitsTests: XCTestCase {
         let prompt = input(128).tokens
         XCTAssertTrue(
             usesDequantizedPrefillAttention(
-                queries: MLXArray.zeros([1, 4, 64, 64], dtype: .bfloat16), valueHeadDim: 64))
+                queries: MLXArray.zeros([1, 4, 64, 64], dtype: .bfloat16), keyCount: 128,
+                valueHeadDim: 64))
 
         let eager = try model.newCache(parameters: parameters)
         XCTAssertTrue(eager.allSatisfy { $0 is QuantizedKVCache })
