@@ -1485,3 +1485,11 @@ enum MistralLarge5Checkpoint {
             .replacePrefix("language_model", with: "")
         ])
 }
+
+extension MistralLarge5Model: CheckpointPlanProviding {
+    public static func checkpointPlan(for _: MistralLarge5Configuration) -> CheckpointPlan {
+        var plan = CheckpointPlan()
+        plan.unreadNamespaces = MistralLarge5Checkpoint.excludedNamespaces
+        return plan
+    }
+}

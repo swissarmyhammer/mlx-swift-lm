@@ -990,3 +990,10 @@ extension Gemma4TextModel {
     /// pair (see `ReasoningConfig.gemma4`).
     public var reasoningConfig: ReasoningConfig? { .gemma4 }
 }
+
+extension Gemma4TextModel: CheckpointPlanProviding {
+    public static func checkpointPlan(for configuration: Gemma4TextConfiguration) -> CheckpointPlan
+    {
+        Gemma4Checkpoint.plan(tiedWordEmbeddings: configuration.tieWordEmbeddings)
+    }
+}

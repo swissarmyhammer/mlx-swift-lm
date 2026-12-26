@@ -12,6 +12,21 @@ MLX wired memory article in the upstream `mlx-swift` repository:
 This article focuses on **estimating model weight bytes** so you can create a **weight reservation
 (ticket)** that reflects the actual cost of keeping weights resident.
 
+## Estimating weight bytes before the load
+
+A ``CheckpointManifest`` is a checkpoint without its weights: `config.json`, the index, and the
+safetensors headers. It gives the memory a load will hold, and makes no model:
+
+```swift
+let memory = try await CheckpointManifest(modelDirectory: directory).memory()
+memory.held    // in memory
+memory.backed  // read row by row from the files
+```
+
+A caller that has not downloaded the checkpoint can fill a manifest from ranged reads. Pass the
+``CheckpointLoadOptions`` of the load to estimate it with other options. A model type states what
+its load leaves out or maps as a ``CheckpointPlan``; without one, every tensor counts as held.
+
 ## Measuring weight bytes at runtime
 
 If you can afford to load the model, measure it with ``ModelContainer/memory()``. It reads the
@@ -30,8 +45,8 @@ component loads on first use. The KV cache is not included; read
 ``KVCacheStatus/memoryBytes`` for it.
 
 ``ModelMemory/backed`` is the part of the model held in file-backed embedding tables. The
-system reads those pages on use and can reclaim them. ``ModelMemory/total`` includes them, so
-subtract them from a ticket that should cover only resident weights.
+system reads those pages on use and can reclaim them. ``ModelMemory/total`` includes them;
+``ModelMemory/held`` does not, so use it for a ticket that should cover only resident weights.
 ``ModelMemory/paged`` is the part of those tables paged in when measured.
 
 Summing `nbytes` across the parameter arrays gives a similar number from array metadata alone,

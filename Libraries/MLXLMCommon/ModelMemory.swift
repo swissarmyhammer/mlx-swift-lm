@@ -38,6 +38,10 @@ public struct ModelMemory: Sendable, Equatable {
     /// The system reads these pages when a lookup uses them and can reclaim them later,
     /// so ``paged`` is usually smaller. See ``EmbeddingStoragePolicy``.
     public let backed: Int
+    /// Bytes that stay in memory for as long as the model lives: ``total`` without ``backed``.
+    ///
+    /// ``CheckpointMemory/held`` estimates them before the load.
+    public var held: Int { total - backed }
     /// Bytes of ``backed`` paged in when measured.
     ///
     /// These pages are clean file pages, so the system can reclaim them under memory

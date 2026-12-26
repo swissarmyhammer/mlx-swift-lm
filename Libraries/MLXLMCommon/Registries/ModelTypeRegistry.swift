@@ -8,7 +8,7 @@ public actor ModelTypeRegistry<T> {
 
     private struct CreatorEntry {
         var matches: (Data) -> Bool
-        var create: (Data) throws -> T
+        var creator: ModelCreator<T>
     }
 
     private var creators: [String: [CreatorEntry]]
@@ -20,8 +20,13 @@ public actor ModelTypeRegistry<T> {
 
     /// Creates a registry with given creators.
     public init(creators: [String: (Data) throws -> T]) {
-        self.creators = creators.mapValues { creator in
-            [CreatorEntry(matches: { _ in true }, create: creator)]
+        self.init(modelCreators: creators.mapValues { ModelCreator(create: $0) })
+    }
+
+    /// Creates a registry with creators that state the plans of their models.
+    public init(modelCreators: [String: ModelCreator<T>]) {
+        self.creators = modelCreators.mapValues {
+            [CreatorEntry(matches: { _ in true }, creator: $0)]
         }
     }
 
@@ -29,7 +34,12 @@ public actor ModelTypeRegistry<T> {
     public func registerModelType(
         _ type: String, creator: @escaping (Data) throws -> T
     ) {
-        creators[type] = [CreatorEntry(matches: { _ in true }, create: creator)]
+        registerModelType(type, creator: ModelCreator(create: creator))
+    }
+
+    /// Add a new model to the type registry, with the plan of its checkpoint.
+    public func registerModelType(_ type: String, creator: ModelCreator<T>) {
+        creators[type] = [CreatorEntry(matches: { _ in true }, creator: creator)]
     }
 
     /// Add a new model to the type registry with a predicate for ambiguous
@@ -39,18 +49,34 @@ public actor ModelTypeRegistry<T> {
         matches: @escaping (Data) -> Bool,
         creator: @escaping (Data) throws -> T
     ) {
-        creators[type, default: []].append(CreatorEntry(matches: matches, create: creator))
+        registerModelType(type, matches: matches, creator: ModelCreator(create: creator))
+    }
+
+    /// Add a new model to the type registry, with the plan of its checkpoint, and a predicate for
+    /// an ambiguous `model_type`.
+    public func registerModelType(
+        _ type: String, matches: @escaping (Data) -> Bool, creator: ModelCreator<T>
+    ) {
+        creators[type, default: []].append(CreatorEntry(matches: matches, creator: creator))
     }
 
     /// Given a `modelType` and configuration data instantiate a new `LanguageModel`.
     public func createModel(configuration: Data, modelType: String) throws -> sending T {
-        guard let entries = creators[modelType] else {
+        try creator(of: modelType, for: configuration).create(configuration)
+    }
+
+    /// What the model of a `config.json` does with each tensor of its checkpoint, without making
+    /// the model.
+    public func checkpointPlan(configuration: Data, modelType: String) throws -> CheckpointPlan {
+        try creator(of: modelType, for: configuration).checkpointPlan(configuration)
+    }
+
+    /// The first creator of `modelType` that accepts `configuration`.
+    private func creator(of modelType: String, for configuration: Data) throws -> ModelCreator<T> {
+        guard let entry = creators[modelType]?.first(where: { $0.matches(configuration) }) else {
             throw ModelFactoryError.unsupportedModelType(modelType)
         }
-        for entry in entries where entry.matches(configuration) {
-            return try entry.create(configuration)
-        }
-        throw ModelFactoryError.unsupportedModelType(modelType)
+        return entry.creator
     }
 
     /// Whether a creator is registered for `modelType` — i.e. this registry can

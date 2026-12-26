@@ -5,16 +5,10 @@ import MLX
 import MLXLMCommon
 
 /// Creates a function that decodes configuration data and instantiates a model with the proper configuration
-private func create<C: Codable, M>(
-    _ configurationType: C.Type, _ modelInit: @escaping (C) -> M
-) -> (Data) throws -> M {
-    { data in
-        let configuration = try JSONDecoder.json5().decode(C.self, from: data)
-        if let validating = configuration as? ModelConfigurationValidating {
-            try validating.validateModelConfiguration()
-        }
-        return modelInit(configuration)
-    }
+private func create<C: Decodable, M: LanguageModel>(
+    _ configuration: C.Type, _ makeModel: @escaping (C) -> M
+) -> ModelCreator<any LanguageModel> {
+    ModelCreator(configuration, M.self) { makeModel($0) }
 }
 
 private struct ArchitectureConfiguration: Decodable {
@@ -30,16 +24,17 @@ private struct ArchitectureConfiguration: Decodable {
     }
 }
 
-private func createQwen3CompatibleModel(configuration data: Data) throws -> any LanguageModel {
-    let architecture = try JSONDecoder.json5().decode(ArchitectureConfiguration.self, from: data)
-    let configuration = try JSONDecoder.json5().decode(Qwen3Configuration.self, from: data)
-    try configuration.validateModelConfiguration()
-
-    if architecture.architectures.contains("JinaForRanking") {
-        return JinaRerankerModel(configuration)
+private var qwen3CompatibleCreator: ModelCreator<any LanguageModel> {
+    let qwen3 = create(Qwen3Configuration.self, Qwen3Model.init)
+    let jina = create(Qwen3Configuration.self, JinaRerankerModel.init)
+    func creator(of data: Data) throws -> ModelCreator<any LanguageModel> {
+        let architecture = try JSONDecoder.json5().decode(
+            ArchitectureConfiguration.self, from: data)
+        return architecture.architectures.contains("JinaForRanking") ? jina : qwen3
     }
-
-    return Qwen3Model(configuration)
+    return ModelCreator(
+        create: { try creator(of: $0).create($0) },
+        checkpointPlan: { try creator(of: $0).checkpointPlan($0) })
 }
 
 /// Registry of model type, e.g 'llama', to functions that can instantiate the model from configuration.
@@ -48,7 +43,7 @@ private func createQwen3CompatibleModel(configuration data: Data) throws -> any 
 public enum LLMTypeRegistry {
 
     /// Shared instance with default model types.
-    public static let shared: ModelTypeRegistry<LanguageModel> = .init(creators: [
+    public static let shared: ModelTypeRegistry<LanguageModel> = .init(modelCreators: [
         "mistral": create(LlamaConfiguration.self, LlamaModel.init),
         "mixtral": create(MixtralConfiguration.self, MixtralModel.init),
         "llama": create(LlamaConfiguration.self, LlamaModel.init),
@@ -64,7 +59,7 @@ public enum LLMTypeRegistry {
         "gemma4_unified": create(Gemma4Configuration.self, Gemma4Model.init),
         "gemma4_text": create(Gemma4TextConfiguration.self, Gemma4TextModel.init),
         "qwen2": create(Qwen2Configuration.self, Qwen2Model.init),
-        "qwen3": createQwen3CompatibleModel,
+        "qwen3": qwen3CompatibleCreator,
         "qwen3_moe": create(Qwen3MoEConfiguration.self, Qwen3MoEModel.init),
         "qwen3_next": create(Qwen3NextConfiguration.self, Qwen3NextModel.init),
         "qwen3_5": create(Qwen35Configuration.self, Qwen35Model.init),
@@ -78,7 +73,7 @@ public enum LLMTypeRegistry {
         // type, so `loadModelContainer` resolves them here, to the text model.
         "qwen4_exp": create(Qwen4ExpConfiguration.self, Qwen4ExpModel.init),
         "qwen4_moe": create(Qwen4ExpConfiguration.self, Qwen4ExpModel.init),
-        "prism_hadamard_qwen35": createPrismHadamardQwen35Model,
+        "prism_hadamard_qwen35": prismHadamardQwen35Creator,
         "nanbeige": create(NanbeigeConfiguration.self, NanbeigeModel.init),
         "minicpm": create(MiniCPMConfiguration.self, MiniCPMModel.init),
         "starcoder2": create(Starcoder2Configuration.self, Starcoder2Model.init),
@@ -865,6 +860,12 @@ public final class LLMModelFactory: GenericModelFactory {
     /// implementations remain authoritative. No checkpoint files are read.
     public func loraMetadata(configurationData: Data) async throws -> LoRAModelMetadata? {
         try await typeRegistry.loraMetadata(configurationData: configurationData)
+    }
+
+    public func checkpointPlan(configuration: Data, modelType: String) async throws
+        -> CheckpointPlan
+    {
+        try await typeRegistry.checkpointPlan(configuration: configuration, modelType: modelType)
     }
 
     public func _load(

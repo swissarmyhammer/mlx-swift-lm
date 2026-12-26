@@ -388,3 +388,9 @@ extension LlamaModel {
         return nil
     }
 }
+
+extension LlamaModel: CheckpointPlanProviding {
+    public static func checkpointPlan(for configuration: LlamaConfiguration) -> CheckpointPlan {
+        .tokenEmbeddings(tied: configuration.tieWordEmbeddings)
+    }
+}

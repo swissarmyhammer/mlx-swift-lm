@@ -58,7 +58,9 @@ func testUnconditionalDrafterRegistrationReplacesTheEarlierCreator() async throw
     let registry = ModelTypeRegistry<any MTPDrafterModel>()
     await registry.registerDrafter(
         modelTypes: ["gemma4_assistant"], configuration: Gemma4AssistantConfiguration.self,
-        create: { _ in throw ModelFactoryError.unsupportedModelType("replaced") })
+        create: { _ -> Gemma4AssistantDraftModel in
+            throw ModelFactoryError.unsupportedModelType("replaced")
+        })
     await registry.registerDrafter(
         modelTypes: ["gemma4_assistant"], configuration: Gemma4AssistantConfiguration.self,
         create: { Gemma4AssistantDraftModel($0) })

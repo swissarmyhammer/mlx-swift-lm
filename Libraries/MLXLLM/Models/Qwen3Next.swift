@@ -967,3 +967,16 @@ extension Qwen3NextModel {
     public var toolCallFormat: ToolCallFormat? { .xmlFunction }
     public var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.tagged }
 }
+
+extension Qwen3NextModel: CheckpointPlanProviding {
+    /// The multi-token prediction head, which generation does not use.
+    private static let predictionNamespaces = ["mtp"]
+
+    public var excludedCheckpointNamespaces: [String] { Self.predictionNamespaces }
+
+    public static func checkpointPlan(for _: Qwen3NextConfiguration) -> CheckpointPlan {
+        var plan = CheckpointPlan()
+        plan.unreadNamespaces = predictionNamespaces
+        return plan
+    }
+}

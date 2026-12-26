@@ -15,6 +15,7 @@ public enum Qwen35TextMTPRegistration {
         await registry.registerDrafter(
             modelTypes: ["qwen3_5_text", "qwen3_8_text"],
             configuration: Qwen35TextConfiguration.self,
+            checkpointPlan: { Qwen35CheckpointPolicy.drafterPlan(modelType: $0.modelType) },
             create: { Qwen35MTPDraftModel($0) })
         await registry.registerDrafter(
             modelTypes: ["qwen3_5", "qwen3_5_moe", "qwen3_8", "qwen3_8_moe"],

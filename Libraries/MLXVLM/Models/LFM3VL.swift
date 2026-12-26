@@ -242,7 +242,9 @@ final class LFM3VL: Module, LanguageModel, KVCacheDimensionProvider, LoRAModel {
 }
 
 extension LFM3VL: ModelComponentsProviding {
-    var modelComponents: [ModelComponent: [CheckpointComponent]] {
+    var modelComponents: [ModelComponent: [CheckpointComponent]] { Self.components }
+
+    private static var components: [ModelComponent: [CheckpointComponent]] {
         [.vision: .modules("vision_tower", "multi_modal_projector")]
     }
 
@@ -261,5 +263,14 @@ extension LFM3VL: PreparedInputSplitting {
             imageTokenId: config.imageToken,
             videoTokenId: config.videoToken,
             mergeSize: config.vision.mergeSize)
+    }
+}
+
+extension LFM3VL: CheckpointPlanProviding {
+    static func checkpointPlan(for _: LFM3VLConfiguration) -> CheckpointPlan {
+        var plan = CheckpointPlan()
+        plan.components = components
+        plan.onDemandComponents = [.vision]
+        return plan
     }
 }

@@ -303,6 +303,12 @@ extension Qwen4ExpCheckpoint {
     /// checkpoint (`mlx-community/Qwen4-35B-A3B-oQ4e-mtp`) keeps beside the shards.
     static let ngramWeightScaleSuffix = ".ngram_embedding.weight_scale"
 
+    /// Whether a tensor is a constant the loader checks and drops: one of the n-gram hash, or a
+    /// shared n-gram weight scale.
+    static func isCheckedConstant(_ name: String) -> Bool {
+        Qwen4ExpNGramConstant(weightKey: name) != nil || name.hasSuffix(ngramWeightScaleSuffix)
+    }
+
     /// Drops a shared n-gram weight scale of 1, which the requantized shards need not apply.
     ///
     /// - Throws: ``Qwen4ExpCheckpointError/ngramWeightScaleNotOne(key:value:)`` for any other

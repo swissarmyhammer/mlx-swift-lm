@@ -287,3 +287,9 @@ extension Qwen2Model: LoRAModel {
         model.layers
     }
 }
+
+extension Qwen2Model: CheckpointPlanProviding {
+    public static func checkpointPlan(for configuration: Qwen2Configuration) -> CheckpointPlan {
+        .tokenEmbeddings(tied: configuration.tieWordEmbeddings)
+    }
+}

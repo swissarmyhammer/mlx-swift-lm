@@ -557,3 +557,16 @@ extension MiMoV2FlashModel: LoRAModel {
         model.layers
     }
 }
+
+extension MiMoV2FlashModel: CheckpointPlanProviding {
+    /// The multi-token prediction head, which generation does not use.
+    private static let predictionNamespaces = ["model.mtp"]
+
+    public var excludedCheckpointNamespaces: [String] { Self.predictionNamespaces }
+
+    public static func checkpointPlan(for _: MiMoV2FlashConfiguration) -> CheckpointPlan {
+        var plan = CheckpointPlan()
+        plan.unreadNamespaces = predictionNamespaces
+        return plan
+    }
+}

@@ -546,9 +546,11 @@ extension Inkling2: LoRAModel {
 }
 
 extension Inkling2: ModelComponentsProviding {
-    public var modelComponents: [ModelComponent: [CheckpointComponent]] {
-        [.vision: .modules("vision_tower")]
-    }
+    public var modelComponents: [ModelComponent: [CheckpointComponent]] { Self.components }
+
+    private static let components: [ModelComponent: [CheckpointComponent]] = [
+        .vision: .modules("vision_tower")
+    ]
 
     public var onDemandComponents: [AnyOnDemandComponent] {
         onDemandVision.map { [$0] } ?? []
@@ -570,5 +572,14 @@ extension Inkling2: PreparedInputSplitting {
             imageTokenId: config.imageTokenId,
             videoTokenId: nil,
             mergeSize: vision.mergeSize)
+    }
+}
+
+extension Inkling2: CheckpointPlanProviding {
+    public static func checkpointPlan(for configuration: Inkling2Configuration) -> CheckpointPlan {
+        var plan = CheckpointPlan.tokenEmbeddings(tied: false)
+        plan.components = components
+        if configuration.visionConfiguration != nil { plan.onDemandComponents = [.vision] }
+        return plan
     }
 }

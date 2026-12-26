@@ -4,13 +4,10 @@ import Foundation
 import MLXLMCommon
 import MLXNN
 
-private func create<C: Decodable, M>(
-    _ configurationType: C.Type, _ modelInit: @escaping (C) -> M
-) -> (Data) throws -> M {
-    { data in
-        let configuration = try JSONDecoder.json5().decode(C.self, from: data)
-        return modelInit(configuration)
-    }
+private func create<C: Decodable, M: EmbeddingModel>(
+    _ configuration: C.Type, _ makeModel: @escaping (C) -> M
+) -> ModelCreator<any EmbeddingModel> {
+    ModelCreator(configuration, M.self) { makeModel($0) }
 }
 
 private func createBertCompatibleModel(configuration data: Data) throws -> any EmbeddingModel {
@@ -27,10 +24,10 @@ private func createBertCompatibleModel(configuration data: Data) throws -> any E
 /// Registry of model type, e.g 'bert', to functions that can instantiate the model from configuration.
 public enum EmbedderTypeRegistry {
 
-    public static let shared: ModelTypeRegistry<EmbeddingModel> = .init(creators: [
-        "bert": createBertCompatibleModel,
-        "roberta": createBertCompatibleModel,
-        "xlm-roberta": createBertCompatibleModel,
+    public static let shared: ModelTypeRegistry<EmbeddingModel> = .init(modelCreators: [
+        "bert": ModelCreator(create: createBertCompatibleModel),
+        "roberta": ModelCreator(create: createBertCompatibleModel),
+        "xlm-roberta": ModelCreator(create: createBertCompatibleModel),
         "distilbert": create(BertConfiguration.self) { BertModel($0) },
 
         "nomic_bert": create(NomicBertConfiguration.self) { NomicBertModel($0, pooler: false) },
@@ -200,6 +197,12 @@ public final class EmbedderModelFactory: GenericModelFactory {
 
     /// registry of model id to configuration, e.g. `sentence-transformers/all-MiniLM-L6-v2`
     public let modelRegistry: AbstractModelRegistry
+
+    public func checkpointPlan(configuration: Data, modelType: String) async throws
+        -> CheckpointPlan
+    {
+        try await typeRegistry.checkpointPlan(configuration: configuration, modelType: modelType)
+    }
 
     public func _load(
         configuration: ResolvedModelConfiguration,

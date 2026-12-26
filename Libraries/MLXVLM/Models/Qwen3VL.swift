@@ -2056,7 +2056,9 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
 }
 
 extension Qwen3VL: ModelComponentsProviding {
-    public var modelComponents: [ModelComponent: [CheckpointComponent]] {
+    public var modelComponents: [ModelComponent: [CheckpointComponent]] { Self.components }
+
+    private static var components: [ModelComponent: [CheckpointComponent]] {
         [
             .vision: [
                 CheckpointComponent(
@@ -2148,4 +2150,13 @@ extension Qwen3VL {
     // Qwen3-VL shares Qwen's tags and tool-call boundary, but does not declare
     // the original Qwen3 family's model-specific hard-budget transition.
     public var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.tagged }
+}
+
+extension Qwen3VL: CheckpointPlanProviding {
+    public static func checkpointPlan(for _: Qwen3VLConfiguration) -> CheckpointPlan {
+        var plan = CheckpointPlan()
+        plan.components = components
+        plan.onDemandComponents = [.vision]
+        return plan
+    }
 }

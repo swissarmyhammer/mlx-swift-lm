@@ -699,7 +699,9 @@ public class LFM2VL: Module, VLMModel, KVCacheDimensionProvider {
 }
 
 extension LFM2VL: ModelComponentsProviding {
-    public var modelComponents: [ModelComponent: [CheckpointComponent]] {
+    public var modelComponents: [ModelComponent: [CheckpointComponent]] { Self.components }
+
+    private static var components: [ModelComponent: [CheckpointComponent]] {
         let modules = ["vision_tower", "multi_modal_projector"]
         return [
             .vision: modules.map {
@@ -1072,5 +1074,14 @@ extension LFM2VL: PreparedInputSplitting {
     {
         ImagePromptSplit.rows(
             input, droppingFirst: prefixTokenCount, imageTokenId: config.imageTokenIndex)
+    }
+}
+
+extension LFM2VL: CheckpointPlanProviding {
+    public static func checkpointPlan(for _: LFM2VLConfiguration) -> CheckpointPlan {
+        var plan = CheckpointPlan()
+        plan.components = components
+        plan.onDemandComponents = [.vision]
+        return plan
     }
 }

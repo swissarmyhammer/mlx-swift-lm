@@ -142,6 +142,18 @@ public protocol GenericModelFactory<ContextType, ContainerType>: Sendable {
     /// The `ContainerType` is a `Sendable` container for managing the model contained
     /// in the `ContextType`.
     func _wrap(_ context: ContextType) -> ContainerType
+
+    /// What the model this factory would make of a `config.json` does with each tensor of its
+    /// checkpoint. The default has no model type.
+    func checkpointPlan(configuration: Data, modelType: String) async throws -> CheckpointPlan
+}
+
+extension GenericModelFactory {
+    public func checkpointPlan(configuration: Data, modelType: String) async throws
+        -> CheckpointPlan
+    {
+        throw ModelFactoryError.unsupportedModelType(modelType)
+    }
 }
 
 extension GenericModelFactory {

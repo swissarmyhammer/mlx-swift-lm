@@ -316,3 +316,9 @@ extension Qwen35MTPDraftModel: ModelConversionMetadataProvider {
         [Qwen35CheckpointPolicy.normMetadataKey: "scale"]
     }
 }
+
+extension Qwen35MTPDraftModel: CheckpointPlanProviding {
+    public static func checkpointPlan(for configuration: Qwen35Configuration) -> CheckpointPlan {
+        Qwen35CheckpointPolicy.drafterPlan(modelType: configuration.modelType)
+    }
+}

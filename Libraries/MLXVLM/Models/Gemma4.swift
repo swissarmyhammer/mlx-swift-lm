@@ -2986,3 +2986,25 @@ extension Gemma4Unified {
 
     public var reasoningConfig: ReasoningConfig? { .gemma4 }
 }
+
+extension Gemma4: CheckpointPlanProviding {
+    public static func checkpointPlan(for configuration: Gemma4Configuration) -> CheckpointPlan {
+        Gemma4Checkpoint.plan(
+            tiedWordEmbeddings: configuration.textConfiguration.tieWordEmbeddings,
+            builtInModules: ["vision_tower", "embed_vision"])
+    }
+}
+
+extension Gemma4Unified: CheckpointPlanProviding {
+    public static func checkpointPlan(for configuration: Gemma4UnifiedConfiguration)
+        -> CheckpointPlan
+    {
+        let vision = configuration.visionConfiguration.map { _ in
+            ["vision_embedder", "embed_vision"]
+        }
+        let audio = configuration.audioConfiguration.map { _ in ["embed_audio"] }
+        return Gemma4Checkpoint.plan(
+            tiedWordEmbeddings: configuration.textConfiguration.tieWordEmbeddings,
+            builtInModules: Set((vision ?? []) + (audio ?? [])))
+    }
+}

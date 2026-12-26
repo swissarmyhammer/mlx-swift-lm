@@ -1458,7 +1458,9 @@ extension MuseGlimmer: LoRAModel {
 extension MuseGlimmer: ModelComponentsProviding {
     // The bf16 vision stack is ~3.7 GB. With it, the 4-bit model exceeds the wired limit of a
     // 24 GB Mac.
-    public var modelComponents: [ModelComponent: [CheckpointComponent]] {
+    public var modelComponents: [ModelComponent: [CheckpointComponent]] { Self.components }
+
+    private static var components: [ModelComponent: [CheckpointComponent]] {
         [.vision: .modules("vision_tower", "vision_adapter", "vision_projection")]
     }
 
@@ -1790,5 +1792,14 @@ extension MuseGlimmer: HiddenStateLanguageModel, DFlash2Target {
     /// and the soft cap of the target's logits.
     package func draftLogits(_ hiddenStates: MLXArray) -> MLXArray {
         languageModel.lmHead(hiddenStates)
+    }
+}
+
+extension MuseGlimmer: CheckpointPlanProviding {
+    public static func checkpointPlan(for _: MuseGlimmerConfiguration) -> CheckpointPlan {
+        var plan = CheckpointPlan()
+        plan.components = components
+        plan.onDemandComponents = [.vision]
+        return plan
     }
 }

@@ -369,3 +369,9 @@ extension Qwen3Model: LoRAModel {
 extension Qwen3Model {
     public var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.qwen3 }
 }
+
+extension Qwen3Model: CheckpointPlanProviding {
+    public static func checkpointPlan(for configuration: Qwen3Configuration) -> CheckpointPlan {
+        .tokenEmbeddings(tied: configuration.tieWordEmbeddings)
+    }
+}

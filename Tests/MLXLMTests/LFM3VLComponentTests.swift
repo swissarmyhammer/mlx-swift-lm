@@ -9,23 +9,26 @@ import XCTest
 @testable import MLXVLM
 
 final class LFM3VLComponentTests: XCTestCase {
+    /// The `config.json` of the tiny checkpoint.
+    static let configurationJSON = """
+        {"model_type": "lfm3_vl", "text_config": {"model_type":"lfm3", "vocab_size":32,
+          "hidden_size":16, "num_hidden_layers":2, "num_attention_heads":2,
+          "num_key_value_heads":1, "head_dim":8, "intermediate_size":24,
+          "layer_types":["conv","full_attention"]},
+         "vision_config": {"hidden_size":16, "intermediate_size":24,
+          "num_attention_heads":2, "num_key_value_heads":1, "patch_size":2,
+          "temporal_patch_size":2, "spatial_merge_size":2, "in_channels":3,
+          "conv_kernel_size":3, "norm_eps":0.00001, "num_hidden_layers":2,
+          "layer_types":["conv","full_attention"],
+          "rope_parameters":{"rope_type":"axial","rope_theta":1000000}},
+         "image_token_id":10, "video_token_id":11, "downsample_factor":2,
+         "projector_hidden_size":64, "projector_bias":true,
+         "projector_layer_norm_eps":0.00001, "projector_hidden_act":"gelu"}
+        """
+
     private func configuration() throws -> LFM3VLConfiguration {
-        let json = """
-            {"text_config": {"model_type":"lfm3", "vocab_size":32,
-              "hidden_size":16, "num_hidden_layers":2, "num_attention_heads":2,
-              "num_key_value_heads":1, "head_dim":8, "intermediate_size":24,
-              "layer_types":["conv","full_attention"]},
-             "vision_config": {"hidden_size":16, "intermediate_size":24,
-              "num_attention_heads":2, "num_key_value_heads":1, "patch_size":2,
-              "temporal_patch_size":2, "spatial_merge_size":2, "in_channels":3,
-              "conv_kernel_size":3, "norm_eps":0.00001, "num_hidden_layers":2,
-              "layer_types":["conv","full_attention"],
-              "rope_parameters":{"rope_type":"axial","rope_theta":1000000}},
-             "image_token_id":10, "video_token_id":11, "downsample_factor":2,
-             "projector_hidden_size":64, "projector_bias":true,
-             "projector_layer_norm_eps":0.00001, "projector_hidden_act":"gelu"}
-            """
-        return try JSONDecoder().decode(LFM3VLConfiguration.self, from: Data(json.utf8))
+        try JSONDecoder().decode(
+            LFM3VLConfiguration.self, from: Data(Self.configurationJSON.utf8))
     }
 
     private func checkpoint(rawNames: Bool = false, quantizedProjector: Bool = false) throws -> URL

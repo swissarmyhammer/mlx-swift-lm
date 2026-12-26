@@ -1698,3 +1698,16 @@ extension Qwen35TextModel {
     /// tool rounds.
     public var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.qwen35 }
 }
+
+extension Qwen35TextModel: CheckpointPlanProviding {
+    public static func checkpointPlan(for configuration: Qwen35TextConfiguration) -> CheckpointPlan
+    {
+        Qwen35CheckpointPolicy.targetPlan(tiedWordEmbeddings: configuration.tieWordEmbeddings)
+    }
+}
+
+extension Qwen35Model: CheckpointPlanProviding {
+    public static func checkpointPlan(for configuration: Qwen35Configuration) -> CheckpointPlan {
+        Qwen35TextModel.checkpointPlan(for: configuration.textConfig)
+    }
+}

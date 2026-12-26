@@ -732,8 +732,19 @@ extension Inkling2DraftModel: AdditionalWeightFilesProviding {
     /// The drafter's weights, beside the target's in the same checkpoint.
     public var additionalWeightFiles: [String] { [Inkling2DraftRegistration.weightFile] }
 
+    public var excludedCheckpointNamespaces: [String] { Self.targetNamespaces }
+
     /// The target's weights, which the target model loads: the drafter reads only its own.
-    public var excludedCheckpointNamespaces: [String] { ["model", "lm_head", "vision_tower"] }
+    private static let targetNamespaces = ["model", "lm_head", "vision_tower"]
+}
+
+extension Inkling2DraftModel: CheckpointPlanProviding {
+    public static func checkpointPlan(for _: Inkling2DraftConfiguration) -> CheckpointPlan {
+        var plan = CheckpointPlan()
+        plan.additionalFiles = [Inkling2DraftRegistration.weightFile]
+        plan.unreadNamespaces = targetNamespaces
+        return plan
+    }
 }
 
 // MARK: - Registration

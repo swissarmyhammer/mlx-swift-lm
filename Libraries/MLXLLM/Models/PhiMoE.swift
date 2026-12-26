@@ -267,3 +267,9 @@ extension PhiMoEModel: LoRAModel {
         model.layers
     }
 }
+
+extension PhiMoEModel: CheckpointPlanProviding {
+    public static func checkpointPlan(for _: PhiMoEConfiguration) -> CheckpointPlan {
+        .tokenEmbeddings(tied: false)
+    }
+}

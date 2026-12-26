@@ -804,8 +804,6 @@ public class NemotronHModel: Module, LLMModel, KVCacheDimensionProvider, LoRAMod
         return sanitized
     }
 
-    public var excludedCheckpointNamespaces: [String] { ["mtp"] }
-
     /// Predicate for casting: some parameters should stay in float32
     public var castPredicate: ((String) -> Bool)? {
         { key in
@@ -1106,5 +1104,18 @@ extension NemotronHModel {
         ReasoningConfig(
             startDelimiter: "<think>", endDelimiter: "</think>",
             promptStrategy: .templateFlag(key: "enable_thinking", defaultOn: true))
+    }
+}
+
+extension NemotronHModel: CheckpointPlanProviding {
+    /// The multi-token prediction head, which generation does not use.
+    private static let predictionNamespaces = ["mtp"]
+
+    public var excludedCheckpointNamespaces: [String] { Self.predictionNamespaces }
+
+    public static func checkpointPlan(for _: NemotronHConfiguration) -> CheckpointPlan {
+        var plan = CheckpointPlan()
+        plan.unreadNamespaces = predictionNamespaces
+        return plan
     }
 }

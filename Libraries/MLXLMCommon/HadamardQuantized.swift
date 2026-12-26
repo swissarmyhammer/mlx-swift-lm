@@ -651,3 +651,26 @@ public struct HadamardQuantizedCheckpointPolicy: Sendable {
         return String(key[..<dot])
     }
 }
+
+/// A `config.json` that holds a manifest beside the configuration of the base model.
+package struct HadamardQuantizedConfiguration<Base: Decodable>: Decodable {
+    /// The manifest of the quantized modules.
+    package let manifest: HadamardQuantizedManifest
+
+    /// The configuration of the base model.
+    package let base: Base
+
+    package init(from decoder: any Decoder) throws {
+        manifest = try HadamardQuantizedManifest(from: decoder)
+        base = try Base(from: decoder)
+    }
+
+    /// The checkpoint plan of the pack: that of the base model, but a rotated table stays in
+    /// memory, since only a plain quantized table can live in the file.
+    package func checkpointPlan(_ base: (Base) -> CheckpointPlan) -> CheckpointPlan {
+        var plan = base(self.base)
+        plan.inputOnlyTables.subtract(
+            manifest.modules.compactMap { $0.path.split(separator: ".").last.map(String.init) })
+        return plan
+    }
+}

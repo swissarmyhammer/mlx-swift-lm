@@ -261,3 +261,16 @@ extension MiMoModel: LoRAModel {
         model.layers
     }
 }
+
+extension MiMoModel: CheckpointPlanProviding {
+    /// The multi-token prediction head, which generation does not use.
+    private static let predictionNamespaces = ["model.mtp_layers"]
+
+    public var excludedCheckpointNamespaces: [String] { Self.predictionNamespaces }
+
+    public static func checkpointPlan(for _: MiMoConfiguration) -> CheckpointPlan {
+        var plan = CheckpointPlan()
+        plan.unreadNamespaces = predictionNamespaces
+        return plan
+    }
+}

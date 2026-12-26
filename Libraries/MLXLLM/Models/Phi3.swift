@@ -323,3 +323,9 @@ extension Phi3Model: LoRAModel {
         model.layers
     }
 }
+
+extension Phi3Model: CheckpointPlanProviding {
+    public static func checkpointPlan(for configuration: Phi3Configuration) -> CheckpointPlan {
+        .tokenEmbeddings(tied: configuration.tieWordEmbeddings)
+    }
+}

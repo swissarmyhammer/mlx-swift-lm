@@ -830,3 +830,15 @@ enum EmbeddingGemma2Masks {
         return (pattern .&& validKeys) .|| diagonal
     }
 }
+
+extension EmbeddingGemma2: CheckpointPlanProviding {
+    public static func checkpointPlan(for configuration: EmbeddingGemma2Configuration)
+        -> CheckpointPlan
+    {
+        var plan = CheckpointPlan()
+        plan.components = Gemma4Checkpoint.components
+        if configuration.vision != nil { plan.onDemandComponents.insert(.vision) }
+        if configuration.audio != nil { plan.onDemandComponents.insert(.audio) }
+        return plan
+    }
+}

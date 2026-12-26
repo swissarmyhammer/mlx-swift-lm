@@ -436,3 +436,9 @@ extension RicursiveModel: HiddenStateLanguageModel {
         lmHead(hiddenStates)
     }
 }
+
+extension RicursiveModel: CheckpointPlanProviding {
+    public static func checkpointPlan(for _: RicursiveConfiguration) -> CheckpointPlan {
+        .tokenEmbeddings(tied: false)
+    }
+}

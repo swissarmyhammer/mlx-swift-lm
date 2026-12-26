@@ -1108,4 +1108,16 @@ package enum Gemma4Checkpoint {
         .vision: .modules("vision_tower", "vision_embedder", "embed_vision"),
         .audio: .modules("audio_tower", "embed_audio"),
     ]
+
+    /// The plan of a model with the encoder modules `builtInModules`, which reads the per-layer
+    /// inputs only as a table.
+    package static func plan(tiedWordEmbeddings: Bool, builtInModules: Set<String> = [])
+        -> CheckpointPlan
+    {
+        var plan = CheckpointPlan.tokenEmbeddings(tied: tiedWordEmbeddings)
+        plan.inputOnlyTables.insert("embed_tokens_per_layer")
+        plan.components = components
+        plan.builtInModules = builtInModules
+        return plan
+    }
 }

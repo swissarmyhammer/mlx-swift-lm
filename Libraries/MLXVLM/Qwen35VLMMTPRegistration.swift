@@ -14,10 +14,12 @@ public enum Qwen35VLMMTPRegistration {
         await registry.registerDrafter(
             modelTypes: ["qwen3_5", "qwen3_5_moe", "qwen3_8", "qwen3_8_moe"],
             configuration: Qwen35MTPTextConfiguration.self,
+            checkpointPlan: { Qwen35CheckpointPolicy.drafterPlan(modelType: $0.modelType) },
             create: { Qwen35VLMNextNDraftModel($0.textConfiguration) })
         await registry.registerDrafter(
             modelTypes: ["qwen3_5_mtp", "qwen3_8_mtp"],
             configuration: Qwen35MTPTextConfiguration.self,
+            checkpointPlan: { Qwen35CheckpointPolicy.drafterPlan(modelType: $0.modelType) },
             create: {
                 Qwen35VLMNextNDraftModel(
                     $0.textConfiguration,

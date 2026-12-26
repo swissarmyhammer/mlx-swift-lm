@@ -131,9 +131,12 @@ package func filterLMHeadWeights(
 ) -> [String: MLXArray] {
     guard tiedWordEmbeddings else { return weights }
 
-    return weights.filter { key, _ in
-        !key.split(separator: ".").contains("lm_head")
-    }
+    return weights.filter { !isLanguageModelHead($0.key) }
+}
+
+/// Whether a tensor is a part of the output projection.
+func isLanguageModelHead(_ name: String) -> Bool {
+    name.split(separator: ".").contains("lm_head")
 }
 
 /// Time/Height/Width struct to represent information about input images.

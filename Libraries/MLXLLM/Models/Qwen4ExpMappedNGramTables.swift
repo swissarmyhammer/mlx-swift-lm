@@ -122,3 +122,14 @@ extension Qwen4ExpModel: MappedRowTablesProviding {
         model.layers.compactMap { $0.ple?.pleEmbedding.mappedTables?.table }
     }
 }
+
+extension Qwen4ExpModel: CheckpointPlanProviding {
+    public static func checkpointPlan(for configuration: Qwen4ExpConfiguration) -> CheckpointPlan {
+        var plan = CheckpointPlan()
+        plan.unreadNamespaces = Qwen4ExpCheckpoint.excludedNamespaces
+        plan.tiedWordEmbeddings = configuration.textConfiguration.tieWordEmbeddings
+        plan.mapsRows = Qwen4ExpCheckpoint.isNGramTable
+        plan.drops = Qwen4ExpCheckpoint.isCheckedConstant
+        return plan
+    }
+}

@@ -57,16 +57,10 @@ public struct BaseProcessorConfiguration: Codable, Sendable {
 }
 
 /// Creates a function that loads a configuration file and instantiates a model with the proper configuration
-private func create<C: Decodable, M>(
-    _ configurationType: C.Type, _ modelInit: @escaping (C) -> M
-) -> (Data) throws -> M {
-    { data in
-        let configuration = try JSONDecoder.json5().decode(C.self, from: data)
-        if let validating = configuration as? ModelConfigurationValidating {
-            try validating.validateModelConfiguration()
-        }
-        return modelInit(configuration)
-    }
+private func create<C: Decodable, M: LanguageModel>(
+    _ configuration: C.Type, _ makeModel: @escaping (C) -> M
+) -> ModelCreator<any LanguageModel> {
+    ModelCreator(configuration, M.self) { makeModel($0) }
 }
 
 private func create<C: Decodable, P>(
@@ -92,7 +86,7 @@ private func create<C: Decodable, P>(
 public enum VLMTypeRegistry {
 
     /// Shared instance with default model types.
-    public static let shared: ModelTypeRegistry<LanguageModel> = .init(creators: [
+    public static let shared: ModelTypeRegistry<LanguageModel> = .init(modelCreators: [
         "paligemma": create(PaliGemmaConfiguration.self, PaliGemma.init),
         "qwen2_vl": create(Qwen2VLConfiguration.self, Qwen2VL.init),
         "qwen2_5_vl": create(Qwen25VLConfiguration.self, Qwen25VL.init),
@@ -102,7 +96,7 @@ public enum VLMTypeRegistry {
         "qwen3_5_moe": create(Qwen35Configuration.self, Qwen35MoE.init),
         "qwen3_8": create(Qwen35Configuration.self, Qwen35.init),
         "qwen3_8_moe": create(Qwen35Configuration.self, Qwen35MoE.init),
-        "prism_hadamard_qwen35": createPrismHadamardQwen35Model,
+        "prism_hadamard_qwen35": prismHadamardQwen35Creator,
         "idefics3": create(Idefics3Configuration.self, Idefics3.init),
         "gemma3": create(Gemma3Configuration.self, Gemma3.init),
         "gemma4": create(Gemma4Configuration.self, Gemma4.init),
@@ -461,6 +455,12 @@ public final class VLMModelFactory: GenericModelFactory {
     /// Uses the registered model's `LoRAModel` conformance to select adapter targets.
     public func loraMetadata(configurationData: Data) async throws -> LoRAModelMetadata? {
         try await typeRegistry.loraMetadata(configurationData: configurationData)
+    }
+
+    public func checkpointPlan(configuration: Data, modelType: String) async throws
+        -> CheckpointPlan
+    {
+        try await typeRegistry.checkpointPlan(configuration: configuration, modelType: modelType)
     }
 
     public func _load(

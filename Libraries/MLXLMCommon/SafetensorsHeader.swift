@@ -78,6 +78,14 @@ public struct SafetensorsHeader: Equatable, Sendable {
     /// The tensors, in the order of their bytes in the file.
     public let tensors: [Tensor]
 
+    /// The number of bytes of the JSON header.
+    public let headerByteCount: Int
+
+    /// The number of bytes of the whole file: the length prefix, the header and the data.
+    public var fileByteCount: Int {
+        Self.lengthPrefixByteCount + headerByteCount + Int(dataByteCount)
+    }
+
     /// The number of data bytes the header names: the largest end of a tensor range, or zero
     /// for a header with no tensor.
     public var dataByteCount: UInt64 {
@@ -95,6 +103,7 @@ public struct SafetensorsHeader: Equatable, Sendable {
         guard let entries = try JSONSerialization.jsonObject(with: json) as? [String: Any] else {
             throw SafetensorsHeaderError.headerNotAnObject
         }
+        headerByteCount = json.count
         tensors = try entries.filter { $0.key != Self.metadataKey }
             .map { name, entry in try Self.tensor(named: name, entry: entry) }
             .sorted { $0.dataOffsets.lowerBound < $1.dataOffsets.lowerBound }

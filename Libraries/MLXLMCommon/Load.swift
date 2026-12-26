@@ -330,31 +330,6 @@ package enum WeightLoadingError: LocalizedError, Equatable {
     }
 }
 
-/// Maps one entry of a safetensors index onto the model directory.
-///
-/// A `model.safetensors.index.json` file comes inside a model repository that a
-/// person downloads, thus it is input from outside and this function does not
-/// trust it. A good entry is the relative path of a file in the model
-/// directory. An entry that starts at the root of the file system, and an entry
-/// that holds a `..` component, can name a file outside that directory, and
-/// this function rejects both. The examination is of the text of the entry
-/// alone, thus it reads no file and it changes no good entry.
-///
-/// - Parameters:
-///   - entry: One value of the `weight_map` of the index file.
-///   - modelDirectory: The directory that holds the model files.
-/// - Returns: The URL of the weight file in the model directory.
-/// - Throws: ``WeightLoadingError/weightFileOutsideModelDirectory(entry:modelDirectory:)``
-///   when the entry can name a file outside the model directory.
-private func weightFileURL(forIndexEntry entry: String, in modelDirectory: URL) throws -> URL {
-    let components = entry.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
-    guard !entry.isEmpty, !entry.hasPrefix("/"), !components.contains("..") else {
-        throw WeightLoadingError.weightFileOutsideModelDirectory(
-            entry: entry, modelDirectory: modelDirectory)
-    }
-    return modelDirectory.appendingPathComponent(entry)
-}
-
 /// How the safetensors files holding a model's weights are chosen.
 ///
 /// ## See Also
@@ -455,151 +430,160 @@ package func safetensorWeightURLs(
     guard modelDirectory.isFileURL else {
         throw WeightLoadingError.modelDirectoryIsNotAFileURL(modelDirectory)
     }
+    return try WeightFileListing(modelDirectory: modelDirectory)
+        .files(selection: selection, additional: additionalFiles)
+        .map(modelDirectory.appendingPathComponent)
+}
 
-    let present = topLevelSafetensorURLs(in: modelDirectory)
+/// The weight files of a checkpoint and its index, from which a ``WeightFileSelection`` chooses:
+/// those of a directory on disk, or those a ``CheckpointManifest`` lists.
+struct WeightFileListing {
+    /// The name of the file that maps each checkpoint key to its weight file.
+    static let indexName = "model.safetensors.index.json"
 
-    let selected: [URL]
-    switch selection {
-    case .skipped:
-        return []
-    case .allFilesPresent:
-        selected = present
-    case .automatic:
-        selected = try indexedWeightURLs(in: modelDirectory) ?? conventionalWeightURLs(in: present)
-    case .named(let names):
-        selected = try namedWeightURLs(names, in: modelDirectory)
-    case .indexedKeyPrefixes(let prefixes):
-        selected =
-            try indexedWeightURLs(forKeyPrefixes: prefixes, in: modelDirectory)
-            ?? conventionalWeightURLs(in: present)
-    }
+    /// Where the checkpoint is, which errors name.
+    private let location: URL
 
-    var seen = Set(selected.map(\.standardizedFileURL.path))
-    var urls = selected
-    for name in additionalFiles {
-        let url = modelDirectory.appendingPathComponent(name)
-        guard FileManager.default.fileExists(atPath: url.path),
-            seen.insert(url.standardizedFileURL.path).inserted
-        else {
-            continue
+    /// The safetensors files at the top level of the checkpoint, ordered by name.
+    private let topLevel: [String]
+
+    /// The contents of the index, or `nil` when there is none.
+    let index: () throws -> Data?
+
+    /// Whether the checkpoint has the file at a path.
+    private let contains: (String) -> Bool
+
+    /// The files in `modelDirectory`.
+    init(modelDirectory: URL) {
+        let contents = (try? contentsOfModelDirectory(modelDirectory)) ?? []
+        func path(_ name: String) -> String {
+            modelDirectory.appendingPathComponent(name).path
         }
-        urls.append(url)
-    }
-    return urls
-}
-
-/// The files named by `model.safetensors.index.json`, or `nil` when there is no index or it
-/// names a file the directory does not contain.
-///
-/// Existence is checked against the file system rather than the top-level listing: an index may
-/// legitimately map weights into a subdirectory, and that is a deliberate statement about where
-/// this model's weights live rather than an unrelated file that happens to be nearby.
-///
-/// An entry that can name a file outside the model directory is rejected before any file is
-/// read, through ``weightFileURL(forIndexEntry:in:)``.
-private func indexedWeightURLs(in modelDirectory: URL) throws -> [URL]? {
-    let indexURL = modelDirectory.appendingPathComponent("model.safetensors.index.json")
-    guard FileManager.default.fileExists(atPath: indexURL.path) else {
-        return nil
-    }
-
-    let data = try Data(contentsOf: indexURL)
-    let index = try JSONDecoder().decode(SafetensorsIndex.self, from: data)
-    let urls = try Set(index.weightMap.values)
-        .sorted()
-        .map { try weightFileURL(forIndexEntry: $0, in: modelDirectory) }
-
-    guard !urls.isEmpty,
-        urls.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) })
-    else {
-        return nil
-    }
-    return urls
-}
-
-/// The files that `model.safetensors.index.json` maps a key with one of `prefixes` to, for
-/// ``WeightFileSelection/indexedKeyPrefixes(_:)``, or `nil` when there is no index.
-///
-/// - Throws: ``WeightLoadingError/indexedKeyPrefixesUnmapped(prefixes:modelDirectory:)`` when
-///   the index maps no such key,
-///   ``WeightLoadingError/weightFileOutsideModelDirectory(entry:modelDirectory:)`` for an entry
-///   that can leave the directory,
-///   ``WeightLoadingError/namedWeightFileMissing(name:modelDirectory:)`` for a mapped file that
-///   is not there, or an error when the index cannot be read or decoded.
-private func indexedWeightURLs(forKeyPrefixes prefixes: [String], in modelDirectory: URL) throws
-    -> [URL]?
-{
-    let indexURL = modelDirectory.appendingPathComponent("model.safetensors.index.json")
-    guard FileManager.default.fileExists(atPath: indexURL.path) else {
-        return nil
-    }
-    let index = try JSONDecoder().decode(
-        SafetensorsIndex.self, from: Data(contentsOf: indexURL))
-    let names = Set(
-        index.weightMap.compactMap { key, file in
-            prefixes.contains(where: key.hasPrefix) ? file : nil
-        })
-    guard !names.isEmpty else {
-        throw WeightLoadingError.indexedKeyPrefixesUnmapped(
-            prefixes: prefixes, modelDirectory: modelDirectory)
-    }
-    return try namedWeightURLs(names.sorted(), in: modelDirectory)
-}
-
-/// The files `names` names in `modelDirectory`, for ``WeightFileSelection/named(_:)``.
-///
-/// - Throws: ``WeightLoadingError/weightFileOutsideModelDirectory(entry:modelDirectory:)`` for a
-///   name that can leave the directory, and
-///   ``WeightLoadingError/namedWeightFileMissing(name:modelDirectory:)`` for a file that is not
-///   there.
-private func namedWeightURLs(_ names: [String], in modelDirectory: URL) throws -> [URL] {
-    try names.map { name in
-        let url = try weightFileURL(forIndexEntry: name, in: modelDirectory)
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            throw WeightLoadingError.namedWeightFileMissing(
-                name: name, modelDirectory: modelDirectory)
-        }
-        return url
-    }
-}
-
-/// The selection `loadWeights` applies for `model`, unless the caller skips the weights:
-/// ``WeightFileSelection/indexedKeyPrefixes(_:)`` of the prefixes an
-/// ``IndexedWeightKeyPrefixesProviding`` model names, or ``WeightFileSelection/named(_:)`` of
-/// the files an ``ExclusiveWeightFilesProviding`` model names; else the caller's selection.
-private func effectiveWeightFileSelection(
-    _ selection: WeightFileSelection, for model: BaseLanguageModel
-) -> WeightFileSelection {
-    if selection != .skipped,
-        let prefixes = (model as? any IndexedWeightKeyPrefixesProviding)?.indexedWeightKeyPrefixes
-    {
-        return .indexedKeyPrefixes(prefixes)
-    }
-    guard selection != .skipped,
-        let exclusive = (model as? any ExclusiveWeightFilesProviding)?.exclusiveWeightFiles
-    else { return selection }
-    return .named(exclusive)
-}
-
-/// The conventionally named weight files among `present`, matching `mlx_lm.utils.load_model`'s
-/// `model*.safetensors` glob, with `weight*.safetensors` and then everything as fallbacks.
-private func conventionalWeightURLs(in present: [URL]) -> [URL] {
-    for prefix in ["model", "weight"] {
-        let matches = present.filter { $0.lastPathComponent.hasPrefix(prefix) }
-        if !matches.isEmpty {
-            return matches
+        location = modelDirectory
+        topLevel = contents.filter { $0.pathExtension == "safetensors" }
+            .map(\.lastPathComponent).sorted()
+        contains = { FileManager.default.fileExists(atPath: path($0)) }
+        index = {
+            guard FileManager.default.fileExists(atPath: path(Self.indexName)) else { return nil }
+            return try Data(contentsOf: modelDirectory.appendingPathComponent(Self.indexName))
         }
     }
-    return present
+
+    /// The files that `manifest` lists.
+    init(_ manifest: CheckpointManifest) {
+        location = manifest.location
+        topLevel = manifest.headers.keys.filter { !$0.contains("/") }.sorted()
+        contains = { manifest.headers[$0] != nil }
+        index = { manifest.index }
+    }
+
+    /// The files `selection` chooses, then the `additional` ones that are present.
+    func files(selection: WeightFileSelection, additional: [String]) throws -> [String] {
+        let selected: [String]
+        switch selection {
+        case .skipped:
+            return []
+        case .allFilesPresent:
+            selected = topLevel
+        case .automatic:
+            selected = try indexed() ?? conventional
+        case .named(let names):
+            selected = try named(names)
+        case .indexedKeyPrefixes(let prefixes):
+            selected = try indexed(forKeyPrefixes: prefixes) ?? conventional
+        }
+        var seen = Set(selected)
+        return selected + additional.filter { contains($0) && seen.insert($0).inserted }
+    }
+
+    /// Every weight file of the checkpoint: those at its top level and those its index names.
+    func all() throws -> Set<String> {
+        try Set(topLevel).union(indexed() ?? [])
+    }
+
+    /// The files the index names, or `nil` when there is no index or it names a file the
+    /// checkpoint does not contain.
+    ///
+    /// An index may map weights into a subdirectory, which is a deliberate statement about where
+    /// this model's weights live rather than an unrelated file that happens to be nearby.
+    private func indexed() throws -> [String]? {
+        guard let weightMap = try weightMap() else { return nil }
+        let names = Set(weightMap.values).sorted()
+        try names.forEach(checkEntry)
+        return names.isEmpty || !names.allSatisfy(contains) ? nil : names
+    }
+
+    /// The files the index maps a key with one of `prefixes` to, for
+    /// ``WeightFileSelection/indexedKeyPrefixes(_:)``, or `nil` when there is no index.
+    private func indexed(forKeyPrefixes prefixes: [String]) throws -> [String]? {
+        guard let weightMap = try weightMap() else { return nil }
+        let names = Set(
+            weightMap.compactMap { key, file in
+                prefixes.contains(where: key.hasPrefix) ? file : nil
+            })
+        guard !names.isEmpty else {
+            throw WeightLoadingError.indexedKeyPrefixesUnmapped(
+                prefixes: prefixes, modelDirectory: location)
+        }
+        return try named(names.sorted())
+    }
+
+    /// The files `names` names, for ``WeightFileSelection/named(_:)``. Each must be present.
+    private func named(_ names: [String]) throws -> [String] {
+        for name in names {
+            try checkEntry(name)
+            guard contains(name) else {
+                throw WeightLoadingError.namedWeightFileMissing(
+                    name: name, modelDirectory: location)
+            }
+        }
+        return names
+    }
+
+    /// The conventionally named files, matching `mlx_lm.utils.load_model`'s `model*.safetensors`
+    /// glob, with `weight*.safetensors` and then everything as fallbacks.
+    private var conventional: [String] {
+        ["model", "weight"].lazy
+            .map { prefix in topLevel.filter { $0.hasPrefix(prefix) } }
+            .first { !$0.isEmpty } ?? topLevel
+    }
+
+    /// The name of the weight file that holds each checkpoint key, or `nil` without an index.
+    private func weightMap() throws -> [String: String]? {
+        try index().map { try JSONDecoder().decode(SafetensorsIndex.self, from: $0).weightMap }
+    }
+
+    /// Throws for an entry of the index that can name a file outside the checkpoint.
+    ///
+    /// The index comes inside a model repository that a person downloads, thus it is input from
+    /// outside. A good entry is the relative path of a file in the checkpoint. An entry that
+    /// starts at the root of the file system, and one that holds a `..` component, are rejected
+    /// by their text alone.
+    private func checkEntry(_ entry: String) throws {
+        let components = entry.split(separator: "/", omittingEmptySubsequences: false)
+        guard !entry.isEmpty, !entry.hasPrefix("/"), !components.contains("..") else {
+            throw WeightLoadingError.weightFileOutsideModelDirectory(
+                entry: entry, modelDirectory: location)
+        }
+    }
 }
 
-private func topLevelSafetensorURLs(in modelDirectory: URL) -> [URL] {
-    let contents = (try? contentsOfModelDirectory(modelDirectory)) ?? []
-    return
-        contents
-        .filter { $0.pathExtension == "safetensors" }
-        .sorted { $0.lastPathComponent < $1.lastPathComponent }
-        .map { modelDirectory.appendingPathComponent($0.lastPathComponent) }
+extension WeightFileSelection {
+    /// The files `model` names in place of the selection of the caller:
+    /// ``indexedKeyPrefixes(_:)`` of the prefixes of an ``IndexedWeightKeyPrefixesProviding``
+    /// model, or ``named(_:)`` of the files of an ``ExclusiveWeightFilesProviding`` model.
+    fileprivate static func required(by model: BaseLanguageModel) -> WeightFileSelection? {
+        if let model = model as? any IndexedWeightKeyPrefixesProviding {
+            return .indexedKeyPrefixes(model.indexedWeightKeyPrefixes)
+        }
+        return (model as? any ExclusiveWeightFilesProviding).map { .named($0.exclusiveWeightFiles) }
+    }
+
+    /// The selection of a load whose model requires `required`, which overrides every selection
+    /// but ``skipped``.
+    func overridden(by required: WeightFileSelection?) -> WeightFileSelection {
+        self == .skipped ? self : required ?? self
+    }
 }
 
 func contentsOfModelDirectory(
@@ -727,7 +711,7 @@ public func loadWeights(
     let additionalFiles = (model as? any AdditionalWeightFilesProviding)?.additionalWeightFiles
     let weightURLs = try safetensorWeightURLs(
         in: modelDirectory,
-        selection: effectiveWeightFileSelection(weightFileSelection, for: model),
+        selection: weightFileSelection.overridden(by: .required(by: model)),
         additionalFiles: additionalFiles ?? [])
     await ModelWeightResidency.shared.raise(
         toCoverWeightBytes: weightFileBytes(of: weightURLs))

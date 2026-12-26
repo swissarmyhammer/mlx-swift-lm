@@ -136,7 +136,10 @@ public final class JinaRerankerModel: Module, LanguageModel, KVCacheDimensionPro
     /// `jinaai/jina-reranker-v3` packages the same model with the projector in its single
     /// `model.safetensors` and ships no such file. A name that is not present is ignored, so the
     /// declaration costs that layout nothing.
-    public var additionalWeightFiles: [String] { ["projector.safetensors"] }
+    public var additionalWeightFiles: [String] { [Self.projectorFile] }
+
+    /// The file of the projector, beside the weights of the language model.
+    private static let projectorFile = "projector.safetensors"
 
     /// Where the two projector layers arrive under each packaging of this model.
     ///
@@ -155,5 +158,13 @@ public final class JinaRerankerModel: Module, LanguageModel, KVCacheDimensionPro
         weights.reduce(into: [:]) { result, item in
             result[Self.projectorKeys[item.key] ?? item.key] = item.value
         }
+    }
+}
+
+extension JinaRerankerModel: CheckpointPlanProviding {
+    public static func checkpointPlan(for _: Qwen3Configuration) -> CheckpointPlan {
+        var plan = CheckpointPlan()
+        plan.additionalFiles = [projectorFile]
+        return plan
     }
 }

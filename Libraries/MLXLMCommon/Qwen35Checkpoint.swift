@@ -54,6 +54,26 @@ package struct Qwen35CheckpointPolicy: Sendable {
     /// The MTP head, which the target drops, so the loader need not read it.
     package static var excludedTargetNamespaces: [String] { mtpComponent.namespaces }
 
+    /// The plan of a target: its vision tower on demand or absent, its MTP head unread.
+    package static func targetPlan(tiedWordEmbeddings: Bool, onDemand: Set<ModelComponent> = [])
+        -> CheckpointPlan
+    {
+        var plan = CheckpointPlan.tokenEmbeddings(tied: tiedWordEmbeddings)
+        plan.unreadNamespaces = excludedTargetNamespaces
+        plan.components = components
+        plan.onDemandComponents = onDemand
+        return plan
+    }
+
+    /// The plan of a drafter that reads the MTP head of a `modelType` checkpoint.
+    package static func drafterPlan(modelType: String) -> CheckpointPlan {
+        var plan = CheckpointPlan()
+        // The layout alone, not the convention of its norms, decides what the drafter reads.
+        plan.unreadNamespaces =
+            Self(modelType: modelType, preconvertedNorms: false).excludedCheckpointNamespaces
+        return plan
+    }
+
     package static func targetWeights(_ weights: [String: MLXArray]) -> [String: MLXArray] {
         let mapping = CheckpointNameMapping(mtpComponent.namespaces.map { .excludePrefix($0) })
         return weights.filter { name, _ in mapping.mapName(name) != nil }

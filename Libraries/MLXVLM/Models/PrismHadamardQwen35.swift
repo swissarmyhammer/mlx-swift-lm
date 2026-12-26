@@ -40,9 +40,9 @@ public final class PrismHadamardQwen35: Qwen35 {
 
 /// Registry creator for `prism_hadamard_qwen35`: the manifest and the base configuration sit in
 /// the same `config.json`.
-func createPrismHadamardQwen35Model(configuration data: Data) throws -> any LanguageModel {
-    let decoder = JSONDecoder.json5()
-    let manifest = try decoder.decode(HadamardQuantizedManifest.self, from: data)
-    let configuration = try decoder.decode(Qwen35Configuration.self, from: data)
-    return try PrismHadamardQwen35(configuration, manifest: manifest)
+var prismHadamardQwen35Creator: ModelCreator<any LanguageModel> {
+    .init(
+        HadamardQuantizedConfiguration<Qwen35Configuration>.self, PrismHadamardQwen35.self,
+        checkpointPlan: { $0.checkpointPlan(PrismHadamardQwen35.checkpointPlan(for:)) },
+        make: { try PrismHadamardQwen35($0.base, manifest: $0.manifest) })
 }

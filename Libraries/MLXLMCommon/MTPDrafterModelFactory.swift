@@ -32,20 +32,23 @@ extension ModelTypeRegistry where T == any MTPDrafterModel {
     /// `Configuration`.
     ///
     /// A `config.json` matches when it decodes and `matches` holds for its configuration. The
-    /// creator is `drafterCreator(_:create:)`, so that every drafter registered this way reads
-    /// its configuration the same way.
+    /// creator also states the plan of its checkpoint, see ``CheckpointPlanProviding``.
     ///
     /// - Parameters:
     ///   - modelTypes: The `model_type` values of the checkpoints that ship the drafter.
     ///   - configuration: The configuration the drafter is built from.
     ///   - matches: Whether a decoded configuration is one of this drafter.
+    ///   - checkpointPlan: The plan of a configuration the drafter type does not take itself, or
+    ///     `nil` for the plan of the drafter type.
     ///   - create: The drafter of a validated configuration.
-    public func registerDrafter<Configuration: Decodable>(
+    public func registerDrafter<Configuration: Decodable, Drafter: MTPDrafterModel>(
         modelTypes: [String], configuration: Configuration.Type,
         matches: @escaping (Configuration) -> Bool,
-        create: @escaping (Configuration) throws -> any MTPDrafterModel
+        checkpointPlan: ((Configuration) -> CheckpointPlan)? = nil,
+        create: @escaping (Configuration) throws -> Drafter
     ) {
-        let creator = Self.drafterCreator(configuration, create: create)
+        let creator = ModelCreator<any MTPDrafterModel>(
+            configuration, Drafter.self, checkpointPlan: checkpointPlan, make: create)
         for modelType in modelTypes {
             registerModelType(
                 modelType,
@@ -60,40 +63,24 @@ extension ModelTypeRegistry where T == any MTPDrafterModel {
     /// Registers the only drafter of each of `modelTypes`, read from a `config.json` that decodes
     /// as `Configuration`, in place of any creator registered for those model types before.
     ///
-    /// The creator is `drafterCreator(_:create:)`. Registering again replaces the creator, so a
-    /// registration that runs more than once leaves one creator.
+    /// Registering again replaces the creator, so a registration that runs more than once leaves
+    /// one creator.
     ///
     /// - Parameters:
     ///   - modelTypes: The `model_type` values of the checkpoints that ship the drafter.
     ///   - configuration: The configuration the drafter is built from.
+    ///   - checkpointPlan: The plan of a configuration the drafter type does not take itself, or
+    ///     `nil` for the plan of the drafter type.
     ///   - create: The drafter of a validated configuration.
-    public func registerDrafter<Configuration: Decodable>(
+    public func registerDrafter<Configuration: Decodable, Drafter: MTPDrafterModel>(
         modelTypes: [String], configuration: Configuration.Type,
-        create: @escaping (Configuration) throws -> any MTPDrafterModel
+        checkpointPlan: ((Configuration) -> CheckpointPlan)? = nil,
+        create: @escaping (Configuration) throws -> Drafter
     ) {
-        let creator = Self.drafterCreator(configuration, create: create)
+        let creator = ModelCreator<any MTPDrafterModel>(
+            configuration, Drafter.self, checkpointPlan: checkpointPlan, make: create)
         for modelType in modelTypes {
             registerModelType(modelType, creator: creator)
-        }
-    }
-
-    /// The creator both `registerDrafter` variants register: it decodes the `config.json` as
-    /// `Configuration`, throwing the decoding error of one that does not decode, validates the
-    /// configuration when `Configuration` is ``ModelConfigurationValidating``, and builds the
-    /// drafter from it.
-    ///
-    /// - Parameters:
-    ///   - configuration: The configuration the drafter is built from.
-    ///   - create: The drafter of a validated configuration.
-    /// - Returns: The creator of the drafter of a `config.json`.
-    static func drafterCreator<Configuration: Decodable>(
-        _ configuration: Configuration.Type,
-        create: @escaping (Configuration) throws -> any MTPDrafterModel
-    ) -> (Data) throws -> any MTPDrafterModel {
-        { data in
-            let decoded = try JSONDecoder.json5().decode(Configuration.self, from: data)
-            try (decoded as? any ModelConfigurationValidating)?.validateModelConfiguration()
-            return try create(decoded)
         }
     }
 }
@@ -277,6 +264,12 @@ public final class MTPDrafterModelFactory: GenericModelFactory {
         return MTPDrafterContext(configuration: modelConfig, model: model)
     }
 
+    public func checkpointPlan(configuration: Data, modelType: String) async throws
+        -> CheckpointPlan
+    {
+        try await typeRegistry.checkpointPlan(configuration: configuration, modelType: modelType)
+    }
+
     /// Wraps a drafter context in an ``MTPDrafterContainer``.
     ///
     /// - Parameter context: The context that ``_load(configuration:tokenizerLoader:)`` gave back.
@@ -382,6 +375,35 @@ public struct MTPDrafterRegistration: Sendable {
     /// - Returns: the family.
     public func registration(for target: any LanguageModel) -> MTPDrafterRegistration {
         families.first { $0.drafts(for: target) } ?? candidates.first ?? self
+    }
+
+    /// The memory the drafter of a checkpoint will hold, estimated without loading it.
+    ///
+    /// No target picks a family here, so the first family that has the model type of the
+    /// checkpoint gives the estimate. A family of the text target and one of the vision-language
+    /// target read the same tensors of a checkpoint.
+    ///
+    /// - Parameters:
+    ///   - manifest: The checkpoint that holds the drafter, alone or beside its target.
+    ///   - options: The options of the load.
+    /// - Returns: The estimate, or `nil` when no family has a drafter for the checkpoint, or the
+    ///   checkpoint holds none.
+    /// - Throws: A decoding error of `config.json`, or ``WeightLoadingError``.
+    public func memory(
+        of manifest: CheckpointManifest, options: CheckpointLoadOptions = .init()
+    ) async throws -> CheckpointMemory? {
+        for family in families {
+            await family.registerDrafterTypes()
+            do {
+                let memory = try await manifest.memory(for: family.factory, options: options)
+                return memory.held + memory.backed > 0 ? memory : nil
+            } catch ModelFactoryError.unsupportedModelType {
+                continue
+            } catch WeightLoadingError.indexedKeyPrefixesUnmapped {
+                return nil
+            }
+        }
+        return nil
     }
 
     /// The loader of the drafter that drafts for `target`: it registers the drafter model types

@@ -132,3 +132,9 @@ extension Gemma4Model {
     /// pair (see `ReasoningConfig.gemma4`).
     public var reasoningConfig: ReasoningConfig? { .gemma4 }
 }
+
+extension Gemma4Model: CheckpointPlanProviding {
+    public static func checkpointPlan(for configuration: Gemma4Configuration) -> CheckpointPlan {
+        Gemma4TextModel.checkpointPlan(for: configuration.textConfig)
+    }
+}
