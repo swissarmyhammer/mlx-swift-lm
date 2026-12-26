@@ -28,47 +28,6 @@ enum Qwen4MTPModel {
     /// Whether the checkpoint and its tokenizer are local; the suites download nothing.
     static let isLocal = checkpoint.isLocal
 
-    /// The two best logits of one row.
-    private static let topCandidateCount = 2
-
-    /// Where MTP first parts from plain decode, as ``divergence(mtp:plain:context:)`` finds it.
-    typealias Divergence = MTPDivergence
-
-    /// Where `mtp` first parts from `plain`.
-    ///
-    /// - Parameters:
-    ///   - mtp: The tokens MTP wrote after `context`.
-    ///   - plain: The tokens plain decode wrote after `context`.
-    ///   - context: The tokens both decodes followed.
-    /// - Returns: The divergence, or `nil` when the two are the same.
-    /// - Throws: The error of the model load.
-    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    static func divergence(mtp: [Int], plain: [Int], context: [Int]) async throws -> Divergence? {
-        try await MTPDivergence.find(mtp: mtp, plain: plain, context: context) { tokens in
-            let container = try await make(speculates: false).loadContainer()
-            return await container.perform { modelContext in
-                MTPDivergence.topCandidates(
-                    of: modelContext.model(
-                        LMInput.Text(tokens: MLXArray(tokens.map(Int32.init))[.newAxis, 0...]),
-                        cache: nil, state: nil
-                    ).logits[0, -1])
-            }
-        }
-    }
-
-    /// The two best tokens of one row of logits, best first, with their log probabilities: the
-    /// gap of two log probabilities of one row is the gap of their logits.
-    ///
-    /// - Parameter logits: The logits of one row, over the vocabulary.
-    /// - Returns: The two candidates.
-    static func topCandidates(of logits: MLXArray) -> [GenerateTokenLogProbability] {
-        let row = logits.asType(.float32)
-        let logProbabilities = row - logSumExp(row)
-        let order = argSort(-logProbabilities)[..<topCandidateCount]
-        return zip(order.asArray(Int.self), logProbabilities[order].asArray(Float.self))
-            .map { GenerateTokenLogProbability(token: $0, logProbability: $1) }
-    }
-
     /// Drops the reasoning protocol, so that the executor renders the plain prompt a suite can
     /// render again to read the logits of plain decode.
     struct PlainPromptResolver: ModelConfigurationResolver {
@@ -170,20 +129,6 @@ enum Qwen4MTPModel {
         return LoadedWithDrafter(
             model: model, speculation: speculation, container: container, drafter: drafter)
     }
-}
-
-extension MTPDivergence {
-
-    /// Whether MTP wrote the second best token, within
-    /// ``Qwen4MoEMTPCheckpoint/defaultNearTieLogitGap`` of the best: the divergence reads its
-    /// logits from an uncached forward pass, as the measurement of that gap did.
-    var mtpWroteANearTie: Bool {
-        wroteSecondBest(within: Qwen4MoEMTPCheckpoint.defaultNearTieLogitGap)
-    }
-
-    /// Whether MTP wrote the best token of the uncached forward pass, thus plain decode's cached
-    /// forward passes rounded the other way.
-    var mtpWroteTheArgmax: Bool { wroteTheArgmax }
 }
 
 #endif

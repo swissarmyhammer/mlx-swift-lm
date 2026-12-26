@@ -93,10 +93,9 @@ private enum MTPChatCheck: String, CaseIterable {
     /// A follow-up turn of the MTP session feeds the drafter only the prompt past the cached prefix.
     case drafterPrefillsOnlyTheSuffix
     /// The MTP session writes the tokens of the plain session, or parts from
-    /// them only at a near-tie of plain's two best tokens
-    /// (``MTPChatTokenMatch/nearTieLogitTolerance``). A turn whose prompt
-    /// differs from the plain turn's, because an earlier turn parted at such a
-    /// near-tie, has no plain tokens to match and holds.
+    /// them only as rounding does (``MTPChatTokenMatch``). A turn whose prompt
+    /// differs from the plain turn's, because an earlier turn parted so, has
+    /// no plain tokens to match and holds.
     case matchesPlainTokens
     /// A follow-up turn of the MTP session decodes faster than the plain session.
     case decodesFasterThanPlain

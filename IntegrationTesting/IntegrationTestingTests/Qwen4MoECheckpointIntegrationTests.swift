@@ -9,6 +9,7 @@
 // 7 target shards, and ships no `tokenizer.json` and no Jinja template: it takes the tokenizer
 // of the 4-bit checkpoint, and both render with `Qwen4ChatTemplate`.
 
+import BenchmarkHelpers
 import Foundation
 import HuggingFace
 import IntegrationTestHelpers
@@ -77,14 +78,6 @@ struct Qwen4MoEMTPCheckpoint: Sendable, CustomTestStringConvertible {
     /// The quantization, as the output names it.
     let label: String
 
-    /// The largest gap of the two best logits at which MTP may write a token other than plain
-    /// greedy decoding: the verify pass scores several tokens at once, and its bfloat16 rounding
-    /// can break a near tie the other way (25.25 against 25.125 on the Fibonacci prompt).
-    static let defaultNearTieLogitGap: Float = 0.75
-
-    /// The near-tie gap of this checkpoint.
-    var nearTieLogitGap = defaultNearTieLogitGap
-
     var testDescription: String { label }
 
     static let oQ4e = Qwen4MoEMTPCheckpoint(
@@ -118,11 +111,7 @@ struct Qwen4MoEMTPCheckpoint: Sendable, CustomTestStringConvertible {
 /// is not would download it.
 private let qwen4MoEMTPCheckpoints = [
     Qwen4MoEMTPCheckpoint(
-        configuration: qwen4MoEOQ3eMTP, revision: qwen4MoEOQ3eMTPRevision, label: "oQ3e",
-        // The 3-bit target parts its cached decode from a cold forward at a wider gap: on the
-        // Fibonacci prompt plain decode writes 264 where the cold forward and MTP write 449,
-        // at 26.625 against 25.75.
-        nearTieLogitGap: 1.0),
+        configuration: qwen4MoEOQ3eMTP, revision: qwen4MoEOQ3eMTPRevision, label: "oQ3e"),
     .oQ4e,
     Qwen4MoEMTPCheckpoint(
         configuration: qwen4MoEOQ8eMTP, revision: qwen4MoEOQ8eMTPRevision, label: "oQ8e"),
@@ -299,8 +288,8 @@ extension ModelLoadingSuite.Qwen4MoECheckpointIntegrationTests {
         #expect(text.contains("Paris"))
     }
 
-    /// MTP decodes the tokens of plain greedy decoding, or parts from them only at a bfloat16
-    /// near tie (see ``Qwen4MoEMTPCheckpoint/nearTieLogitGap``).
+    /// MTP decodes the tokens of plain greedy decoding, or parts from them only as rounding does
+    /// (``MTPChatTokenMatch``).
     @Test(
         "The MTP head drafts tokens the greedy target accepts",
         arguments: qwen4MoEMTPCheckpoints)
@@ -328,21 +317,13 @@ extension ModelLoadingSuite.Qwen4MoECheckpointIntegrationTests {
                 + "MTP \(info.tokensPerSecond) tok/s, accepted \(info.acceptedDraftTokens ?? 0) "
                 + "of \(info.proposedDraftTokens ?? 0): "
                 + target.tokenizer.decode(tokenIds: plain.tokens).debugDescription)
-        let divergence = await MTPDivergence.find(
-            mtp: speculative.tokens, plain: plain.tokens,
-            context: input.text.tokens.reshaped(-1).asArray(Int.self)
-        ) { tokens in
-            MTPDivergence.topCandidates(
-                of: target.model(MLXArray(tokens.map(Int32.init))[.newAxis, 0...], cache: nil)[
-                    0, -1])
-        }
-        print(
-            "Qwen4-35B-A3B-\(checkpoint.label) MTP vs plain: \(divergence.map(String.init) ?? "equal")"
-        )
+        let match = MTPChatTokenMatch(
+            mtp: speculative.tokens.map { MTPChatToken(token: $0) },
+            plain: try Benchmark.plainTokensWithCandidates(
+                input: input, context: target, parameters: parameters, count: plain.tokens.count))
+        print("Qwen4-35B-A3B-\(checkpoint.label) MTP vs plain: \(match.summary)")
         #expect(!plain.tokens.isEmpty)
-        #expect(
-            divergence.map { $0.isNearTie(within: checkpoint.nearTieLogitGap) } ?? true,
-            "\(divergence.map(String.init) ?? "")")
+        #expect(match.holds, "\(match.summary)")
         #expect((info.acceptedDraftTokens ?? 0) > 0)
         #expect(info.passthroughReason == nil)
     }

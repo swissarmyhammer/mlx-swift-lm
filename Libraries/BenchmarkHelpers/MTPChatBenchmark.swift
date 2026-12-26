@@ -257,12 +257,11 @@ private struct MTPChatSessionRunner {
     let instructions: String
     let speculativeDecoding: SpeculativeDecodingConfig?
 
-    /// The candidates each turn reports for each step: the two best for a plain
-    /// session (``MTPBlockSweep/reportedCandidateCount``), so a parting from it
-    /// can be told a near-tie, and none for a speculative session, which cannot
-    /// report them.
+    /// The candidates each turn reports for each step: those
+    /// ``MTPChatTokenMatch`` reads for a plain session, and none for a
+    /// speculative session, which cannot report them.
     var candidateCount: Int? {
-        speculativeDecoding == nil ? MTPBlockSweep.reportedCandidateCount : nil
+        speculativeDecoding == nil ? MTPChatTokenMatch.candidateCount : nil
     }
 
     /// Runs the prompts of `scenario` in a new session, then its edit in a fork

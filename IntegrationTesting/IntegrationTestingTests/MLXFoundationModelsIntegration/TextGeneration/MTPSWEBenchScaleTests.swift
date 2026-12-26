@@ -222,8 +222,9 @@ struct SessionRunner {
             peakMemoryBytes: peakMemoryBytes)
     }
 
-    /// The entries `pass` adds to the transcript: its reasoning, then its tool call and the
-    /// canned output of the tool, or its response.
+    /// The entries `pass` adds to the transcript, in the order the model wrote them: its
+    /// reasoning, its response, and its tool call with the canned output of the tool. A model
+    /// can write an answer before its tool call.
     func entries(after pass: Pass, turnIndex: Int) throws -> [Transcript.Entry] {
         let reasoning: [Transcript.Entry] =
             pass.events.reasoning.isEmpty
@@ -233,18 +234,18 @@ struct SessionRunner {
                     Transcript.Reasoning(
                         segments: [SWEBenchTranscript.segment(pass.events.reasoning)]))
             ]
+        let response = { (text: String) in
+            Transcript.Entry.response(
+                Transcript.Response(assetIDs: [], segments: [SWEBenchTranscript.segment(text)]))
+        }
+        let answer = pass.events.text.isEmpty ? [] : [response(pass.events.text)]
         guard let call = pass.events.toolCall else {
-            let text = pass.events.text.isEmpty ? "(no answer)" : pass.events.text
-            return reasoning + [
-                .response(
-                    Transcript.Response(
-                        assetIDs: [], segments: [SWEBenchTranscript.segment(text)]))
-            ]
+            return reasoning + (answer.isEmpty ? [response("(no answer)")] : answer)
         }
         let toolCall = Transcript.ToolCall(
             id: call.id, toolName: call.name, arguments: try GeneratedContent(json: call.arguments))
         let output = SWEBenchTranscript.followUpToolOutput(turnIndex: turnIndex)
-        return reasoning + [
+        return reasoning + answer + [
             .toolCalls(Transcript.ToolCalls(id: "toolcalls_turn_\(turnIndex)", [toolCall])),
             .toolOutput(
                 Transcript.ToolOutput(
@@ -299,9 +300,6 @@ struct MTPSWEBenchScaleTests {
     /// template writes a tool call in its own key order and spacing, thus the tokens from the
     /// start of a tool call the model wrote may be fed again.
     private static let ledgerSeamSlack = 128
-
-    /// The tokens of each chunk of the reference prefill that reads the logits at a divergence.
-    private static let referenceChunkTokenCount = 2_048
 
     /// The short context lengths of the decode-rate sweep, in tokens of content.
     private static let shortSweepContextTokenCounts = [2_048, 8_192, 32_768]
@@ -551,14 +549,12 @@ struct MTPSWEBenchScaleTests {
         #expect(mtpLong > plainLong, "MTP \(mtpLong) tok/s, plain \(plainLong) tok/s")
     }
 
-    /// Holds that the two sessions write the same turns, or part only at a near tie.
+    /// Holds that the two sessions write the same turns, or part only as rounding does.
     ///
     /// Up to the first turn where they part, the two sessions render the same prompts and must
-    /// feed the same tokens. That turn may part only where plain decode's two best tokens lie
-    /// within ``MTPChatTokenMatch/nearTieLogitTolerance`` of each other in an independent
-    /// reference prefill, and the two decodes took one each. After a near tie the greedy
-    /// decodes follow different prefixes, so a long decode is compared up to its first near tie
-    /// alone, and no later turn is compared.
+    /// feed the same tokens. That turn may part only between the best tokens of plain decode's
+    /// row (``MTPChatTokenMatch``). The greedy decodes follow different prefixes from there, thus
+    /// nothing after it is compared.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     private func expectPlainOutput(_ sessions: Sessions, container: ModelContainer) async throws {
         let pairs = Array(zip(sessions.plain, sessions.mtp))
@@ -570,53 +566,13 @@ struct MTPSWEBenchScaleTests {
         }
         if let divergentTurn {
             let (plain, mtp) = pairs[divergentTurn]
-            let step = commonPrefixLength(plain.ledger, mtp.ledger)
-            #expect(step >= plain.renderTokens.count, "the renders part at \(step)")
-            let candidates = try await Self.referenceCandidates(
-                container, context: Array(plain.ledger.prefix(step)))
-            let match = Self.tokenMatch(
-                mtp: mtp.generatedTokens, plain: plain.generatedTokens,
-                step: step - plain.renderTokens.count, candidates: candidates)
-            Self.log(
-                "turn \(divergentTurn + 1): \(match.summary), reference \(candidates)")
-            #expect(match.holds, "turn \(divergentTurn + 1): \(match.summary)")
-        }
-    }
-
-    /// How `mtp` compares with `plain` when `candidates` are the two best tokens at `step`.
-    ///
-    /// The rule of ``MTPChatTokenMatch`` does not ask which of the two tokens the reference
-    /// ranks first, thus either side may round a near tie the other way.
-    private static func tokenMatch(
-        mtp: [Int], plain: [Int], step: Int, candidates: [GenerateTokenLogProbability]
-    ) -> MTPChatTokenMatch {
-        let tokens = { (ids: [Int], reported: [GenerateTokenLogProbability]) in
-            ids.enumerated().map { index, id in
-                MTPChatToken(token: id, candidates: index == step ? reported : [])
-            }
-        }
-        return MTPChatTokenMatch(mtp: tokens(mtp, []), plain: tokens(plain, candidates))
-    }
-
-    /// The two best tokens, with their log probabilities, after an uncached prefill of `context`
-    /// in chunks of ``referenceChunkTokenCount``.
-    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    private static func referenceCandidates(
-        _ container: ModelContainer, context: [Int]
-    ) async throws -> [GenerateTokenLogProbability] {
-        try await container.perform { modelContext in
-            let cache = try modelContext.model.newCache(parameters: nil)
-            let chunks = stride(from: 0, to: context.count, by: referenceChunkTokenCount).map {
-                Array(context[$0 ..< min($0 + referenceChunkTokenCount, context.count)])
-            }
-            let output = chunks.reduce(nil as LMOutput?) { previous, chunk in
-                let output = modelContext.model(
-                    LMInput.Text(tokens: MLXArray(chunk.map(Int32.init))[.newAxis, 0...]),
-                    cache: cache, state: previous?.state)
-                eval(cache.flatMap(\.state))
-                return output
-            }
-            return Qwen4MTPModel.topCandidates(of: try #require(output).logits[0, -1])
+            #expect(mtp.renderTokens == plain.renderTokens, "turn \(divergentTurn + 1)")
+            let divergence = try #require(
+                try await MTPReplayedDivergence.find(
+                    container, render: plain.renderTokens, mtp: mtp.generatedTokens,
+                    plain: plain.generatedTokens))
+            Self.log("turn \(divergentTurn + 1): \(divergence.summary)")
+            #expect(divergence.match.holds, "turn \(divergentTurn + 1): \(divergence.summary)")
         }
     }
 

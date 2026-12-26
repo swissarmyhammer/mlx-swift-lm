@@ -68,8 +68,7 @@ public struct MTPGenerationResult: Sendable {
     /// Whether the MTP tokens equal the plain tokens. Greedy decodes match; sampled decodes
     /// draw their random values in another order, and need not.
     public let matchesBaseline: Bool
-    /// How the greedy MTP tokens compare with the plain tokens, near-ties of plain's two best
-    /// tokens allowed (``MTPChatTokenMatch``), or `nil` for a sampled decode.
+    /// How the greedy MTP tokens compare with the plain tokens, or `nil` for a sampled decode.
     public let tokenMatch: MTPChatTokenMatch?
     /// The acceptance of each draft depth in the last MTP run: element `k` is the share of the
     /// rounds that drafted a token at depth `k + 1` whose draft there the target accepted.

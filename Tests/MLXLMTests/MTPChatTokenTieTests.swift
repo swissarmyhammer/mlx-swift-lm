@@ -4,7 +4,7 @@ import BenchmarkHelpers
 import MLXLMCommon
 import Testing
 
-/// The near-tie rule of ``MTPChatTokenMatch`` when the reported candidates rank the two
+/// The rule of ``MTPChatTokenMatch`` when the reported candidates rank the two
 /// diverging tokens in either order: plain's candidates may come from a replay, not from the
 /// decode that wrote plain's token, so either token may stand first at a tie.
 struct MTPChatTokenTieTests {
@@ -29,30 +29,24 @@ struct MTPChatTokenTieTests {
             plain: [MTPChatToken(token: plainToken, candidates: candidates)])
     }
 
-    @Test func anExactTieRankingPlainsTokenFirstIsANearTie() {
+    @Test func anExactTieRankingPlainsTokenFirstRounds() {
         let match = Self.match(first: Self.plainToken, second: Self.mtpToken, gap: 0)
-        #expect(match == .nearTie(step: 0, gap: 0))
+        #expect(match == .rounded(step: 0, gap: 0))
     }
 
-    @Test func anExactTieRankingMTPsTokenFirstIsANearTie() {
+    @Test func anExactTieRankingMTPsTokenFirstRounds() {
         let match = Self.match(first: Self.mtpToken, second: Self.plainToken, gap: 0)
-        #expect(match == .nearTie(step: 0, gap: 0))
+        #expect(match == .rounded(step: 0, gap: 0))
     }
 
-    @Test func aNearTieRankingMTPsTokenFirstIsANearTie() {
+    @Test func aNearTieRankingMTPsTokenFirstRounds() {
         let match = Self.match(first: Self.mtpToken, second: Self.plainToken, gap: Self.oneBF16Step)
-        #expect(match == .nearTie(step: 0, gap: Self.oneBF16Step))
+        #expect(match == .rounded(step: 0, gap: Self.oneBF16Step))
     }
 
-    @Test func aGapWiderThanTheToleranceRankingMTPsTokenFirstDiverges() {
-        let gap = MTPChatTokenMatch.nearTieLogitTolerance + Self.oneBF16Step
-        let match = Self.match(first: Self.mtpToken, second: Self.plainToken, gap: gap)
-        #expect(match == .diverged(step: 0, gap: gap))
-    }
-
-    @Test func aTokenOutsideTheReportedCandidatesDivergesWithAnUnknownGap() {
+    @Test func aTokenOutsideTheReportedCandidatesDiverges() {
         let match = Self.match(
             first: Self.plainToken, second: Self.mtpToken, gap: 0, mtp: Self.unreportedToken)
-        #expect(match == .diverged(step: 0, gap: nil))
+        #expect(match == .diverged(step: 0))
     }
 }

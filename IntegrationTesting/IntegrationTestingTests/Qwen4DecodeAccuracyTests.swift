@@ -75,6 +75,9 @@ extension ModelLoadingSuite {
         /// The tokens of a pass of ``Path/verify``: the longest speculative verify.
         private static let verifyTokens = CompiledVerifyShape.tokenRange.upperBound
 
+        /// The amounts that change each draft into another token of the vocabulary.
+        private static let draftShifts = [1, 977, 50_021]
+
         /// The tokens at the end of each text that the decodes read, all but the last: no token
         /// after it is there to predict. The others fill whole verifies.
         private static let scoredSteps = 22 * verifyTokens + 1
@@ -112,10 +115,13 @@ extension ModelLoadingSuite {
             case compiled
             /// The compiled speculative verify, ``verifyTokens`` at a time, with every token kept.
             case verify
+            /// The compiled speculative verify of one token of the text and wrong drafts after it,
+            /// ``verifyTokens`` in all, then the rollback of every draft.
+            case rejectingVerify
             /// The compiled step over a context without one token, ``omittedTokenFromEnd``.
             case damaged
 
-            /// The tokens of one step.
+            /// The tokens of the text that one step reads.
             var stepTokens: Int { self == .verify ? verifyTokens : 1 }
         }
 
@@ -173,7 +179,7 @@ extension ModelLoadingSuite {
         }
 
         @Test(
-            "The compiled decode and verify are as near the float32 forward pass as the operations",
+            "The compiled decode is as near the float32 forward pass as the operations, and the verify as near as the decode",
             arguments: [Qwen4Workload.checkpoint, Qwen4MoEMTPCheckpoint.affine8.configuration])
         func compiledDecodeIsAccurate(checkpoint: ModelConfiguration) async throws {
             try await Self.expectAccurateDecode(of: checkpoint)
@@ -201,21 +207,42 @@ extension ModelLoadingSuite {
                     agreements[path, default: []].append(agreement)
                 }
             }
+            /// The ratio of the divergences of two paths, as the geometric mean over the texts.
             func ratio(_ measure: Measure, of path: Path, over baseline: Path) throws -> Float {
                 let pairs = zip(try #require(agreements[path]), try #require(agreements[baseline]))
                 let logs = pairs.map { log(measure.value($0) / measure.value($1)) }
-                let ratio = exp(logs.reduce(0, +) / Float(logs.count))
+                let count = Float(logs.count)
+                let mean = logs.reduce(0, +) / count
+                let deviation = sqrt(
+                    logs.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / (count - 1))
                 print(
                     "QWEN4 ACCURACY: \(measure.name) divergence of \(path) over \(baseline): "
-                        + "\(ratio)")
-                return ratio
+                        + "\(exp(mean)), deviation of the logarithm between texts \(deviation)")
+                return exp(mean)
             }
             for measure in measures {
                 #expect(try ratio(measure, of: .compiled, over: .operations) < measure.limit)
-                #expect(try ratio(measure, of: .verify, over: .operations) < measure.limit)
+                #expect(try ratio(measure, of: .verify, over: .compiled) < measure.limit)
+                #expect(try ratio(measure, of: .rejectingVerify, over: .compiled) < measure.limit)
                 #expect(
                     try ratio(measure, of: .damaged, over: .compiled) > measure.limit,
                     "the limit is too loose to see a missing token")
+            }
+        }
+
+        /// Past the budget of the indexer too, where a verify selects blocks of keys.
+        @Test("A verify reads no later draft, and its rollback leaves nothing of one")
+        func aVerifyReadsNoLaterDraft() async throws {
+            let (model, tokenizer) = try await Self.model(qwen4MoEOQ4eMTP)
+            for leadIn in [0, Self.longLeadIn] {
+                let prompt = Qwen4Workload.code.promptTokens(tokenizer)
+                let text = try Self.write(
+                    after: prompt, count: leadIn + Self.verifyTokens, model: model)
+                let dependences = try laterDraftDependences(
+                    of: model, after: text.dropLast(Self.verifyTokens),
+                    verifying: text.suffix(Self.verifyTokens), shifts: Self.draftShifts,
+                    vocabularySize: model.configuration.textConfiguration.vocabularySize)
+                #expect(dependences.isEmpty)
             }
         }
 
@@ -279,9 +306,14 @@ extension ModelLoadingSuite {
             model.train(path == .operations)
             defer { model.train(false) }
             let cache = try model.newCache(parameters: nil)
+            let vocabularySize = model.configuration.textConfiguration.vocabularySize
             func rows(after tokens: ArraySlice<Int>) -> MLXArray {
+                let drafts = (0 ..< (path == .rejectingVerify ? verifyTokens - 1 : 0)).map {
+                    (tokens[tokens.startIndex] + draftShifts[0] + $0) % vocabularySize
+                }
+                let read = tokens + drafts
                 let output = model.model.forward(
-                    batch(Array(tokens)), cache: cache, keepsSnapshots: tokens.count > 1,
+                    batch(Array(read)), cache: cache, keepsSnapshots: read.count > 1,
                     compiledDecode: true)
                 // Only the compiled schedule gives the mix. Without this check a step that falls back
                 // to the operations would score as well as they do.
@@ -291,8 +323,13 @@ extension ModelLoadingSuite {
                 let merged = output.merged ?? model.model.hyperConnectionMixer.mixed(output.streams)
                 let rows =
                     (model.lmHead.map { $0(merged) } ?? model.model.embedTokens.asLinear(merged))[
-                        0]
+                        0, ..<tokens.count]
                 eval(rows)
+                #expect(
+                    drafts.isEmpty
+                        || rewindSpeculativePromptCache(cache, numTokens: drafts.count)
+                            == drafts.count
+                )
                 return rows
             }
             var context = Array(text.context)

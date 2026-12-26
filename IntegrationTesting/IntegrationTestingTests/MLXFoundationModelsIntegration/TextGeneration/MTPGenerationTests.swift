@@ -129,22 +129,21 @@ struct MTPGenerationTests {
         await mtpModel.evict()
     }
 
-    /// Expects `mtp` to write the tokens of `plain`, or to part from them only where plain
-    /// decode's two best logits are within ``Qwen4MoEMTPCheckpoint/defaultNearTieLogitGap`` and MTP
-    /// took the second.
+    /// Expects `mtp` to write the tokens of `plain`, or to part from them only as rounding does
+    /// (``MTPChatTokenMatch``).
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     private func expectPlainTokens(mtp: String, plain: String, prompt: String) async throws {
         guard mtp != plain else { return }
         let container = try await Qwen4MTPModel.make(speculates: false).loadContainer()
         let tokenizer = await container.tokenizer
-        let context = try await container.perform { context in
+        let render = try await container.perform { context in
             try await context.processor.prepare(input: UserInput(chat: [.user(prompt)]))
                 .text.tokens.reshaped(-1).asArray(Int.self)
         }
-        let divergence = try await Qwen4MTPModel.divergence(
-            mtp: tokenizer.encode(text: mtp, addSpecialTokens: false),
-            plain: tokenizer.encode(text: plain, addSpecialTokens: false), context: context)
-        #expect(divergence?.mtpWroteANearTie ?? true, "\(divergence.map(String.init) ?? "")")
+        let divergence = try await MTPReplayedDivergence.find(
+            container, render: render, mtp: tokenizer.encode(text: mtp, addSpecialTokens: false),
+            plain: tokenizer.encode(text: plain, addSpecialTokens: false))
+        #expect(divergence?.match.holds ?? true, "\(divergence?.summary ?? "")")
     }
 }
 

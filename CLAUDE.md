@@ -129,7 +129,7 @@ count its tokens one time. After a merge from `upstream/main`:
 2. Add each new model type whose `newCache` makes a `MambaCache` or an
    `ArraysCache` to `HybridRecurrentCacheOffsetTests`.
 3. Run `HybridRecurrentCacheOffsetTests` (in `MLXLMTests`) and the three
-   hybrid suites of `IntegrationTesting`: `Qwen35SessionPromptCacheTests`,
+   hybrid suites of `IntegrationTesting`: `HybridSessionPromptCacheTests`,
    `Qwen35AgenticPromptCacheAssessmentTests` and
    `PromptCacheSpoolCostAssessmentTests`.
 4. Search the merged tests in `Tests/` for tests that an environment variable

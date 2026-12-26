@@ -1,6 +1,7 @@
 // Copyright © 2026 Apple Inc.
 
 import Foundation
+import IntegrationTestHelpers
 import MLX
 import Testing
 
@@ -25,6 +26,13 @@ struct Qwen4ExpCompiledVerifyTests {
     /// The tokens of the longest verify: the bonus token and its drafts. A verify of `n` tokens
     /// takes the first `n`.
     private static let verifyTokens: [Int32] = [4, 8, 6, 10, 12, 14, 16]
+
+    /// The tokens of the prompt that leave a verify within the 8 keys the tiny indexer attends
+    /// over whole. A verify after the whole prompt selects blocks of keys.
+    private static let densePromptTokenCount = 2
+
+    /// The amounts that change each later draft into another token of the vocabulary.
+    private static let draftShifts = [1, 17, 40]
 
     /// The rollback of a verify that keeps every token.
     private static let noRollback = 0
@@ -111,6 +119,25 @@ struct Qwen4ExpCompiledVerifyTests {
                 model, tokenCount: tokenCount, rollingBack: rollback, compiled: true)
 
             try Self.expectMatches(compiled, general, "\(tokenCount) tokens, rollback \(rollback)")
+        }
+        #expect(model.model.compiledVerifySegmentCount > 0)
+    }
+
+    @Test(
+        "a verify reads no later draft, and its rollback leaves nothing of one",
+        arguments: Qwen4ExpTinyFixture.Build.allCases,
+        [densePromptTokenCount, prompt.count])
+    func aVerifyReadsNoLaterDraft(
+        build: Qwen4ExpTinyFixture.Build, promptTokenCount: Int
+    ) async throws {
+        let model = try await Qwen4ExpTinyFixture.model(build)
+        for tokenCount in CompiledVerifyShape.tokenRange {
+            let dependences = try laterDraftDependences(
+                of: model, after: Self.prompt.prefix(promptTokenCount).map(Int.init),
+                verifying: Self.verifyTokens.prefix(tokenCount).map(Int.init),
+                shifts: Self.draftShifts,
+                vocabularySize: model.configuration.textConfiguration.vocabularySize)
+            #expect(dependences.isEmpty)
         }
         #expect(model.model.compiledVerifySegmentCount > 0)
     }

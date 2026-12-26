@@ -33,18 +33,6 @@ public struct MTPDivergence: CustomStringConvertible, Sendable {
         return topTokens.contains(mtpToken) && topLogits[0] - topLogits[1] <= gap
     }
 
-    /// Whether MTP wrote the second best token, less than `gap` below the best.
-    ///
-    /// - Parameter gap: The gap of the two best logits below which MTP may write the second.
-    /// - Returns: `true` when MTP wrote the second best token of a near tie.
-    public func wroteSecondBest(within gap: Float) -> Bool {
-        mtpToken == topTokens[1] && topLogits[0] - topLogits[1] < gap
-    }
-
-    /// Whether MTP wrote the best token of the uncached forward pass, thus plain decoding's
-    /// cached forward passes rounded the other way.
-    public var wroteTheArgmax: Bool { mtpToken == topTokens[0] }
-
     /// One line that names the token where MTP parts from plain decoding, the token MTP wrote
     /// there, and the best tokens and logits of the forward pass.
     public var description: String {

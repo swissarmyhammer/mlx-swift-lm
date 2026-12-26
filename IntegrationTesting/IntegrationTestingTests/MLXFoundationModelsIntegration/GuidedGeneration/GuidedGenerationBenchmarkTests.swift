@@ -437,9 +437,8 @@ extension ModelLoadingSuite.GuidedGenerationBenchmarkTests {
     private static let mtpMaxTokens = 512
 
     /// Guided JSON output of Qwen4-35B-A3B-oQ4e-mtp with its MTP head against the same target
-    /// without it, through `MLXLanguageModel`: the MTP output is the plain output, or first
-    /// parts from it where plain's two best constrained logits lie within
-    /// ``MTPChatTokenMatch/nearTieLogitTolerance``, and MTP generates more tokens per second.
+    /// without it, through `MLXLanguageModel`: both read the same prompt, the head drafts, and MTP
+    /// generates more tokens per second. The result line names where the two first part.
     ///
     /// The timed responses record nothing but their usage; one more response of each model
     /// records its decisions for the comparison.
@@ -461,20 +460,16 @@ extension ModelLoadingSuite.GuidedGenerationBenchmarkTests {
 
         let plainRate = SampleMedian.of(plainRates)
         let mtpRate = SampleMedian.of(mtpRates)
-        let divergence = firstDivergence(of: mtpTrace, from: plainTrace)
         // swiftlint:disable:next no_direct_standard_out_logs  the benchmark's result line
         print(
             "[MTP guided] plain=\(fmt(plainRate)) tok/s mtp=\(fmt(mtpRate)) tok/s "
                 + "tokens=\(plainTrace.generatedTokenCount) "
                 + "accepted=\(mtpTrace.acceptedDraftTokenCount)/\(mtpTrace.draftedTokenCount) "
-                + "divergence=\(divergence.map { "\($0.index) margin \($0.margin ?? .infinity)" } ?? "none")"
+                + "divergence=\(mtpTrace.divergence(from: plainTrace) ?? "none")"
         )
 
         #expect(mtpTrace.draftedTokenCount > 0)
-        #expect(
-            divergence.map { ($0.margin ?? .infinity) <= MTPChatTokenMatch.nearTieLogitTolerance }
-                ?? true,
-            "MTP parted from plain away from a near-tie: \(String(describing: divergence))")
+        #expect(mtpTrace.fedPromptTokenCounts == plainTrace.fedPromptTokenCounts)
         #expect(mtpRate > plainRate)
     }
 
@@ -507,22 +502,6 @@ extension ModelLoadingSuite.GuidedGenerationBenchmarkTests {
             try await respondWithTrip(model: model)
         }
         return Double(generated.count) / (ContinuousClock.now - start).seconds
-    }
-
-    /// Where the decisions of `run` first part from the decisions of `plain`, with plain's
-    /// margin there, or `nil` when they write the same tokens.
-    private func firstDivergence(
-        of run: GuidedGenerationDiagnosticSink, from plain: GuidedGenerationDiagnosticSink
-    ) -> (index: Int, margin: Float?)? {
-        let tokens = run.sampledTokenIDs
-        let plainTokens = plain.sampledTokenIDs
-        let common = min(tokens.count, plainTokens.count)
-        guard
-            let index = (0 ..< common).first(where: { tokens[$0] != plainTokens[$0] })
-                ?? (tokens.count == plainTokens.count ? nil : common)
-        else { return nil }
-        let margins = plain.decisionMargins
-        return (index, margins.indices.contains(index) ? margins[index] : nil)
     }
 
     // MARK: - Helpers

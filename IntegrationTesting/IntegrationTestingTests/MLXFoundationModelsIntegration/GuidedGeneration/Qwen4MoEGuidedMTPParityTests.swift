@@ -7,14 +7,6 @@
 // `speculation`. Run it in Release:
 // `xcodebuild test -project IntegrationTesting/IntegrationTesting.xcodeproj -scheme IntegrationTesting -destination 'platform=macOS,arch=arm64' -configuration Release ENABLE_TESTABILITY=YES ONLY_ACTIVE_ARCH=YES -only-testing:IntegrationTestingTests/Qwen4MoEGuidedMTPParityTests`
 //
-// Measured on 2026-12-19 on Qwen4-35B-A3B-affine8 at revision 8a329cce: the two turns
-// write the same 37 tokens, then plain writes " data" and MTP " and", where plain's two best
-// constrained logits lie 0.25 apart. A replay of plain decode, which prefills the render in one
-// forward, puts the same two tokens 0.75 apart, and every verify shape a round can run (row 0
-// to 5 of a forward of 2 to 6 tokens) puts them 0.625 to 1.0 apart: the history of the cache
-// alone moves this gap by more than plain's margin. MTP output equals plain greedy guided
-// output only up to such near ties.
-//
 // The measurement lines go to the unified log under the `QWEN4 GUIDED MTP:` prefix:
 // `log show --info --start <time> --predicate 'subsystem == "com.apple.FoundationModels-MLX" AND category == "Qwen4GuidedMTP"'`
 
@@ -46,9 +38,8 @@ private struct Qwen4JudgeVerdict {
 private let qwen4GuidedMTPTimeLimitMinutes = 30
 
 /// A greedy judge turn of Qwen4-35B-A3B-oQ4e-mtp with its MTP head speculates, and writes
-/// the tokens of the turn without the head up to a near tie: where the two first part, plain's
-/// two best constrained logits lie within ``MTPChatTokenMatch/nearTieLogitTolerance`` of each
-/// other, and MTP wrote one of them.
+/// the tokens of the turn without the head, or parts from them only between the best tokens of
+/// plain decode's row (``MTPChatTokenMatch``).
 @Suite(.serialized, .timeLimit(.minutes(qwen4GuidedMTPTimeLimitMinutes)))
 struct Qwen4MoEGuidedMTPParityTests {
 
@@ -123,7 +114,7 @@ struct Qwen4MoEGuidedMTPParityTests {
 
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     @Test
-    func theJudgeTurnSpeculatesToThePlainTokensUpToANearTie() async throws {
+    func theJudgeTurnSpeculatesToThePlainTokensUpToRounding() async throws {
         await releaseAllGPUMemory()
         let plainModel = try Self.makeModel(speculates: false)
         let speculativeModel = try Self.makeModel(speculates: true)
@@ -153,42 +144,16 @@ struct Qwen4MoEGuidedMTPParityTests {
         Self.measurementLog.write("plain margins by generated token: \(plain.marginsByToken)")
         #expect(speculative.sink.draftedTokenCount > 0)
         #expect(speculative.sink.speculationFallbacks.isEmpty)
-        if plain.ledger != speculative.ledger {
-            try await expectNearTie(plain: plain, speculative: speculative, container: container)
-        }
+        #expect(speculative.renderTokens == plain.renderTokens)
+        let divergence = try await MTPReplayedDivergence.find(
+            container, render: plain.renderTokens, mtp: speculative.generatedTokens,
+            plain: plain.generatedTokens)
+        Self.measurementLog.write(divergence?.summary ?? "MTP wrote the tokens of plain decode")
+        #expect(divergence?.match.holds ?? true, "\(divergence?.summary ?? "")")
 
         await speculativeModel.evict()
         await plainModel.evict()
         await releaseAllGPUMemory()
-    }
-
-    /// Finds where `speculative` first parts from `plain`, records plain's margin there and the
-    /// replay's two best tokens, and holds the near-tie rule: plain's own margin, from its
-    /// decision in the turn, lies within ``MTPChatTokenMatch/nearTieLogitTolerance``, and MTP
-    /// wrote one of the two best tokens of plain's row.
-    ///
-    /// The rule reads plain's margin from the turn and not from the replay, because the replay
-    /// prefills the render in one forward, and that history alone moves the gap.
-    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    private func expectNearTie(
-        plain: Turn, speculative: Turn, container: ModelContainer
-    ) async throws {
-        let divergence = try await MTPReplayedDivergence.make(
-            container, plainLedger: plain.ledger, mtpLedger: speculative.ledger,
-            renderCount: plain.renderTokens.count, label: "judge turn")
-        let decision = try #require(
-            plain.sink.decisions.firstIndex { $0.tokenCount == divergence.generatedIndex },
-            "plain decode decided no token at the divergence")
-        let margin = plain.sink.decisionMargins[decision]
-        let report = "\(divergence.summary); plain's margin there in the turn \(margin)"
-        Self.measurementLog.write(report)
-        #expect(
-            margin <= MTPChatTokenMatch.nearTieLogitTolerance,
-            "Bug: MTP parted from plain away from a near tie: \(report)")
-        #expect(
-            Set(divergence.rows.plain.map(\.token))
-                == [divergence.plainToken, divergence.mtpToken],
-            "Bug: MTP wrote a token outside plain's two best: \(report)")
     }
 }
 

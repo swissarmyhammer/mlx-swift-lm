@@ -6,6 +6,7 @@
 
 #if FoundationModelsIntegration && canImport(FoundationModels, _version: 2)
 
+import BenchmarkHelpers
 import Foundation
 import FoundationModels
 import MLXLMCommon
@@ -51,13 +52,17 @@ struct MTPPromptCacheTests {
         subsystem: "com.apple.FoundationModels-MLX", category: "MTPPromptCache")
 
     /// What one turn wrote, the prompt tokens its usage reported, the completion of its
-    /// generation, and the token ledger of the cache it left: its prompt and the tokens it fed.
+    /// generation, and the token ledger of the cache it left: its render, then the tokens it fed.
     private struct Turn {
         let text: String
         let promptTokenCount: Int
         let cachedTokenCount: Int
         let completion: GenerateCompletionInfo
         let ledger: [Int]
+        let renderTokens: [Int]
+
+        /// The tokens decode wrote after the render.
+        var generatedTokens: [Int] { Array(ledger.dropFirst(renderTokens.count)) }
 
         /// The prompt tokens the turn fed to the model: the part the cache did not serve.
         var recomputedTokenCount: Int { promptTokenCount - cachedTokenCount }
@@ -95,20 +100,20 @@ struct MTPPromptCacheTests {
             }
         }
 
-        /// The turn these events give, with `text` and `ledger`.
+        /// The turn these events give, with `text` and the tokens of `entry`.
         ///
         /// - Parameters:
         ///   - text: The response text of the turn.
-        ///   - ledger: The token ledger of the cache the turn left.
+        ///   - entry: The cache the turn left.
         /// - Returns: The turn.
         /// - Throws: When the turn reported no usage or no completion.
-        func turn(text: String, ledger: [Int]) throws -> Turn {
+        func turn(text: String, entry: ExecutorPromptCacheEntry) throws -> Turn {
             let (usage, completion) = recorded.withLock { ($0.usage, $0.completion) }
             let reported = try #require(usage, "The turn must report its usage.")
             return Turn(
                 text: text, promptTokenCount: reported.total, cachedTokenCount: reported.cached,
                 completion: try #require(completion, "The turn must report its completion."),
-                ledger: ledger)
+                ledger: entry.tokens, renderTokens: entry.renderTokens)
         }
     }
 
@@ -140,8 +145,8 @@ struct MTPPromptCacheTests {
             entry = await ExecutorPromptCacheStore.current.peek(
                 ExecutorPromptCacheKey(
                     modelID: .init(model.modelID), sessionID: .init(sessionID)))
-            let ledger = try #require(entry?.tokens, "The turn must check its cache in.")
-            turns.append(try log.turn(text: text, ledger: ledger))
+            let checkedIn = try #require(entry, "The turn must check its cache in.")
+            turns.append(try log.turn(text: text, entry: checkedIn))
         }
         return Conversation(
             turns: turns,
@@ -201,22 +206,21 @@ struct MTPPromptCacheTests {
             #expect(turn.completion.passthroughReason == nil)
         }
         // The two sessions render the same prompts until a turn writes another text, and the
-        // later turns then render other prompts. That turn may part from plain decode only where
-        // MTP wrote the best token of an uncached forward pass, which plain decode's cached
-        // passes rounded the other way, or at a near tie.
+        // later turns then render other prompts. That turn may part from plain decode only as
+        // rounding does.
         let divergentTurn = mtp.turns.indices.first { mtp.turns[$0].text != plain.turns[$0].text }
         for index in 0 ... (divergentTurn ?? mtp.turns.count - 1) {
             #expect(
                 mtp.turns[index].recomputedTokenCount == plain.turns[index].recomputedTokenCount)
         }
-        if let divergentTurn,
-            let divergence = try await Qwen4MTPModel.divergence(
-                mtp: mtp.turns[divergentTurn].ledger, plain: plain.turns[divergentTurn].ledger,
-                context: [])
-        {
+        if let divergentTurn {
+            let (mtpTurn, plainTurn) = (mtp.turns[divergentTurn], plain.turns[divergentTurn])
+            let divergence = try await MTPReplayedDivergence.find(
+                try await plainModel.loadContainer(), render: plainTurn.renderTokens,
+                mtp: mtpTurn.generatedTokens, plain: plainTurn.generatedTokens)
             #expect(
-                divergence.mtpWroteTheArgmax || divergence.mtpWroteANearTie,
-                "turn \(divergentTurn + 1): \(divergence)")
+                divergence?.match.holds ?? true,
+                "turn \(divergentTurn + 1): \(divergence?.summary ?? "")")
         }
         // The second turn of each session reuses the whole cache of the first: it feeds only
         // the tokens past the commit that closes the first turn, never the chat again. A splice

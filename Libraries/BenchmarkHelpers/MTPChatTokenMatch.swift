@@ -23,39 +23,35 @@ public struct MTPChatToken: Sendable, Equatable {
 /// How the tokens of an MTP turn compare with the tokens of the plain turn.
 ///
 /// A greedy MTP turn cannot always reproduce the plain turn bit for bit. Its
-/// verify pass runs two tokens through the target in one forward, and the
-/// kernels of a two-token forward round differently from a one-token step: the
-/// 4-bit quantized matmul gives different bits for two rows than for one, and
-/// the one-token decode attention kernel differs from the attention of MLX. The
-/// logits of the verify pass then differ from plain decoding by up to
-/// ``MTPChatTokenMatch/nearTieLogitTolerance``, and where plain's two best
-/// tokens lie closer than that the argmax can flip. Plain decoding flips the
-/// same way between a warm and a cold prompt cache.
+/// verify pass runs several tokens through the target in one forward, whose
+/// kernels round differently from a one-token step, so where two tokens of
+/// plain decoding lie close the argmax can flip. Plain decoding flips the same
+/// way between a warm and a cold prompt cache.
 ///
-/// The rule is symmetric: it asks only that both tokens lie near the best
-/// logit, not which of them the reported candidates rank first. Candidates read
-/// from a replay of plain decoding can rank a tie the other way round from the
-/// decode that wrote plain's token.
+/// One parting proves little: it says that rounding or an error moved the
+/// logits, not which. So a match asks only that both tokens are among the
+/// ``candidateCount`` best of plain's own row, which finds an MTP turn that
+/// writes another text, and sets no limit on the gap between them. How near
+/// the logits of a verify are to those of one-token steps is measured over many
+/// positions, by `Qwen4DecodeAccuracyTests`.
 public enum MTPChatTokenMatch: Sendable, Equatable {
     /// The MTP turn generated exactly the tokens of the plain turn.
     case exact
-    /// The turns part where the tokens of both turns lie within
-    /// ``nearTieLogitTolerance`` of the best logit plain reported. `gap` is how
-    /// far below that best logit the lower of the two lies.
-    case nearTie(step: Int, gap: Float)
-    /// The turns part anywhere else. `gap` is how far below plain's best logit
-    /// at `step` the lower of the two tokens lies, or `nil` when either token is
-    /// not among the candidates plain reported, or a turn ended at `step`.
-    case diverged(step: Int, gap: Float?)
+    /// The turns part where both tokens are among the candidates of plain's
+    /// row. `gap` is how far below the best logit the lower of the two lies.
+    case rounded(step: Int, gap: Float)
+    /// The turns part anywhere else: a token is not among the candidates of
+    /// plain's row, plain reported none, or a turn ended at `step`.
+    case diverged(step: Int)
 
-    /// The farthest a diverging token may lie below plain's best logit and still
-    /// count as a near tie: the decoding-noise bound of a verify pass.
+    /// The best tokens of a row of plain decoding that a decode which rounds
+    /// otherwise may write.
     ///
-    /// Measured on Qwen3.8-27B-4bit over the same prefilled cache and the same
-    /// 48 continuation tokens: a two-token verify forward was bit-equal to
-    /// one-token decoding on 0 of 96 rows, and its logits differed by at most
-    /// 0.48. The analysis is on kanban task ^chgkh4c.
-    public static let nearTieLogitTolerance: Float = 0.5
+    /// Measured on Qwen4-35B-A3B-oQ4e over 2,304 positions of 12 texts, with
+    /// MTP and plain decoding made to write the same tokens: the best token of
+    /// an MTP row was the best of plain's row at 2,256, the second at 42, the
+    /// third at 5 and the fourth at 1, and as much as 2.1 logits below the best.
+    public static let candidateCount = 4
 
     /// Compares the tokens of an MTP turn with the tokens of the plain turn of
     /// the same prompt.
@@ -68,36 +64,39 @@ public enum MTPChatTokenMatch: Sendable, Equatable {
             self = .exact
             return
         }
-        let candidates = step < plain.count ? plain[step].candidates : []
-        let tokens = [mtp, plain].map { step < $0.count ? $0[step].token : nil }
-        guard let gap = Self.distanceBelowBest(of: tokens, in: candidates) else {
-            self = .diverged(step: step, gap: nil)
+        guard mtp.indices.contains(step), plain.indices.contains(step) else {
+            self = .diverged(step: step)
             return
         }
-        self =
-            gap <= Self.nearTieLogitTolerance
-            ? .nearTie(step: step, gap: gap) : .diverged(step: step, gap: gap)
+        self.init(
+            partingAt: step, mtpToken: mtp[step].token, plainToken: plain[step].token,
+            candidates: plain[step].candidates)
     }
 
-    /// How far below the best logit of `candidates` the lowest of `tokens` lies.
+    /// The match of two turns that part at `step`.
     ///
     /// - Parameters:
-    ///   - tokens: The tokens to place, `nil` for a turn that wrote none.
-    ///   - candidates: The candidates reported for the step.
-    /// - Returns: The distance, or `nil` when a token is `nil` or not among
-    ///   `candidates`.
-    private static func distanceBelowBest(
-        of tokens: [Int?], in candidates: [GenerateTokenLogProbability]
-    ) -> Float? {
-        guard let best = candidates.map(\.logProbability).max() else { return nil }
-        let distances = tokens.compactMap { token in
-            candidates.first { $0.token == token }.map { best - $0.logProbability }
+    ///   - step: The first token where the turns part.
+    ///   - mtpToken: The token MTP wrote there.
+    ///   - plainToken: The token plain decoding wrote there.
+    ///   - candidates: The best tokens of plain's row there.
+    public init(
+        partingAt step: Int, mtpToken: Int, plainToken: Int,
+        candidates: [GenerateTokenLogProbability]
+    ) {
+        let logProbabilities = [mtpToken, plainToken].compactMap { token in
+            candidates.first { $0.token == token }?.logProbability
         }
-        guard distances.count == tokens.count else { return nil }
-        return distances.max()
+        guard logProbabilities.count == 2, let lowest = logProbabilities.min(),
+            let best = candidates.map(\.logProbability).max()
+        else {
+            self = .diverged(step: step)
+            return
+        }
+        self = .rounded(step: step, gap: best - lowest)
     }
 
-    /// Whether the MTP turn wrote what plain decoding writes, up to a near-tie.
+    /// Whether the MTP turn wrote what plain decoding writes, up to rounding.
     public var holds: Bool {
         if case .diverged = self { return false }
         return true
@@ -108,10 +107,10 @@ public enum MTPChatTokenMatch: Sendable, Equatable {
         switch self {
         case .exact:
             return "exact"
-        case .nearTie(let step, let gap):
-            return "near-tie at token \(step), gap \(gap)"
-        case .diverged(let step, let gap):
-            return "diverged at token \(step), gap \(gap.map { "\($0)" } ?? "unknown")"
+        case .rounded(let step, let gap):
+            return "rounded apart at token \(step), gap \(gap)"
+        case .diverged(let step):
+            return "diverged at token \(step)"
         }
     }
 }

@@ -137,10 +137,6 @@ public struct MTPBlockSweepRow: Sendable {
 /// The measurements of a sweep over ``MTPBlockSetting``s, and the machine load around them.
 public struct MTPBlockSweep: Sendable {
 
-    /// The candidates the plain decode reports for each step: the two best tokens, whose gap
-    /// tells a near-tie.
-    static let reportedCandidateCount = 2
-
     /// What a result line writes in place of a value the sweep did not measure.
     static let absentValue = "-"
 
@@ -301,8 +297,8 @@ extension Benchmark {
         return sweep
     }
 
-    /// The plain greedy tokens after `input`, each with the two most likely candidates of its
-    /// step, so that ``MTPChatTokenMatch`` can tell a near-tie from a divergence.
+    /// The plain greedy tokens after `input`, each with the candidates of its step that
+    /// ``MTPChatTokenMatch`` reads.
     ///
     /// The decode runs outside the timed runs: asking for the candidates reads log
     /// probabilities beside the logits and does not change the tokens.
@@ -314,11 +310,11 @@ extension Benchmark {
     ///   - count: The tokens the timed plain runs generated.
     /// - Returns: The first `count` plain tokens with their candidates.
     /// - Throws: The error of the token iterator.
-    static func plainTokensWithCandidates(
+    public static func plainTokensWithCandidates(
         input: LMInput, context: ModelContext, parameters: GenerateParameters, count: Int
     ) throws -> [MTPChatToken] {
         var candidateParameters = parameters
-        candidateParameters.logProbabilities = MTPBlockSweep.reportedCandidateCount
+        candidateParameters.logProbabilities = MTPChatTokenMatch.candidateCount
         var iterator = try TokenIterator(
             input: input, model: context.model, parameters: candidateParameters)
         var tokens: [MTPChatToken] = []

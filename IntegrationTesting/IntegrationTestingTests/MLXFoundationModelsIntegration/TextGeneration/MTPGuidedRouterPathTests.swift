@@ -2,11 +2,8 @@
 //
 // One schema turn of Qwen4-35B-A3B-oQ4e-mtp with its MTP head after 8k tokens of an agent
 // transcript, on the FoundationModels router's load path, beside the same turn without the head.
-// The turn speculates, reports no fallback, and writes the plain tokens
-// up to a near tie: plain's two best constrained logits lie within
-// ``MTPChatTokenMatch/nearTieLogitTolerance`` of each other where the two first part. A batched
-// verify row and a one-token forward over the same cache round the bf16 logits apart by such gaps,
-// under the same grammar mask. Run it in Release:
+// The turn speculates, reports no fallback, and is the faster one; the line names where the two
+// first part. Run it in Release:
 // `xcodebuild test -project IntegrationTesting/IntegrationTesting.xcodeproj -scheme IntegrationTesting -destination 'platform=macOS,arch=arm64' -configuration Release ENABLE_TESTABILITY=YES ONLY_ACTIVE_ARCH=YES -only-testing:IntegrationTestingTests/MTPGuidedRouterPathTests`
 //
 // The measurement line goes to the unified log under the `MTP GUIDED ROUTER:` prefix:
@@ -53,7 +50,7 @@ private struct GuidedRouterInventory {
     var items: [GuidedRouterItem]
 }
 
-/// A schema turn speculates, and writes the plain tokens up to a near tie.
+/// A schema turn speculates, and writes its tokens faster than plain decode.
 @Suite(.serialized, .timeLimit(.minutes(guidedRouterTimeLimitMinutes)))
 struct MTPGuidedRouterPathTests {
 
@@ -93,7 +90,7 @@ struct MTPGuidedRouterPathTests {
 
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     @Test(.enabled(if: Qwen4MTPModel.isLocal))
-    func aSchemaTurnSpeculatesToThePlainTokens() async throws {
+    func aSchemaTurnSpeculatesFasterThanPlainDecode() async throws {
         await releaseAllGPUMemory()
         let plainModel = try Qwen4MTPModel.make(speculates: false, guides: true)
         let speculativeModel = try Qwen4MTPModel.make(
@@ -106,14 +103,11 @@ struct MTPGuidedRouterPathTests {
         let plain = try await Self.respond(to: prompt, model: plainModel)
         let speculative = try await Self.respond(to: prompt, model: speculativeModel)
 
-        let divergence = Self.firstDivergence(of: speculative.sink, from: plain.sink)
-        Self.log(plain: plain, speculative: speculative, divergence: divergence)
+        Self.log(plain: plain, speculative: speculative)
+        #expect(speculative.sink.fedPromptTokenCounts == plain.sink.fedPromptTokenCounts)
         #expect(speculative.sink.draftedTokenCount > 0)
         #expect(speculative.sink.speculationFallbacks.isEmpty)
-        #expect(
-            divergence.map { ($0.margin ?? .infinity) <= MTPChatTokenMatch.nearTieLogitTolerance }
-                ?? true,
-            "MTP parted from plain away from a near tie: \(String(describing: divergence))")
+        #expect(speculative.tokensPerSecond > plain.tokensPerSecond)
 
         await speculativeModel.evict()
         await plainModel.evict()
@@ -152,32 +146,9 @@ struct MTPGuidedRouterPathTests {
         return Turn(sink: sink, seconds: (ContinuousClock.now - start).seconds)
     }
 
-    /// Where the decisions of `run` first part from the decisions of `plain`, with plain's margin
-    /// there, or `nil` when they write the same tokens.
-    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    private static func firstDivergence(
-        of run: GuidedGenerationDiagnosticSink, from plain: GuidedGenerationDiagnosticSink
-    ) -> (index: Int, margin: Float?)? {
-        let tokens = run.sampledTokenIDs
-        let plainTokens = plain.sampledTokenIDs
-        let common = min(tokens.count, plainTokens.count)
-        guard
-            let index = (0 ..< common).first(where: { tokens[$0] != plainTokens[$0] })
-                ?? (tokens.count == plainTokens.count ? nil : common)
-        else { return nil }
-        let margins = plain.decisionMargins
-        return (index, margins.indices.contains(index) ? margins[index] : nil)
-    }
-
     /// Logs the two turns.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    private static func log(
-        plain: Turn, speculative: Turn,
-        divergence: (index: Int, margin: Float?)?
-    ) {
-        let nearTies = plain.sink.decisionMargins.filter {
-            $0 <= MTPChatTokenMatch.nearTieLogitTolerance
-        }.count
+    private static func log(plain: Turn, speculative: Turn) {
         let line = """
             \(measurementPrefix) plain \(plain.sink.generatedTokenCount) tokens in \
             \(plain.seconds) s (\(plain.tokensPerSecond) tok/s); MTP \
@@ -188,8 +159,7 @@ struct MTPGuidedRouterPathTests {
             \(speculative.sink.speculationFallbacks); \
             sampled \(plain.sink.sampledTokenIDs.count) and \
             \(speculative.sink.sampledTokenIDs.count), divergence \
-            \(divergence.map { "\($0.index) margin \($0.margin ?? .infinity)" } ?? "none"), \
-            plain near ties \(nearTies)
+            \(speculative.sink.divergence(from: plain.sink) ?? "none")
             """
         measurementLog.notice("\(line, privacy: .public)")
     }

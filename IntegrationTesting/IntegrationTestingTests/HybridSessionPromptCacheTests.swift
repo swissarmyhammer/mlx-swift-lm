@@ -2,7 +2,7 @@
 //
 // Real-weights proof that the prompt cache carries across the turns of a
 // `LanguageModelSession` -- the framework's own session, not a hand-built
-// transcript -- on the Qwen 3.5 hybrid checkpoint. This is the shape
+// transcript -- on hybrid checkpoints, whose caches cannot rewind. This is the shape
 // `FoundationModelsRouter` drives in `secondTurnReusesFirstTurnsKVCache`:
 // instructions, one turn, one more turn, and the usage the session reports.
 //
@@ -14,14 +14,18 @@
 // One test drives a `ChatSession` of `MLXLMCommon` through the same turns, with the
 // thinking switch of the session (`ChatSession.thinkingEnabled`, card `^2fm0eaq`).
 //
+// The suite runs on Qwen4, whose chat template keeps the thinking of a past turn, thus the next
+// render extends the tokens of the turn. The template of Qwen 3.5 drops that thinking, and the
+// tests that name Qwen 3.5 state what is right for such a template.
+//
 // Every measurement line goes to the unified log, in the subsystem
 // `com.apple.FoundationModels-MLX` under the category
-// `Qwen35SessionPromptCache`, with the `QWEN35 SESSION:` prefix. Read the
+// `HybridSessionPromptCache`, with the `HYBRID SESSION:` prefix. Read the
 // numbers after a run with:
 // `log show --info --start <time> --predicate 'subsystem == "com.apple.FoundationModels-MLX"'`
 //
 // Run explicitly via:
-// `xcodebuild test -project IntegrationTesting/IntegrationTesting.xcodeproj -scheme IntegrationTesting -destination 'platform=macOS' -only-testing:IntegrationTestingTests/Qwen35SessionPromptCacheTests`
+// `xcodebuild test -project IntegrationTesting/IntegrationTesting.xcodeproj -scheme IntegrationTesting -destination 'platform=macOS' -only-testing:IntegrationTestingTests/HybridSessionPromptCacheTests`
 
 #if FoundationModelsIntegration && canImport(FoundationModels, _version: 2)
 
@@ -36,14 +40,17 @@ import os
 @testable import MLXFoundationModels
 
 /// Prefix that makes every measurement line greppable in the log.
-private let measurementPrefix = "QWEN35 SESSION:"
+private let measurementPrefix = "HYBRID SESSION:"
 
 /// The log every measurement line of this suite goes to.
 private let measurementLog = Logger(
-    subsystem: "com.apple.FoundationModels-MLX", category: "Qwen35SessionPromptCache")
+    subsystem: "com.apple.FoundationModels-MLX", category: "HybridSessionPromptCache")
 
-/// The hybrid checkpoint under measurement.
-private let hybridModel = qwen35NineBillionFourBit
+/// The hybrid checkpoint under measurement. Its template keeps the thinking of a past turn.
+private let hybridModel = qwen4MoEOQ4eMTP
+
+/// The hybrid checkpoint whose template drops the thinking of a past turn.
+private let thinkingDroppingModel = qwen35NineBillionFourBit
 
 /// The per-test time limit, in minutes.
 private let suiteTimeLimitMinutes = 30
@@ -115,7 +122,7 @@ private struct SpilledTurn: Sendable {
 
 /// Measures a `LanguageModelSession` across two turns on the hybrid model.
 @Suite(.serialized, .timeLimit(.minutes(suiteTimeLimitMinutes)))
-struct Qwen35SessionPromptCacheTests {
+struct HybridSessionPromptCacheTests {
 
     /// The second turn of a framework session reuses the whole first turn:
     /// its prompt and the tokens the model wrote.
@@ -166,6 +173,48 @@ struct Qwen35SessionPromptCacheTests {
             turn 2 cached \(second.usage.input.cachedTokenCount) tokens, under the \
             \(first.usage.input.totalTokenCount) tokens turn 1 rendered
             """)
+        #expect(second.content.lowercased().contains("teal"))
+        await releaseAllGPUMemory()
+    }
+
+    /// The second turn of a framework session on a template that drops the thinking of a past
+    /// turn reuses the first turn up to the end of its last message, and no more.
+    ///
+    /// The generation prompt of Qwen 3.5 opens a think block, and the render of the next turn
+    /// writes the past answer with no such block. The two part after the last message, where
+    /// the executor took its checkpoint, and the hybrid caches cannot rewind to any later token.
+    @Test func aTemplateThatDropsPastThinkingReusesTheTurnUpToItsLastMessage() async throws {
+        if #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) {
+            try await expectASecondTurnReusesTheTurnUpToItsLastMessage()
+        } else {
+            Issue.record("The executor needs iOS 27, macOS 27 or visionOS 27.")
+        }
+    }
+
+    /// Runs two turns of one framework session on ``thinkingDroppingModel``, and records an
+    /// issue unless the second turn reuses exactly the checkpoint of the first.
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    private func expectASecondTurnReusesTheTurnUpToItsLastMessage() async throws {
+        await releaseAllGPUMemory()
+        let model = makeReasoningTestModel(thinkingDroppingModel)
+        try model.requireLocalWeights()
+        let session = LanguageModelSession(
+            model: model, tools: [], instructions: sessionInstructions)
+        let options = GenerationOptions(
+            samplingMode: .greedy, temperature: 0, maximumResponseTokens: generatedTokenBudget)
+
+        let first = try await session.respond(to: firstPrompt, options: options)
+        report(turn: 1, usage: first.usage, transcript: session.transcript)
+        let key = ExecutorPromptCacheKey(
+            modelID: .init(model.modelID),
+            sessionID: .init(try #require(session.transcript.first?.id)))
+        let checkpoint = try #require(
+            await ExecutorPromptCacheStore.shared.peek(key)?.checkpointPosition)
+        let second = try await session.respond(to: secondPrompt, options: options)
+        report(turn: 2, usage: second.usage, transcript: session.transcript)
+
+        #expect(checkpoint < first.usage.input.totalTokenCount)
+        #expect(second.usage.input.cachedTokenCount == checkpoint)
         #expect(second.content.lowercased().contains("teal"))
         await releaseAllGPUMemory()
     }
@@ -222,7 +271,7 @@ struct Qwen35SessionPromptCacheTests {
     /// thinking on, a turn with the switch off, and a turn with the switch on again. Each turn
     /// reuses the whole render of the turn before it.
     ///
-    /// The switch applies the prompt strategy of the Qwen 3.5 protocol, as the executor does:
+    /// The switch applies the prompt strategy of the Qwen protocol, as the executor does:
     /// with thinking off, the template flag stays on and the prompt ends with the closed think
     /// block. Thus the system block does not change, and the hybrid caches extend or splice.
     @Test func aChatSessionTurnWithTheThinkingSwitchOffAndOnAgainReusesTheTurnBefore()
@@ -410,10 +459,47 @@ struct Qwen35SessionPromptCacheTests {
         await releaseAllGPUMemory()
     }
 
-    /// The file of a spilled turn holds the M-RoPE state of Qwen 3.5, the render ledger, and
-    /// caches that stand at the end of the token ledger. The second turn that the store restores
-    /// from that file gives the text of an uncached second turn.
-    @Test func aTurnRestoredFromDiskHoldsTheRopeStateAndGivesTheUncachedText() async throws {
+    /// The file of a spilled turn of Qwen 3.5 holds the M-RoPE state of the model, the render
+    /// ledger, and caches that stand at the end of the token ledger.
+    @Test func theSpilledFileOfQwen35HoldsTheRopeState() async throws {
+        if #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) {
+            try await expectTheSpilledFileHoldsTheRopeState()
+        } else {
+            Issue.record("The executor needs iOS 27, macOS 27 or visionOS 27.")
+        }
+    }
+
+    /// Runs turn 1 on ``thinkingDroppingModel`` inside a store that spills each check-in, and
+    /// records an issue unless the file holds the M-RoPE state and the ledgers of the turn.
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    private func expectTheSpilledFileHoldsTheRopeState() async throws {
+        await releaseAllGPUMemory()
+        let model = makeReasoningTestModel(thinkingDroppingModel)
+        try model.requireLocalWeights()
+        let container = try await model.loadContainer()
+        try await withSpillingStore { store, directory in
+            let session = LanguageModelSession(
+                model: model, tools: [], instructions: sessionInstructions)
+            _ = try await session.respond(
+                to: firstPrompt,
+                options: GenerationOptions(
+                    samplingMode: .greedy, temperature: 0,
+                    maximumResponseTokens: generatedTokenBudget))
+            await store.waitForSpills()
+            let key = ExecutorPromptCacheKey(
+                modelID: .init(model.modelID),
+                sessionID: .init(try #require(session.transcript.first?.id)))
+            let file = try await readTheSpilledFile(in: directory, key: key, container: container)
+            expectTheFileHoldsTheTurn(file)
+            #expect(file.holdsRopeDeltas, "The file must hold \(ropeDeltasKey.id).")
+        }
+        await releaseAllGPUMemory()
+    }
+
+    /// The file of a spilled turn holds the render ledger, and caches that stand at the end of
+    /// the token ledger. The second turn that the store restores from that file gives the text
+    /// of an uncached second turn.
+    @Test func aTurnRestoredFromDiskGivesTheUncachedText() async throws {
         if #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) {
             try await expectARestoredTurnMatchesAnUncachedTurn()
         } else {
@@ -495,7 +581,7 @@ struct Qwen35SessionPromptCacheTests {
         let options = GenerationOptions(
             samplingMode: .greedy, temperature: 0, maximumResponseTokens: generatedTokenBudget)
         let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("Qwen35SessionPromptCacheTests-\(UUID().uuidString)")
+            .appendingPathComponent("HybridSessionPromptCacheTests-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = ExecutorPromptCacheStore(directory: directory)
         let parentID = "parent-\(UUID().uuidString)"
@@ -561,7 +647,7 @@ struct Qwen35SessionPromptCacheTests {
         _ body: (ExecutorPromptCacheStore, URL) async throws -> Void
     ) async throws {
         let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("Qwen35SessionPromptCacheTests-\(UUID().uuidString)")
+            .appendingPathComponent("HybridSessionPromptCacheTests-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = ExecutorPromptCacheStore(directory: directory)
         await store.configure(memoryBudgetBytes: 0)
@@ -599,8 +685,7 @@ struct Qwen35SessionPromptCacheTests {
         }
     }
 
-    /// Records an issue unless `file` holds the M-RoPE state, a render ledger, and caches that
-    /// stand at the end of the token ledger.
+    /// Records an issue unless `file` holds a render ledger, and caches that stand at the end of the token ledger.
     ///
     /// - Parameter file: what the spilled file of turn 1 holds.
     private func expectTheFileHoldsTheTurn(_ file: SpilledTurn) {
@@ -609,7 +694,6 @@ struct Qwen35SessionPromptCacheTests {
             + "\(file.renderTokenCount) tokens, offsets \(file.offsets), "
             + "ropeDeltas \(file.holdsRopeDeltas)"
         measurementLog.info("\(line, privacy: .public)")
-        #expect(file.holdsRopeDeltas, "The file must hold \(ropeDeltasKey.id). \(line)")
         #expect(file.renderTokenCount > 0, "The file must hold the render ledger. \(line)")
         #expect(!file.offsets.isEmpty, "The file must hold the caches. \(line)")
         #expect(

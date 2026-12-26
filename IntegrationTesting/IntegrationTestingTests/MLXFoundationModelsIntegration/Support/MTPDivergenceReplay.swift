@@ -2,6 +2,7 @@
 
 #if FoundationModelsIntegration && canImport(FoundationModels, _version: 2)
 
+import BenchmarkHelpers
 import IntegrationTestHelpers
 import MLX
 import MLXLMCommon
@@ -9,83 +10,34 @@ import Testing
 import os
 
 @testable import MLXFoundationModels
+@testable import MLXGuidedGeneration
 
-/// The rows of a replay of plain decode at the first token where MTP parts from it: the
-/// one-token row plain decode reads there, and the row a verify pass reads there.
-///
-/// Neither decode reports its logits through the executor, thus the logits at the divergence
-/// come from a replay of plain decode over the shared prefix: the render in one forward pass,
-/// then one token at a time, as plain decode feeds it. From that cache, a one-token forward of
-/// the last shared token gives plain decode's row, and a two-token forward of the last shared
-/// token and MTP's token gives the row a verify pass reads for that position: row 0 of a
-/// two-row forward, which the batched kernels round apart from a one-row forward.
-struct MTPDivergenceRows {
+/// Writes given tokens in place of the greedy ones, then leaves the logits as they are.
+private struct ForcedTokenProcessor: LogitProcessor {
 
-    /// The two best tokens of plain decode's one-token row.
-    let plain: [GenerateTokenLogProbability]
+    /// The tokens still to write, first to last.
+    var tokens: ArraySlice<Int>
 
-    /// The two best tokens of the verify pass's row: row 0 of a two-token forward.
-    let verify: [GenerateTokenLogProbability]
+    func prompt(_ prompt: MLXArray) {}
 
-    /// The gap of the two best logits of `candidates`.
-    static func gap(_ candidates: [GenerateTokenLogProbability]) -> Float {
-        candidates[0].logProbability - candidates[1].logProbability
+    func process(logits: MLXArray) -> MLXArray {
+        guard let token = tokens.first else { return logits }
+        return which(MLXArray(0 ..< logits.dim(-1)) .== token, 0, -Float.infinity)
+            .reshaped(logits.shape)
     }
 
-    /// Replays plain decode over `ledger` up to `step` and reads plain decode's row and the
-    /// verify row there.
-    ///
-    /// - Parameters:
-    ///   - container: The loaded target.
-    ///   - ledger: The tokens of plain decode: its render, then what it decoded.
-    ///   - renderCount: The tokens of the render.
-    ///   - step: The first position where MTP parts from plain decode.
-    ///   - mtpToken: The token MTP wrote at `step`.
-    /// - Returns: The two rows.
-    /// - Throws: When the render holds one token or none.
-    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    static func replay(
-        _ container: ModelContainer, ledger: [Int], renderCount: Int, step: Int, mtpToken: Int
-    ) async throws -> MTPDivergenceRows {
-        try await container.perform { modelContext in
-            let model = modelContext.model
-            let cache = try model.newCache(parameters: nil)
-            let forward = { (tokens: [Int], cache: [KVCache], state: LMOutput.State?) in
-                model(
-                    LMInput.Text(tokens: MLXArray(tokens.map(Int32.init))[.newAxis, 0...]),
-                    cache: cache, state: state)
-            }
-            // Plain decode prefills the render but its last token, then feeds one token at a
-            // time from there; the last shared token is fed apart, from a copy of the cache.
-            let lastShared = step - 1
-            let prefillEnd = min(renderCount - 1, lastShared)
-            try #require(prefillEnd > 0, "the render must hold more than one token")
-            let prefilled = forward(Array(ledger[0 ..< prefillEnd]), cache, nil)
-            eval(cache.flatMap(\.state))
-            let state = ledger[prefillEnd ..< lastShared].reduce(prefilled.state) { state, token in
-                let output = forward([token], cache, state)
-                eval(cache.flatMap(\.state))
-                return output.state
-            }
-            let plainRow = forward([ledger[lastShared]], cache.map { $0.copy() }, state)
-            let verifyRow = forward(
-                [ledger[lastShared], mtpToken], cache.map { $0.copy() }, state)
-            return MTPDivergenceRows(
-                plain: Qwen4MTPModel.topCandidates(of: plainRow.logits[0, -1]),
-                verify: Qwen4MTPModel.topCandidates(of: verifyRow.logits[0, 0]))
-        }
-    }
+    mutating func didSample(token: MLXArray) { tokens = tokens.dropFirst() }
 }
 
-/// The first token where an MTP decode parts from plain decode: its position, the token each
-/// decode wrote there, and the rows of a replay of plain decode at that position.
+/// The first token where an MTP decode parts from plain decode: the token each decode wrote
+/// there, and the best tokens of plain decode's own row.
+///
+/// Neither decode reports its logits through the executor, thus the row comes from a replay:
+/// plain decode of the same render, which writes the shared tokens again.
 struct MTPReplayedDivergence {
 
-    /// The first position of the ledgers where the two decodes part.
+    /// The index of the divergence among the generated tokens.
     let step: Int
-
-    /// The tokens of the render, which both decodes share.
-    let renderCount: Int
 
     /// The token plain decode wrote at `step`.
     let plainToken: Int
@@ -93,54 +45,69 @@ struct MTPReplayedDivergence {
     /// The token MTP wrote at `step`.
     let mtpToken: Int
 
-    /// The rows of the replay of plain decode at `step`.
-    let rows: MTPDivergenceRows
+    /// The best tokens of plain decode's row at `step`, as many as ``MTPChatTokenMatch`` reads.
+    let candidates: [GenerateTokenLogProbability]
 
-    /// The index of `step` among the generated tokens.
-    var generatedIndex: Int { step - renderCount }
+    /// Whether the two tokens part as rounding parts them.
+    var match: MTPChatTokenMatch {
+        MTPChatTokenMatch(
+            partingAt: step, mtpToken: mtpToken, plainToken: plainToken, candidates: candidates)
+    }
 
-    /// The position, the two tokens and the two rows of the replay, as one measurement line.
+    /// The place, the two tokens and plain's row, as one measurement line.
     var summary: String {
         """
-        first divergence at generated token \(generatedIndex) (ledger \(step)): plain wrote \
-        \(plainToken), MTP wrote \(mtpToken); plain row top-2 \(rows.plain), gap \
-        \(MTPDivergenceRows.gap(rows.plain)); verify row top-2 \(rows.verify), gap \
-        \(MTPDivergenceRows.gap(rows.verify))
+        \(match.summary): plain wrote \(plainToken), MTP wrote \(mtpToken); plain's row \
+        \(candidates)
         """
     }
 
-    /// Finds where `mtpLedger` first parts from `plainLedger` and replays plain decode there.
-    ///
-    /// Expects the renders to match, and requires both decodes to write a token at the
-    /// divergence.
+    /// Finds where `mtp` first parts from `plain`, and replays plain decode up to there.
     ///
     /// - Parameters:
     ///   - container: The loaded target.
-    ///   - plainLedger: The tokens of plain decode: its render, then what it decoded.
-    ///   - mtpLedger: The tokens of the MTP decode: its render, then what it decoded.
-    ///   - renderCount: The tokens of plain decode's render.
-    ///   - label: Names the decodes in each failure message.
-    /// - Returns: The divergence, with the rows of the replay.
+    ///   - render: The prompt tokens of both decodes.
+    ///   - mtp: The tokens MTP wrote after it.
+    ///   - plain: The tokens plain decode wrote after it.
+    /// - Returns: The divergence, or `nil` when the two wrote the same tokens.
     /// - Throws: When a decode wrote no token at the divergence, or the replay fails.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    static func make(
-        _ container: ModelContainer, plainLedger: [Int], mtpLedger: [Int], renderCount: Int,
-        label: String
-    ) async throws -> MTPReplayedDivergence {
-        let step = commonPrefixLength(plainLedger, mtpLedger)
-        #expect(step >= renderCount, "\(label): the renders part at token \(step)")
+    static func find(
+        _ container: ModelContainer, render: [Int], mtp: [Int], plain: [Int]
+    ) async throws -> MTPReplayedDivergence? {
+        guard mtp != plain else { return nil }
+        let step = commonPrefixLength(plain, mtp)
         let plainToken = try #require(
-            plainLedger.indices.contains(step) ? plainLedger[step] : nil,
-            "\(label): plain decode ended at the divergence, token \(step - renderCount)")
+            plain.indices.contains(step) ? plain[step] : nil, "plain decode ended at token \(step)")
         let mtpToken = try #require(
-            mtpLedger.indices.contains(step) ? mtpLedger[step] : nil,
-            "\(label): MTP ended at the divergence, token \(step - renderCount)")
-        let rows = try await MTPDivergenceRows.replay(
-            container, ledger: plainLedger, renderCount: renderCount, step: step,
-            mtpToken: mtpToken)
+            mtp.indices.contains(step) ? mtp[step] : nil, "MTP ended at token \(step)")
+        let candidates = try await container.perform { context in
+            var iterator = try TokenIterator(
+                input: LMInput(tokens: MLXArray(render.map(Int32.init))), model: context.model,
+                parameters: GenerateParameters(
+                    maxTokens: step + 1, temperature: 0,
+                    logProbabilities: MTPChatTokenMatch.candidateCount),
+                components: GenerationComponents(logitProcessorFactory: {
+                    ForcedTokenProcessor(tokens: plain[..<step])
+                }))
+            while iterator.next() != nil {}
+            return iterator.lastLogProbabilities?.materialize().topLogProbabilities
+        }
         return MTPReplayedDivergence(
-            step: step, renderCount: renderCount, plainToken: plainToken, mtpToken: mtpToken,
-            rows: rows)
+            step: step, plainToken: plainToken, mtpToken: mtpToken,
+            candidates: try #require(candidates, "the replay reports its candidates"))
+    }
+}
+
+extension GuidedGenerationDiagnosticSink {
+
+    /// Where the decisions of this turn first part from the decisions of `plain`, in words with
+    /// plain's margin there, or `nil` when they write the same tokens.
+    func divergence(from plain: GuidedGenerationDiagnosticSink) -> String? {
+        guard sampledTokenIDs != plain.sampledTokenIDs else { return nil }
+        let index = commonPrefixLength(sampledTokenIDs, plain.sampledTokenIDs)
+        let margins = plain.decisionMargins
+        return "\(index) margin \(margins.indices.contains(index) ? "\(margins[index])" : "none")"
     }
 }
 
