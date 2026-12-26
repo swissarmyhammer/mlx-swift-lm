@@ -99,7 +99,10 @@ import Testing
             useLatest: false, progressHandler: { _ in })
 
         let call = try #require(downloader.calls.first)
-        #expect(call.patterns == ["4bit/*.safetensors", "4bit/*.json", "4bit/*.jinja"])
+        #expect(
+            call.patterns == [
+                "4bit/*.safetensors", "4bit/*-mac.weights", "4bit/*.json", "4bit/*.jinja",
+            ])
         #expect(resolved.modelDirectory.lastPathComponent == "4bit")
         #expect(resolved.tokenizerDirectory == resolved.modelDirectory)
     }

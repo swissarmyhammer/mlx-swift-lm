@@ -13,7 +13,9 @@ import Testing
     private static let headPatterns = ["mtp.safetensors", "config.json"]
 
     /// The default patterns, which fetch the weights, the configuration and the tokenizer.
-    private static let defaultPatterns = ["*.safetensors", "*.json", "*.jinja"]
+    private static let defaultPatterns = [
+        "*.safetensors", "*-mac.weights", "*.json", "*.jinja",
+    ]
 
     /// The repository of the registered drafter.
     private static let drafterID = "org/drafter"
