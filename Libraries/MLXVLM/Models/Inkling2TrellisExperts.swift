@@ -64,10 +64,17 @@ final class Inkling2TrellisExperts: Module, Inkling2ExpertBank {
         let routed = indices.reshaped(-1)[order]
         let rowOfSlot = order.floorDivide(indices.dim(-1))
         eval(rotated, routed, rowOfSlot)
+        let rowOfSlots = rowOfSlot.asArray(Int32.self)
         let outputs = Self.batches(of: routed.asArray(UInt32.self)).map { batch in
+            let missing =
+                Inkling2CodedPath.filled(batch.slots.count, rows: x.dim(0)) - batch.slots.count
+            /// `values` of the slots of the batch, and the last one again up to a common size.
+            func filled<T: HasDType>(_ values: [T]) -> MLXArray {
+                MLXArray(values + Array(repeating: values[values.count - 1], count: missing))
+            }
             let experts = MLXArray(batch.experts)
-            let places = MLXArray(batch.places)
-            let rows = rotated[rowOfSlot[batch.slots]].expandedDimensions(axis: 1)
+            let places = filled(batch.places)
+            let rows = rotated[filled(Array(rowOfSlots[batch.slots]))].expandedDimensions(axis: 1)
             func product(_ x: MLXArray, _ matrices: Inkling2TrellisMatrices, columns: Int)
                 -> MLXArray
             {
@@ -81,7 +88,7 @@ final class Inkling2TrellisExperts: Module, Inkling2ExpertBank {
             let output = product(inner(activated), down, columns: hidden)
                 .squeezed(axis: 1).asType(x.dtype)
             eval(output)
-            return output
+            return output[..<batch.slots.count]
         }
         return (concatenated(outputs), argSort(order))
     }

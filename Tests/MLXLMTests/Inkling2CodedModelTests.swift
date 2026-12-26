@@ -213,6 +213,13 @@ struct Inkling2CodedModelTests {
         #expect(codedError(actual.reshaped(tokens, width), expected) < 0.005)
     }
 
+    @Test("Batches fill up to a few sizes")
+    func filled() {
+        let sizes = (1 ... 800).map { Inkling2CodedPath.filled($0, rows: 100) }
+        #expect(zip(1 ... 800, sizes).allSatisfy { $0 <= $1 && $1 < $0 + 12 && $1 % 12 == 0 })
+        #expect(Inkling2CodedPath.filled(3, rows: 4) == 3)
+    }
+
     @Test("Slots of ascending experts split into batches of a few experts")
     func batches() {
         let limit = Inkling2CodedPath.unpackedExperts

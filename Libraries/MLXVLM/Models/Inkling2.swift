@@ -229,10 +229,16 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider,
     /// prefills 4-7% faster than 2048 on an M5 Ultra for about 1 GiB more peak memory.
     static let prefillStepSize = 4096
 
+    /// The chunk of a model on packed bytes, which is for Macs with little memory: the arrays of a
+    /// chunk grow with its rows, and the decoded experts are shared by enough of them.
+    private static let codedPrefillStepSize = 2048
+
     /// ``prepare(_:cache:state:prefill:)`` chunks the prompt by `prefillStepSize`. A cluster
     /// worker and a prompt checkpoint read this value, so they chunk the prompt the same way
     /// and their logits match a local run.
-    public var defaultPrefillStepSize: Int { Self.prefillStepSize }
+    public var defaultPrefillStepSize: Int {
+        lmHead is Inkling2CodedHead ? Self.codedPrefillStepSize : Self.prefillStepSize
+    }
 
     /// ``prepare(_:cache:state:prefill:)`` runs every prompt but its last token as chunks, and
     /// the last token alone, even a prompt that fits in one step.
@@ -364,7 +370,7 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider,
 
         let total = tokens.dim(1)
         let processed = try prefill.forEachChunk(
-            total: total, defaultStepSize: Self.prefillStepSize
+            total: total, defaultStepSize: defaultPrefillStepSize
         ) { range in
             let chunk = embeddings(range)
             if let taps, let feed {
