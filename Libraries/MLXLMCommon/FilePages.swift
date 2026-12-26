@@ -7,9 +7,7 @@ import MLX
 import Darwin
 #endif
 
-/// The whole pages of a file that hold a run of its bytes, and how to map them.
-///
-/// Every mapping is private, and expects reads of single rows: the system reads no pages ahead.
+/// The whole pages of a file that hold a run of its bytes.
 struct FilePages {
     /// The bytes of a page.
     static let size = Int(getpagesize())
@@ -34,51 +32,66 @@ struct FilePages {
         guard !overflow else { throw POSIXError(.EOVERFLOW) }
         length = end / Self.size * Self.size
     }
+}
+
+/// A range of addresses over pages of files. Its last reference unmaps it.
+///
+/// The mapping is private, and expects reads of single rows: the system reads no pages ahead.
+/// The arrays that ``array(dtype:)`` returns keep the mapping. Everything else that reads the pages
+/// must hold the mapping for as long as it reads.
+final class FileMapping: @unchecked Sendable {
+    /// The bytes of the range.
+    let bytes: UnsafeMutableRawBufferPointer
 
     #if canImport(Darwin)
-    /// Throws `EOVERFLOW` for a mapping of `length` bytes that no buffer of the GPU can hold.
-    static func checkBufferLength(_ length: Int) throws {
+    /// Throws `EOVERFLOW` for a range of `length` bytes that no buffer of the GPU can hold.
+    static func checkLength(_ length: Int) throws {
         guard length <= GPU.deviceInfo().maxBufferSize else { throw POSIXError(.EOVERFLOW) }
     }
 
-    /// Reserves `length` bytes of addresses, over which ``map(_:at:)`` can map files.
-    static func reserve(_ length: Int) throws -> UnsafeMutableRawPointer {
-        try mapped(nil, length, MAP_PRIVATE | MAP_ANON, -1, 0)
+    /// Reserves `length` bytes of addresses, over which ``map(_:of:at:)`` maps files.
+    ///
+    /// - Throws: `POSIXError`, also for a length that ``checkLength(_:)`` refuses.
+    init(length: Int) throws {
+        try Self.checkLength(length)
+        bytes = UnsafeMutableRawBufferPointer(
+            start: try Self.mapped(nil, length, MAP_PRIVATE | MAP_ANON, -1, 0), count: length)
     }
 
-    /// Maps the pages.
+    deinit {
+        munmap(bytes.baseAddress, bytes.count)
+    }
+
+    /// Maps the pages of a file over the range.
     ///
     /// - Parameters:
+    ///   - pages: The pages.
     ///   - descriptor: The open file. The mapping outlives it.
-    ///   - address: The page of a reserved range to map over, or `nil` for a new range.
-    /// - Returns: The address of the first page.
-    @discardableResult
-    func map(_ descriptor: Int32, at address: UnsafeMutableRawPointer? = nil) throws
-        -> UnsafeMutableRawPointer
-    {
+    ///   - start: The page of the range that the first of them takes.
+    func map(_ pages: FilePages, of descriptor: Int32, at start: Int) throws {
+        let target = UnsafeMutableRawBufferPointer(rebasing: bytes[start ..< start + pages.length])
         let pointer = try Self.mapped(
-            address, length, address == nil ? MAP_PRIVATE : MAP_PRIVATE | MAP_FIXED, descriptor,
-            off_t(offset))
+            target.baseAddress, pages.length, MAP_PRIVATE | MAP_FIXED, descriptor,
+            off_t(pages.offset))
         // A lookup reads single rows, so the pages beside a row are no use to it.
-        _ = madvise(pointer, length, MADV_RANDOM)
-        return pointer
+        _ = madvise(pointer, pages.length, MADV_RANDOM)
     }
 
-    /// The pages of a mapping as an array, `[pages, elements of a page]`, that owns the mapping.
+    /// The range as an array, `[pages, elements of a page]`, that keeps the mapping.
     ///
     /// - Throws: `POSIXError`: `ENOTSUP` when MLX copied the memory, which it does for memory
-    ///   that Metal does not take as a buffer. The mapping is then gone.
-    static func array(owning pointer: UnsafeMutableRawPointer, length: Int, dtype: DType) throws
-        -> MLXArray
-    {
+    ///   that Metal does not take as a buffer.
+    func array(dtype: DType) throws -> MLXArray {
+        guard let base = bytes.baseAddress else { throw POSIXError(.EINVAL) }
         let array = MLXArray(
-            rawPointer: pointer, [length / size, size / dtype.size], dtype: dtype
+            rawPointer: base, [bytes.count / FilePages.size, FilePages.size / dtype.size],
+            dtype: dtype
         ) {
-            munmap(pointer, length)
+            withExtendedLifetime(self) {}
         }
         guard
             array.asData(access: .noCopy).data.withUnsafeBytes({ $0.baseAddress })
-                == UnsafeRawPointer(pointer)
+                == UnsafeRawPointer(base)
         else { throw POSIXError(.ENOTSUP) }
         return array
     }
@@ -94,6 +107,10 @@ struct FilePages {
             pointer != MAP_FAILED
         else { throw POSIXError.lastError }
         return pointer
+    }
+    #else
+    init(length: Int) throws {
+        throw POSIXError(.ENOTSUP)
     }
     #endif
 }

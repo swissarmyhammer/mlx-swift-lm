@@ -131,8 +131,9 @@ func fileBackedArray(
     like template: MLXArray, mapping descriptor: Int32, offset: Int64
 ) throws -> MLXArray {
     let pages = try mappingPages(of: template, at: Int(offset))
-    let storage = try FilePages.array(
-        owning: pages.map(descriptor), length: pages.length, dtype: template.dtype)
+    let mapping = try FileMapping(length: pages.length)
+    try mapping.map(pages, of: descriptor, at: 0)
+    let storage = try mapping.array(dtype: template.dtype)
     let array = asStrided(
         storage, template.shape, offset: pages.leading / template.itemSize, stream: .cpu)
     eval(array)
@@ -146,7 +147,7 @@ private let chunkSize = 32 * 1024 * 1024
 private func mappingPages(of template: MLXArray, at offset: Int) throws -> FilePages {
     let pages = try FilePages(offset: offset, byteCount: template.nbytes)
     guard pages.length / template.itemSize <= Int32.max else { throw POSIXError(.EOVERFLOW) }
-    try FilePages.checkBufferLength(pages.length)
+    try FileMapping.checkLength(pages.length)
     return pages
 }
 

@@ -102,7 +102,7 @@ public final class MappedRowTable {
     }
 
     /// The bytes of a shard, in its file and in the region.
-    private struct FileRange {
+    private struct FileRange: Sendable {
         let url: URL
         let offset: Int
         let byteCount: Int
@@ -110,8 +110,11 @@ public final class MappedRowTable {
         let address: Int
     }
 
-    /// The address range over every shard. It owns the mapping.
+    /// The address range over every shard.
     let region: MLXArray
+
+    /// The mapping under ``region``.
+    let mapping: FileMapping
 
     /// Whether the end of the load starts ``readAhead()``.
     var readsAhead = false
@@ -139,18 +142,19 @@ public final class MappedRowTable {
         else { throw MappedRowTableError.mismatchedShards }
         let shardCount = first.count
 
-        let mapping = try Mapping(parts.flatMap { $0 })
-        region = mapping.region
-        fileRanges = zip(parts.joined(), mapping.addresses).map {
+        let tensors = try MappedTensors(parts.flatMap { $0 })
+        region = tensors.region
+        mapping = tensors.mapping
+        fileRanges = zip(parts.joined(), tensors.addresses).map {
             FileRange(url: $0.url, offset: $0.byteOffset, byteCount: $0.byteCount, address: $1)
         }
         self.parts = parts.enumerated().map { index, shards in
             let start = index * shardCount
             let rowBytes = shards[0].byteCount / shards[0].shape[0]
             return Part(
-                runs: mapping.runs(of: rowBytes),
+                runs: tensors.runs(of: rowBytes),
                 shardAddresses: MLXArray(
-                    mapping.addresses[start ..< start + shardCount].map { Int64($0) }),
+                    tensors.addresses[start ..< start + shardCount].map { Int64($0) }),
                 rowBytes: rowBytes, dtype: shards[0].dtype)
         }
         eval(self.parts.flatMap { [$0.runs, $0.shardAddresses] })
@@ -182,60 +186,78 @@ public final class MappedRowTable {
     /// touch of a cached page costs a page fault. A prefill step of 2048 tokens touches tens of
     /// thousands of pages, so without this the GPU waits for the faults of the CPU. The pages
     /// stay clean pages that the system takes back when it needs the memory.
-    public func readAhead() {
-        #if canImport(Darwin)
-        let files = Dictionary(grouping: fileRanges, by: \.url)
-        let region = SendableBox(region)
-        DispatchQueue.global(qos: .userInitiated).async {
+    ///
+    /// The read-ahead does not keep the table. It holds the mapping for one chunk at a time, and
+    /// ends at the next chunk when the table and the arrays over it are gone.
+    ///
+    /// - Returns: The work, to wait for its end.
+    @discardableResult
+    public func readAhead() -> DispatchWorkItem {
+        let work = DispatchWorkItem { [weak mapping, fileRanges] in
+            #if canImport(Darwin)
             // The disk reads all of the table before the first touch, which waits for its page.
-            for (url, ranges) in files {
+            for (url, ranges) in Dictionary(grouping: fileRanges, by: \.url) {
                 guard let file = try? FileHandle(forReadingFrom: url) else { continue }
-                ranges.forEach { Self.readAhead($0, of: file) }
+                for chunk in ranges.lazy.flatMap({ Self.chunks(at: $0.offset, of: $0) }) {
+                    guard mapping != nil else { return }
+                    Self.advise(chunk, of: file)
+                }
             }
-            region.consume().asData(access: .noCopy).data.withUnsafeBytes { bytes in
-                files.values.joined().forEach { Self.touchPages(of: $0, in: bytes) }
+            for chunk in fileRanges.lazy.flatMap({ Self.chunks(at: $0.address, of: $0) }) {
+                guard let mapping else { return }
+                Self.touchPages(of: chunk, in: mapping)
             }
+            #endif
         }
-        #endif
+        DispatchQueue.global(qos: .userInitiated).async(execute: work)
+        return work
     }
 
     #if canImport(Darwin)
-    /// The bytes one read-ahead request asks for.
-    private static let readAheadBytes = 32 << 20
+    /// The bytes the read-ahead asks for or touches at a time: long reads for the disk, and a
+    /// short wait for the end of the work.
+    private static let chunkBytes = 32 << 20
 
-    /// Asks the system to read `range` of `file`, in requests that it fills with long reads. The
-    /// faults of ``touchPages(of:in:)`` alone would read page by page.
-    private static func readAhead(_ range: FileRange, of file: FileHandle) {
-        let end = range.offset + range.byteCount
-        for start in stride(from: range.offset, to: end, by: readAheadBytes) {
-            var advice = radvisory(
-                ra_offset: off_t(start),
-                ra_count: Int32(min(readAheadBytes, end - start)))
-            _ = fcntl(file.fileDescriptor, F_RDADVISE, &advice)
+    /// The pages of `range`, whose first byte is at `start` of its file or of the region, in chunks.
+    private static func chunks(at start: Int, of range: FileRange) -> [Range<Int>] {
+        guard let pages = try? FilePages(offset: start, byteCount: range.byteCount) else {
+            return []
+        }
+        let end = pages.offset + pages.length
+        return stride(from: pages.offset, to: end, by: chunkBytes).map {
+            $0 ..< min($0 + chunkBytes, end)
         }
     }
 
-    /// Reads the first word of each page of `range`, which maps the page.
-    private static func touchPages(of range: FileRange, in region: UnsafeRawBufferPointer) {
-        guard let pages = try? FilePages(offset: range.address, byteCount: range.byteCount) else {
-            return
+    /// Asks the system to read `chunk` of `file`. The faults of ``touchPages(of:in:)`` alone would
+    /// read page by page.
+    private static func advise(_ chunk: Range<Int>, of file: FileHandle) {
+        var advice = radvisory(ra_offset: off_t(chunk.lowerBound), ra_count: Int32(chunk.count))
+        _ = fcntl(file.fileDescriptor, F_RDADVISE, &advice)
+    }
+
+    /// Reads the first word of each page of `chunk`, which maps the page.
+    private static func touchPages(of chunk: Range<Int>, in mapping: FileMapping) {
+        withExtendedLifetime(mapping) {
+            let words = UnsafeRawBufferPointer(rebasing: mapping.bytes[chunk])
+                .bindMemory(to: Float.self)
+            guard let start = words.baseAddress else { return }
+            // Nothing uses the sum. The compiler would remove a loop of its own, but not the call.
+            var sum: Float = 0
+            vDSP_sve(
+                start, FilePages.size / MemoryLayout<Float>.stride, &sum,
+                vDSP_Length(chunk.count / FilePages.size))
         }
-        let words = UnsafeRawBufferPointer(
-            rebasing: region[pages.offset ..< pages.offset + pages.length]
-        ).bindMemory(to: Float.self)
-        guard let start = words.baseAddress else { return }
-        // Nothing uses the sum. The compiler would remove a loop of its own, but not the call.
-        var sum: Float = 0
-        vDSP_sve(
-            start, FilePages.size / MemoryLayout<Float>.stride, &sum,
-            vDSP_Length(pages.length / FilePages.size))
     }
     #endif
 }
 
 /// One address range that maps checkpoint tensors one after the other, each from the start of
 /// the page that holds its first byte.
-private struct Mapping {
+private struct MappedTensors {
+    /// The addresses, over the pages of the tensors.
+    let mapping: FileMapping
+
     /// The bytes of the range, `[pages, page size]` uint8.
     let region: MLXArray
 
@@ -251,29 +273,23 @@ private struct Mapping {
         // A run may start at the last byte of a page and end in the next one, so the range ends
         // with a page that no tensor uses.
         let length = pages.reduce(FilePages.size) { $0 + $1.length }
-        try FilePages.checkBufferLength(length)
-        let base = try FilePages.reserve(length)
+        mapping = try FileMapping(length: length)
         var addresses: [Int] = []
-        do {
-            var files: [URL: (handle: FileHandle, byteCount: UInt64)] = [:]
-            var start = 0
-            for (tensor, pages) in zip(tensors, pages) {
-                if files[tensor.url] == nil {
-                    let handle = try FileHandle(forReadingFrom: tensor.url)
-                    files[tensor.url] = (handle, try handle.seekToEnd())
-                }
-                guard let file = files[tensor.url],
-                    tensor.byteOffset + tensor.byteCount <= file.byteCount
-                else { throw MappedRowTableError.truncatedFile(tensor.url) }
-                try pages.map(file.handle.fileDescriptor, at: base + start)
-                addresses.append(start + pages.leading)
-                start += pages.length
+        var files: [URL: (handle: FileHandle, byteCount: UInt64)] = [:]
+        var start = 0
+        for (tensor, pages) in zip(tensors, pages) {
+            if files[tensor.url] == nil {
+                let handle = try FileHandle(forReadingFrom: tensor.url)
+                files[tensor.url] = (handle, try handle.seekToEnd())
             }
-        } catch {
-            munmap(base, length)
-            throw error
+            guard let file = files[tensor.url],
+                tensor.byteOffset + tensor.byteCount <= file.byteCount
+            else { throw MappedRowTableError.truncatedFile(tensor.url) }
+            try mapping.map(pages, of: file.handle.fileDescriptor, at: start)
+            addresses.append(start + pages.leading)
+            start += pages.length
         }
-        region = try FilePages.array(owning: base, length: length, dtype: .uint8)
+        region = try mapping.array(dtype: .uint8)
         self.addresses = addresses
         #else
         throw POSIXError(.ENOTSUP)

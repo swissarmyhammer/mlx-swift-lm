@@ -40,6 +40,27 @@ struct Qwen4ExpMappedNGramTablesTests {
         #expect(!model.parameters().flattened().contains { $0.0.contains("ngram_embedding") })
     }
 
+    @Test("a model released during the read-ahead of its tables loads again, with the same bits")
+    func aReleasedModelLoadsAgain() async throws {
+        let expected = try Self.logits(of: await Qwen4ExpTinyFixture.loadModel())
+        for _ in 0 ..< 50 {
+            let model = try await Qwen4ExpTinyFixture.loadModel()
+            let table = try #require(model.mappedRowTables.first)
+            let isUnmapped = { [weak mapping = table.mapping] in mapping == nil }
+            _ = consume table
+            let readAheads = model.mappedRowTables.map { $0.readAhead() }
+            _ = consume model
+            readAheads.forEach { $0.wait() }
+            #expect(isUnmapped())
+        }
+
+        let actual = try Self.logits(of: await Qwen4ExpTinyFixture.loadModel())
+
+        for (actual, expected) in zip(actual, expected) {
+            #expect(arrayEqual(actual, expected).item(Bool.self))
+        }
+    }
+
     @Test("resident storage keeps the n-gram tables in memory")
     func residentStorageKeepsTheTables() async throws {
         let model = try await Qwen4ExpTinyFixture.loadModel(embeddingStorage: .resident)
@@ -200,6 +221,23 @@ struct MappedRowTableTests {
             for (actual, expected) in zip(found, [wide, narrow]) {
                 #expect(actual.dtype == expected.dtype)
                 #expect(arrayEqual(actual, expected[rows]).item(Bool.self))
+            }
+        }
+    }
+
+    @Test("a table released while it reads ahead unmaps its files, and stops the read-ahead")
+    func releasesDuringTheReadAhead() throws {
+        try Self.withDirectory { directory in
+            let shards = try Self.write(
+                MLXArray.zeros([Self.rowsPerShard * Self.shardCount, 1024], dtype: .uint8),
+                named: "table", padding: 1, in: directory)
+            for _ in 0 ..< 200 {
+                let table = try MappedRowTable(parts: [shards])
+                let isUnmapped = { [weak mapping = table.mapping] in mapping == nil }
+                let readAhead = table.readAhead()
+                _ = consume table
+                readAhead.wait()
+                #expect(isUnmapped())
             }
         }
     }
