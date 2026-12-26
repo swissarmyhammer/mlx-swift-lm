@@ -1,6 +1,6 @@
 // Copyright © 2026 Apple Inc.
 //
-// MTP against plain decode of Qwen4-35B-A3B-affine8-mtp while busy threads keep a share of the CPU cores loaded, as the CPU-heavy work beside the ACP agent's
+// MTP against plain decode of Qwen4-35B-A3B-oQ4e-mtp while busy threads keep a share of the CPU cores loaded, as the CPU-heavy work beside the ACP agent's
 // generation does (test runs, indexing, other sessions' builds). Each round of MTP syncs the host
 // with the GPU more often than plain decode, so CPU contention may cost it more. Run it in
 // Release, or the throughput measures the debug build:

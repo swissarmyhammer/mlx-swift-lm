@@ -2,7 +2,7 @@
 //
 // Greedy MTP against plain greedy decode on the one short prompt where the FoundationModels router
 // once saw them part (148f227e): MTP reasoned about 30 tokens longer, and at a 512-token cap it
-// ended inside its reasoning. This suite decodes that prompt on Qwen4-35B-A3B-affine8-mtp with its
+// ended inside its reasoning. This suite decodes that prompt on Qwen4-35B-A3B-oQ4e-mtp with its
 // MTP head and without it, finds the first token where the two part, and holds that token to the
 // near-tie rule of `MTPChatTokenMatch`. Run it in Release:
 // `xcodebuild test -project IntegrationTesting/IntegrationTesting.xcodeproj -scheme IntegrationTesting -destination 'platform=macOS,arch=arm64' -configuration Release ENABLE_TESTABILITY=YES ONLY_ACTIVE_ARCH=YES -only-testing:IntegrationTestingTests/MTPNearTieDivergenceTests`

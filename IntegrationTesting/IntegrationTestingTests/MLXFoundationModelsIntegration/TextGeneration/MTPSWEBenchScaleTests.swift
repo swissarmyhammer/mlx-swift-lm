@@ -1,6 +1,6 @@
 // Copyright © 2026 Apple Inc.
 //
-// Qwen4-35B-A3B-affine8-mtp with its MTP head at the scale of the ACP agent's SWE-bench run: an
+// Qwen4-35B-A3B-oQ4e-mtp with its MTP head at the scale of the ACP agent's SWE-bench run: an
 // agent transcript of about 32k tokens with a `runCode` tool, follow-up turns that reuse the
 // prompt cache, and one decode of at least 4096 tokens. Run it in Release, or the throughput
 // measures the debug build. The session test and each context band of the sweep run in one hold of
@@ -270,7 +270,7 @@ struct SessionRunner {
     }
 }
 
-/// Qwen4-35B-A3B-affine8-mtp with its MTP head speculates through an agent session of SWE-bench
+/// Qwen4-35B-A3B-oQ4e-mtp with its MTP head speculates through an agent session of SWE-bench
 /// scale: every turn drafts, each follow-up feeds only its new messages, the long decode is faster
 /// than plain decode, and MTP writes what plain decode writes up to the first near tie.
 @Suite(.serialized, .timeLimit(.minutes(sweBenchScaleTimeLimitMinutes)))

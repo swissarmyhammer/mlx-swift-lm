@@ -436,7 +436,7 @@ extension ModelLoadingSuite.GuidedGenerationBenchmarkTests {
     /// The token budget of each MTP benchmark run, which the trip closes well within.
     private static let mtpMaxTokens = 512
 
-    /// Guided JSON output of Qwen4-35B-A3B-affine8-mtp with its MTP head against the same target
+    /// Guided JSON output of Qwen4-35B-A3B-oQ4e-mtp with its MTP head against the same target
     /// without it, through `MLXLanguageModel`: the MTP output is the plain output, or first
     /// parts from it where plain's two best constrained logits lie within
     /// ``MTPChatTokenMatch/nearTieLogitTolerance``, and MTP generates more tokens per second.

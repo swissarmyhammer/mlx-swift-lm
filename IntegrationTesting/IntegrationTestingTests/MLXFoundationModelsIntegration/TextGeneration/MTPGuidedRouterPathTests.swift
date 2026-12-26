@@ -1,6 +1,6 @@
 // Copyright © 2026 Apple Inc.
 //
-// One schema turn of Qwen4-35B-A3B-affine8-mtp with its MTP head after 8k tokens of an agent
+// One schema turn of Qwen4-35B-A3B-oQ4e-mtp with its MTP head after 8k tokens of an agent
 // transcript, on the FoundationModels router's load path, beside the same turn without the head.
 // The turn speculates, reports no fallback, and writes the plain tokens
 // up to a near tie: plain's two best constrained logits lie within

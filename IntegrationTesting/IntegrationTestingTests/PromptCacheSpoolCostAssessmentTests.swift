@@ -27,7 +27,7 @@
 // 1e-3.
 //
 // The models are `mlx-community/Qwen3-4B-4bit` (pure attention) and
-// `mlx-community/Qwen4-35B-A3B-4bit` (hybrid). The logit comparison also covers
+// `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` (hybrid). The logit comparison also covers
 // `mlx-community/Qwen3.5-9B-4bit`, a hybrid whose M-RoPE state goes into the file beside its
 // caches. The suite downloads nothing. When a model is not in the local Hugging Face cache, the
 // suite fails with a message that names the model.
@@ -329,7 +329,7 @@ struct PromptCacheSpoolCostAssessmentTests {
     @Test("a hybrid model restores a spilled cache and decodes the same token")
     func hybridModelSpoolCost() async throws {
         if #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) {
-            try await measure(qwen4MoEFourBit)
+            try await measure(qwen4MoEOQ4eMTP)
         } else {
             Issue.record(.unsupportedSystem)
         }
@@ -349,7 +349,7 @@ struct PromptCacheSpoolCostAssessmentTests {
     /// caches and model state.
     @Test(
         "a hybrid model decodes the logits of the original caches on restored caches",
-        arguments: [qwen4MoEFourBit, qwen35NineBillionFourBit])
+        arguments: [qwen4MoEOQ4eMTP, qwen35NineBillionFourBit])
     func hybridModelRestoredLogits(hybrid: ModelConfiguration) async throws {
         if #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) {
             try await compareLogits(hybrid)

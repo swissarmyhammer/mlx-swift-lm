@@ -71,7 +71,7 @@ struct KVCacheSessionPromptCacheTests {
     /// the color.
     @Test func aSecondEightBitTurnOfQwenReusesTheFirstTurn() async throws {
         if #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) {
-            try await expectASecondEightBitTurnReusesTheFirstTurn(qwen4MoEFourBit)
+            try await expectASecondEightBitTurnReusesTheFirstTurn(qwen4MoEOQ4eMTP)
         } else {
             Issue.record(.unsupportedSystem)
         }
@@ -150,7 +150,7 @@ struct KVCacheSessionPromptCacheTests {
         async throws
     {
         await releaseAllGPUMemory()
-        let model = try makeEightBitModel(qwen4MoEFourBit)
+        let model = try makeEightBitModel(qwen4MoEOQ4eMTP)
         let session = LanguageModelSession(
             model: model, tools: [], instructions: sessionInstructions)
 
@@ -184,7 +184,7 @@ struct KVCacheSessionPromptCacheTests {
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     private func expectAnEightBitSessionComesBackWarmFromDisk() async throws {
         await releaseAllGPUMemory()
-        let model = try makeEightBitModel(qwen4MoEFourBit)
+        let model = try makeEightBitModel(qwen4MoEOQ4eMTP)
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("KVCacheSessionPromptCacheTests-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }

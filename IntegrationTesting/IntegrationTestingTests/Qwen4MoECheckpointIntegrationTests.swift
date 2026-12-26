@@ -30,8 +30,10 @@ let qwen4MoEFourBit = ModelConfiguration(
 /// The revision of `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` the tests pin.
 private let qwen4MoEOQ4eMTPRevision = "b2ba2a33a33b9885ec2795ad418bcf54735499d1"
 
-/// `mlx-community/Qwen4-35B-A3B-oQ4e-mtp`, pinned, with the tokenizer of the 4-bit checkpoint.
-private let qwen4MoEOQ4eMTP = ModelConfiguration(
+/// `mlx-community/Qwen4-35B-A3B-oQ4e-mtp`, pinned, with the tokenizer of the 4-bit checkpoint. It
+/// holds its own MTP head, and it is the one Qwen4 checkpoint of every suite whose subject is not
+/// another quantization or layout.
+let qwen4MoEOQ4eMTP = ModelConfiguration(
     id: "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
     revision: qwen4MoEOQ4eMTPRevision,
     tokenizerSource: .id("mlx-community/Qwen4-35B-A3B-4bit", revision: qwen4MoEFourBitRevision))
@@ -59,7 +61,7 @@ private let qwen4MoEAffine8MTPRevision = "493eceb3fa7b3dad47dc80194b398c686a01d8
 
 /// `mlx-community/Qwen4-35B-A3B-affine8-mtp`, pinned, with the tokenizer of the 4-bit
 /// checkpoint. It keeps the HF layout, with its stacked experts quantized in place.
-let qwen4MoEAffine8MTP = ModelConfiguration(
+private let qwen4MoEAffine8MTP = ModelConfiguration(
     id: "mlx-community/Qwen4-35B-A3B-affine8-mtp",
     revision: qwen4MoEAffine8MTPRevision,
     tokenizerSource: .id("mlx-community/Qwen4-35B-A3B-4bit", revision: qwen4MoEFourBitRevision))

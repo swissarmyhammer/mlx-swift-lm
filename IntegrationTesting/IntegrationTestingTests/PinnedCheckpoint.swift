@@ -47,21 +47,21 @@ func attentionCache(of layer: any KVCache) -> any KVCache {
     (layer as? CacheList)?[0] ?? layer
 }
 
-/// The MTP head in the checkpoint ``qwen4MoEAffine8MTP``, loaded fresh after its drafter types
+/// The MTP head in the checkpoint ``qwen4MoEOQ4eMTP``, loaded fresh after its drafter types
 /// register.
-func loadQwen4MoEAffine8MTPDrafter() async throws -> MTPDrafterContext {
+func loadQwen4MoEOQ4eMTPDrafter() async throws -> MTPDrafterContext {
     await Qwen4ExpMTPRegistration.register()
     return try await MTPDrafterModelFactory.shared.load(
         from: #hubDownloader(), using: #huggingFaceTokenizerLoader(),
-        configuration: qwen4MoEAffine8MTP)
+        configuration: qwen4MoEOQ4eMTP)
 }
 
-/// The model context of ``qwen4MoEAffine8MTP`` and its MTP head, loaded fresh.
-func loadQwen4MoEAffine8MTP() async throws -> (
+/// The model context of ``qwen4MoEOQ4eMTP`` and its MTP head, loaded fresh.
+func loadQwen4MoEOQ4eMTP() async throws -> (
     context: ModelContext, drafter: any MTPDrafterModel
 ) {
     let context = try await LLMModelFactory.shared.load(
         from: #hubDownloader(), using: #huggingFaceTokenizerLoader(),
-        configuration: qwen4MoEAffine8MTP)
-    return (context, try await loadQwen4MoEAffine8MTPDrafter().model)
+        configuration: qwen4MoEOQ4eMTP)
+    return (context, try await loadQwen4MoEOQ4eMTPDrafter().model)
 }

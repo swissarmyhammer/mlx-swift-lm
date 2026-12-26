@@ -1,13 +1,13 @@
 // Copyright © 2026 Apple Inc.
 //
-// The judge request of FoundationModelsExtras ^sx7d2vq on Qwen4-35B-A3B-affine8-mtp, greedy
+// The judge request of FoundationModelsExtras ^sx7d2vq on Qwen4-35B-A3B-oQ4e-mtp, greedy
 // and guided, with the MTP head of the checkpoint and without it, as the Extras model pool loads
 // the target: `loadModelContainer`, the capabilities of the pool, and the drafter in the
 // target's own checkpoint. Both turns run `GuidedGenerationLoop.run`, plain and with
 // `speculation`. Run it in Release:
 // `xcodebuild test -project IntegrationTesting/IntegrationTesting.xcodeproj -scheme IntegrationTesting -destination 'platform=macOS,arch=arm64' -configuration Release ENABLE_TESTABILITY=YES ONLY_ACTIVE_ARCH=YES -only-testing:IntegrationTestingTests/Qwen4MoEGuidedMTPParityTests`
 //
-// Measured on 2026-12-19 at revision 8a329cce, before the suites shared one pin: the two turns
+// Measured on 2026-12-19 on Qwen4-35B-A3B-affine8 at revision 8a329cce: the two turns
 // write the same 37 tokens, then plain writes " data" and MTP " and", where plain's two best
 // constrained logits lie 0.25 apart. A replay of plain decode, which prefills the render in one
 // forward, puts the same two tokens 0.75 apart, and every verify shape a round can run (row 0
@@ -41,11 +41,11 @@ private struct Qwen4JudgeVerdict {
     let reason: String
 }
 
-/// The time limit of the suite, in minutes: one load of a 61 GB checkpoint, two short turns and
+/// The time limit of the suite, in minutes: one load of a 35 GB checkpoint, two short turns and
 /// one token-by-token replay of their shared prefix.
 private let qwen4GuidedMTPTimeLimitMinutes = 30
 
-/// A greedy judge turn of Qwen4-35B-A3B-affine8-mtp with its MTP head speculates, and writes
+/// A greedy judge turn of Qwen4-35B-A3B-oQ4e-mtp with its MTP head speculates, and writes
 /// the tokens of the turn without the head up to a near tie: where the two first part, plain's
 /// two best constrained logits lie within ``MTPChatTokenMatch/nearTieLogitTolerance`` of each
 /// other, and MTP wrote one of them.

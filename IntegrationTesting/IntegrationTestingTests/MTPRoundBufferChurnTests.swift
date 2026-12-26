@@ -1,6 +1,6 @@
 // Copyright © 2026 Apple Inc.
 //
-// Measures the MLX buffers that one MTP round of Qwen4-35B-A3B-affine8-mtp with its MTP
+// Measures the MLX buffers that one MTP round of Qwen4-35B-A3B-oQ4e-mtp with its MTP
 // head allocates and gives back, at 2k, 32k and 100k context tokens. The cadence that clears the buffer pool is off, and the pool is cleared
 // before each step, so the pool after a step holds the bytes the step freed and did not take
 // back. Each round line also states the bytes of the sources the cache shapes predict: the
@@ -136,9 +136,9 @@ struct MTPRoundBufferChurnTests {
         return text + "\n\nContinue the list with the next forty items, in the same format."
     }
 
-    @Test(.enabled(if: qwen4MoEAffine8MTP.isLocal), arguments: contextTokenCounts)
+    @Test(.enabled(if: qwen4MoEOQ4eMTP.isLocal), arguments: contextTokenCounts)
     func bytesOfEachRound(contextTokenCount: Int) async throws {
-        let (context, drafter) = try await loadQwen4MoEAffine8MTP()
+        let (context, drafter) = try await loadQwen4MoEOQ4eMTP()
         let tokenizer: any MLXLMCommon.Tokenizer = context.tokenizer
         let text = Self.prompt(
             tokenCount: contextTokenCount,
@@ -260,9 +260,9 @@ struct MTPRoundBufferChurnTests {
     /// Greedy MTP and plain decode rates and resident memory at each context of
     /// ``contextTokenCounts``. Plain decode is the noise floor of a comparison of two
     /// builds.
-    @Test(.enabled(if: qwen4MoEAffine8MTP.isLocal))
+    @Test(.enabled(if: qwen4MoEOQ4eMTP.isLocal))
     func decodeRates() async throws {
-        let (context, drafter) = try await loadQwen4MoEAffine8MTP()
+        let (context, drafter) = try await loadQwen4MoEOQ4eMTP()
         let tokenizer: any MLXLMCommon.Tokenizer = context.tokenizer
         let countTokens = { (text: String) in
             tokenizer.encode(text: text, addSpecialTokens: false).count

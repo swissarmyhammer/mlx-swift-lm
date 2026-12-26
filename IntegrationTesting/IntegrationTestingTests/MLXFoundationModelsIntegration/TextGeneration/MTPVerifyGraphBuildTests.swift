@@ -1,6 +1,6 @@
 // Copyright © 2026 Apple Inc.
 //
-// What the verify forward of Qwen4-35B-A3B-affine8-mtp costs at 32k and 100k tokens of context: the host time that builds its graph, while the GPU idles, against the whole forward.
+// What the verify forward of Qwen4-35B-A3B-oQ4e-mtp costs at 32k and 100k tokens of context: the host time that builds its graph, while the GPU idles, against the whole forward.
 // The rates of MTP and plain decode at the same contexts go with it. Each test is short enough for
 // several runs of each arm of a comparison. Run them in Release:
 // `xcodebuild test -project IntegrationTesting/IntegrationTesting.xcodeproj -scheme IntegrationTesting -destination 'platform=macOS,arch=arm64' -configuration Release ENABLE_TESTABILITY=YES ONLY_ACTIVE_ARCH=YES -only-testing:IntegrationTestingTests/MTPVerifyGraphBuildTests -only-testing:'IntegrationTestingTests/MTPSWEBenchScaleTests/decodeRateAtLongContexts()'`

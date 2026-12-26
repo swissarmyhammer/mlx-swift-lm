@@ -1,6 +1,6 @@
 // Copyright © 2026 Apple Inc.
 //
-// A two-turn greedy FoundationModels session on Qwen4-35B-A3B-affine8-mtp, with its MTP head and
+// A two-turn greedy FoundationModels session on Qwen4-35B-A3B-oQ4e-mtp, with its MTP head and
 // without it, that reuses its prompt cache. Run it in Release:
 // `xcodebuild test -project IntegrationTesting/IntegrationTesting.xcodeproj -scheme IntegrationTesting -destination 'platform=macOS,arch=arm64' -configuration Release ENABLE_TESTABILITY=YES ONLY_ACTIVE_ARCH=YES -only-testing:IntegrationTestingTests/MTPPromptCacheTests`
 

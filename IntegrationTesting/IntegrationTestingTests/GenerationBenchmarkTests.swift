@@ -77,11 +77,8 @@ private actor BenchmarkCheckpoint {
     }
 }
 
-private let qwen4 = BenchmarkCheckpoint(qwen4MoEFourBit, factory: LLMModelFactory.shared)
-
-/// The target of the MTP chat benchmark, whose own checkpoint holds its MTP head.
-private let qwen4WithMTP = BenchmarkCheckpoint(
-    qwen4MoEAffine8MTP, factory: LLMModelFactory.shared)
+/// Qwen4, whose own checkpoint holds its MTP head.
+private let qwen4 = BenchmarkCheckpoint(qwen4MoEOQ4eMTP, factory: LLMModelFactory.shared)
 
 private let museGlimmer = BenchmarkCheckpoint(
     ModelConfiguration(id: "mlx-community/Muse-Glimmer-30B-4bit"),
@@ -231,7 +228,7 @@ struct GenerationBenchmarkTests {
     /// The prompt whose throughput the sampled MTP benchmark holds above plain decoding.
     private static let mtpSampledCheckedPrompt = "math"
 
-    /// Plain against MTP decoding of Qwen4-35B-A3B-affine8-mtp with its MTP head, at each block
+    /// Plain against MTP decoding of Qwen4-35B-A3B-oQ4e-mtp with its MTP head, at each block
     /// size and confidence floor of ``MTPBlockSetting/sweep``.
     ///
     /// The shipped default (``MTPBlockSetting/shipped``) writes the plain tokens up to a
@@ -240,9 +237,9 @@ struct GenerationBenchmarkTests {
     /// each round (``MTPBlockSetting/singleDraft``). Each comparison allows
     /// ``MTPBlockSweep/noiseAllowance``: the noise the sweep measured, and at least the noise of
     /// repeated quiet-load sweeps (``MTPBlockSweep/quietLoadNoiseFloor``).
-    @Test(.enabled(if: qwen4MoEAffine8MTP.isLocal))
+    @Test(.enabled(if: qwen4.isLocal))
     func qwen4MTPGeneration() async throws {
-        let (context, drafter) = try await loadQwen4MoEAffine8MTP()
+        let (context, drafter) = try await loadQwen4MoEOQ4eMTP()
         let sweep = try await Benchmark.mtpBlockSweep(context: context, drafter: drafter)
         let shipped = try #require(sweep.row(for: .shipped))
         let fastest = try #require(sweep.fastestNoSlowerThanSingleDraft)
@@ -263,13 +260,13 @@ struct GenerationBenchmarkTests {
         }
     }
 
-    /// Plain against MTP decoding of Qwen4-35B-A3B-affine8-mtp at temperature 0.7 and top-p 0.95, in
+    /// Plain against MTP decoding of Qwen4-35B-A3B-oQ4e-mtp at temperature 0.7 and top-p 0.95, in
     /// each ``MTPSampledVerification`` mode, the default mode first.
     ///
     /// The default mode decodes the math prompt faster than plain decoding.
-    @Test(.enabled(if: qwen4MoEAffine8MTP.isLocal))
+    @Test(.enabled(if: qwen4.isLocal))
     func qwen4MTPSampledGeneration() async throws {
-        let (context, drafter) = try await loadQwen4MoEAffine8MTP()
+        let (context, drafter) = try await loadQwen4MoEOQ4eMTP()
         let defaultVerification = GenerateParameters().mtpSampledVerification
         let modes =
             [defaultVerification]
@@ -295,7 +292,7 @@ struct GenerationBenchmarkTests {
         }
     }
 
-    /// MTP against plain decoding of Qwen4-35B-A3B-affine8-mtp in multi-turn chat sessions
+    /// MTP against plain decoding of Qwen4-35B-A3B-oQ4e-mtp in multi-turn chat sessions
     /// with a system prompt: follow-ups, follow-ups with thinking on, and an edit.
     ///
     /// Each follow-up turn reuses the prompt cache, feeds the drafter only the new
@@ -303,11 +300,11 @@ struct GenerationBenchmarkTests {
     /// near-tie of plain's two best tokens, and decodes faster than the plain
     /// session. A check the current code fails stands in
     /// ``mtpChatKnownGaps`` with the task that closes it.
-    @Test(.enabled(if: qwen4MoEAffine8MTP.isLocal))
+    @Test(.enabled(if: qwen4.isLocal))
     func qwen4MTPSystemPromptCache() async throws {
-        let container = try await qwen4WithMTP.container()
+        let container = try await qwen4.container()
         let drafter = MTPDrafterContainer(
-            context: try await loadQwen4MoEAffine8MTPDrafter())
+            context: try await loadQwen4MoEOQ4eMTPDrafter())
         let results = try await Benchmark.mtpSystemPromptCache(
             container: container, drafter: drafter)
         #expect(results.count == MTPChatScenario.defaults.count)

@@ -1,6 +1,6 @@
 // Copyright © 2026 Apple Inc.
 //
-// Qwen4-35B-A3B-affine8-mtp and the MTP head in its own checkpoint, as the FoundationModels MTP
+// Qwen4-35B-A3B-oQ4e-mtp and the MTP head in its own checkpoint, as the FoundationModels MTP
 // suites load them.
 
 #if FoundationModelsIntegration && canImport(FoundationModels, _version: 2)
@@ -18,12 +18,12 @@ import Tokenizers
 
 @testable import MLXFoundationModels
 
-/// Qwen4-35B-A3B-affine8-mtp as a FoundationModels language model, with its MTP head or without
+/// Qwen4-35B-A3B-oQ4e-mtp as a FoundationModels language model, with its MTP head or without
 /// it.
 enum Qwen4MTPModel {
 
     /// The checkpoint, which holds the target and the MTP head that drafts for it.
-    static let checkpoint = qwen4MoEAffine8MTP
+    static let checkpoint = qwen4MoEOQ4eMTP
 
     /// Whether the checkpoint and its tokenizer are local; the suites download nothing.
     static let isLocal = checkpoint.isLocal

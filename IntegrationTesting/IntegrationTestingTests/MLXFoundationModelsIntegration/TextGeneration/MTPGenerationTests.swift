@@ -1,6 +1,6 @@
 // Copyright © 2026 Apple Inc.
 //
-// A greedy FoundationModels session on Qwen4-35B-A3B-affine8-mtp, with its MTP head and without
+// A greedy FoundationModels session on Qwen4-35B-A3B-oQ4e-mtp, with its MTP head and without
 // it. Run it in Release, or the throughput measures the debug build:
 // `xcodebuild test -project IntegrationTesting/IntegrationTesting.xcodeproj -scheme IntegrationTesting -destination 'platform=macOS,arch=arm64' -configuration Release ENABLE_TESTABILITY=YES ONLY_ACTIVE_ARCH=YES -only-testing:IntegrationTestingTests/MTPGenerationTests`
 
