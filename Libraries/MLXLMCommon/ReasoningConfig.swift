@@ -213,6 +213,20 @@ public struct ReasoningConfig: Sendable, Equatable {
     /// Qwen3.5 may begin `<tool_call>` directly from its thinking block.
     public var implicitEndDelimiters: [String]
 
+    /// Whether an implicit end delimiter leaves reasoning only when the payload
+    /// of a `<tool_call>` frame follows it: white space, then `{` of a JSON
+    /// call or `<function=` of an XML call.
+    ///
+    /// A model can name the tag while it thinks about its tools. Such a
+    /// mention starts no call, thus it stays reasoning. The text after the tag
+    /// is held back until it decides. A mention before a line that only looks
+    /// like a payload, such as `{the call}`, still leaves the reasoning, and the
+    /// rest of the thought is the text of a broken call. With `false`, the
+    /// default, the delimiter alone leaves the reasoning; a protocol whose
+    /// calls start with another text, for example GLM's bare function name,
+    /// keeps the default.
+    public var implicitEndNeedsPayload: Bool
+
     /// How this model safely transitions to its answer when a reasoning budget
     /// is exhausted, or `nil` when hard budget enforcement is unsupported.
     public var budgetTransition: ReasoningBudgetTransition?
@@ -298,6 +312,8 @@ public struct ReasoningConfig: Sendable, Equatable {
     ///   - isSpecialToken: whether `startDelimiter` is one special token.
     ///   - implicitEndDelimiters: markers that leave reasoning without
     ///     `endDelimiter`.
+    ///   - implicitEndNeedsPayload: whether such a marker leaves reasoning only
+    ///     when the payload of a call follows it.
     ///   - budgetTransition: how the model leaves an exhausted reasoning
     ///     budget, or `nil` when no safe transition is known.
     ///   - replaysReasoningIntoHistory: whether a past turn's reasoning goes
@@ -313,6 +329,7 @@ public struct ReasoningConfig: Sendable, Equatable {
         promptStrategy: ReasoningPromptStrategy,
         isSpecialToken: Bool = false,
         implicitEndDelimiters: [String] = [],
+        implicitEndNeedsPayload: Bool = false,
         budgetTransition: ReasoningBudgetTransition? = nil,
         replaysReasoningIntoHistory: Bool = false,
         replaysUnclosedReasoningIntoHistory: Bool = false,
@@ -323,6 +340,7 @@ public struct ReasoningConfig: Sendable, Equatable {
         self.promptStrategy = promptStrategy
         self.isSpecialToken = isSpecialToken
         self.implicitEndDelimiters = implicitEndDelimiters
+        self.implicitEndNeedsPayload = implicitEndNeedsPayload
         self.budgetTransition = budgetTransition
         self.replaysReasoningIntoHistory = replaysReasoningIntoHistory
         self.replaysUnclosedReasoningIntoHistory = replaysUnclosedReasoningIntoHistory

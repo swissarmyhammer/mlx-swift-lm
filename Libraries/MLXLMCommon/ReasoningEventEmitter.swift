@@ -78,6 +78,10 @@ public struct ReasoningEventEmitter: Sendable {
     /// The implicit end delimiters the caller does not report by token id.
     private let scannedImplicitEndDelimiters: [String]
 
+    /// Whether an implicit end delimiter ends a span only when the payload of a
+    /// call follows it (``ReasoningConfig/implicitEndNeedsPayload``).
+    private let implicitEndNeedsPayload: Bool
+
     /// The labeled-channel protocol, or `nil` for a plain delimiter pair.
     private let channel: ReasoningChannel?
 
@@ -87,7 +91,24 @@ public struct ReasoningEventEmitter: Sendable {
     /// chunk boundary. Always a *proper* prefix of one of the currently-watched
     /// delimiters - or, in the `label` state, the unresolved label itself, which
     /// ``ReasoningChannel/maxLabelLength`` bounds.
+    ///
+    /// While ``heldImplicitEnd`` is set, it is that delimiter and the text after it.
     private var pendingPrefix: String = ""
+
+    /// The implicit end delimiter that starts `pendingPrefix` and waits for the text
+    /// after it to show whether a call starts there, or `nil`.
+    ///
+    /// The delimiter may have arrived as a token, so the scan of the next chunk takes
+    /// it from here and does not look for its text.
+    private var heldImplicitEnd: String?
+
+    /// How many implicit end delimiters were held so far. A change tells a caller that
+    /// counts tokens where the held delimiter arrived.
+    private(set) var heldImplicitEndCount = 0
+
+    /// Whether the latest close of a span was at an implicit end delimiter that had
+    /// been held.
+    private(set) var closedAtHeldImplicitEnd = false
 
     /// A thought's trailing whitespace, which precedes `pendingPrefix`. Held until it
     /// is known whether the thought closes, and kept apart so it is never rescanned.
@@ -118,6 +139,7 @@ public struct ReasoningEventEmitter: Sendable {
         self.scannedImplicitEndDelimiters = config.implicitEndDelimiters.filter {
             $0 != config.endDelimiter && !reported.contains($0)
         }
+        self.implicitEndNeedsPayload = config.implicitEndNeedsPayload
         self.startDelimiter = config.startDelimiter
         self.endDelimiter = config.endDelimiter
         // Channels do not nest, so an opener inside one ends it like an implicit exit
@@ -242,6 +264,8 @@ public struct ReasoningEventEmitter: Sendable {
         var output: [Segment] = []
         var working = Substring(pendingPrefix + chunk)
         pendingPrefix = ""
+        // Where the search for a delimiter starts: past each mention, which is text.
+        var searchStart = working.startIndex
 
         scan: while true {
             switch state {
@@ -253,18 +277,28 @@ public struct ReasoningEventEmitter: Sendable {
                     break scan
                 }
                 state = resolved
+                searchStart = working.startIndex
 
             case .outside, .inside:
                 // Only set while inside a thought, and it comes before all of `working`.
                 var held = heldWhitespace
                 heldWhitespace = ""
                 let watched = watchedDelimiters
-                guard let hit = earliestMatch(in: working, of: watched) else {
-                    // No full delimiter. Hold back any suffix that could begin one
-                    // on the next chunk; emit the rest in the current mode.
-                    let splitIndex = working.index(
-                        working.endIndex,
-                        offsetBy: -heldBackTailLength(working, delimiters: watched))
+                let wasHeld = heldImplicitEnd != nil
+                let match = nextDelimiter(in: working, from: &searchStart, of: watched)
+                guard case .delimiter(let delimiter, let range) = match else {
+                    // No full delimiter, or one that waits for the text after it. Hold
+                    // back that one, or any suffix that could begin one on the next
+                    // chunk; emit the rest in the current mode.
+                    let splitIndex: Substring.Index
+                    if case .undecided(let start) = match {
+                        splitIndex = start
+                    } else {
+                        splitIndex = working.index(
+                            working.endIndex,
+                            offsetBy: -heldBackTailLength(
+                                working[searchStart...], delimiters: watched))
+                    }
                     // Also hold a thought's trailing whitespace, which a close would trim,
                     // so the recorded thought does not depend on how tokens split it.
                     var holdIndex = splitIndex
@@ -290,28 +324,30 @@ public struct ReasoningEventEmitter: Sendable {
                 // Text before the marker belongs to the current mode; trim the
                 // whitespace immediately preceding the marker.
                 appendSegment(
-                    held + working[working.startIndex ..< hit.range.lowerBound],
+                    held + working[working.startIndex ..< range.lowerBound],
                     trimmingTrailing: true, into: &output)
 
                 // An implicit end delimiter is answer/tool content rather than
                 // framing, so it stays in the stream to be re-scanned in the new
                 // mode. Decided before `stateAfterDelimiter` advances the state.
                 let isImplicitEnd: Bool
-                if case .inside = state, hit.delimiter != endDelimiter {
+                if case .inside = state, delimiter != endDelimiter {
                     isImplicitEnd = true
                 } else {
                     isImplicitEnd = false
                 }
 
-                let next = stateAfterDelimiter(hit.delimiter)
+                let next = stateAfterDelimiter(delimiter)
                 if isImplicitEnd {
-                    working = working[hit.range.lowerBound...]
+                    closedAtHeldImplicitEnd = wasHeld && range.lowerBound == working.startIndex
+                    working = working[range.lowerBound...]
                 } else {
                     // Consume the marker, trim whitespace immediately after it,
                     // and re-scan the remainder in the mode it put us in.
-                    working = working[hit.range.upperBound...]
+                    working = working[range.upperBound...]
                     pendingLeadingTrim = true
                 }
+                searchStart = working.startIndex
                 state = next
             }
         }
@@ -360,6 +396,7 @@ public struct ReasoningEventEmitter: Sendable {
             let leftover = heldWhitespace + pendingPrefix
             pendingPrefix = ""
             heldWhitespace = ""
+            heldImplicitEnd = nil
             appendSegment(leftover, trimmingTrailing: true, into: &output)
         }
         return output
@@ -466,6 +503,53 @@ public struct ReasoningEventEmitter: Sendable {
         while let first = trimmed.first, first.isWhitespace { trimmed = trimmed.dropFirst() }
         while let last = trimmed.last, last.isWhitespace { trimmed = trimmed.dropLast() }
         return String(trimmed)
+    }
+
+    /// What the search for the next delimiter found.
+    private enum DelimiterMatch {
+        case none
+        case delimiter(String, Range<Substring.Index>)
+        /// An implicit end delimiter starts here, and the text after it does not yet
+        /// show whether a call starts.
+        case undecided(Substring.Index)
+    }
+
+    /// The next delimiter of `text` that changes the state, from `searchStart` on.
+    ///
+    /// Passes over each implicit end delimiter that starts no call and moves
+    /// `searchStart` past it, because a mention is text of the span.
+    private mutating func nextDelimiter(
+        in text: Substring, from searchStart: inout Substring.Index, of delimiters: [String]
+    ) -> DelimiterMatch {
+        while true {
+            let hit: (delimiter: String, range: Range<Substring.Index>)?
+            let isNew = heldImplicitEnd == nil
+            if let held = heldImplicitEnd {
+                hit = (held, text.startIndex ..< text.index(text.startIndex, offsetBy: held.count))
+            } else {
+                hit = earliestMatch(in: text[searchStart...], of: delimiters)
+            }
+            heldImplicitEnd = nil
+            guard let hit else { return .none }
+            guard needsPayload(hit.delimiter) else { return .delimiter(hit.delimiter, hit.range) }
+
+            switch ToolCallFrameScanner.payloadStart(in: text[hit.range.upperBound...]) {
+            case .opens:
+                return .delimiter(hit.delimiter, hit.range)
+            case .needMore:
+                heldImplicitEnd = hit.delimiter
+                if isNew { heldImplicitEndCount += 1 }
+                return .undecided(hit.range.lowerBound)
+            case .none:
+                searchStart = hit.range.upperBound
+            }
+        }
+    }
+
+    /// Whether `delimiter` ends the current span only with the payload of a call after it.
+    private func needsPayload(_ delimiter: String) -> Bool {
+        guard implicitEndNeedsPayload, case .inside = state else { return false }
+        return delimiter != endDelimiter && delimiter != startDelimiter
     }
 
     /// The earliest of `delimiters` present in `text`, or `nil` if none is.

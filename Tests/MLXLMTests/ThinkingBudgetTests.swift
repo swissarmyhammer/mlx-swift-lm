@@ -147,6 +147,45 @@ final class ThinkingBudgetTests: XCTestCase {
         }
     }
 
+    func testMentionOfTheToolCallTagStaysInTheBudget() throws {
+        var processor = try ThinkingBudgetProcessor(
+            configuration: ThinkingBudgetConfiguration(maximumTokenCount: 32),
+            reasoning: reasoning,
+            tokenizer: tokenizer)
+        processor.prompt(tokens("assistant\n<think>\n"))
+
+        let mention = tokenizer.encode(text: "a <tool_call> tag", addSpecialTokens: false)
+        for token in mention {
+            XCTAssertEqual(sample(&processor, modelToken: token), token)
+            processor.didEmit(token: token)
+        }
+        for _ in mention.count ..< 32 {
+            XCTAssertEqual(sample(&processor, modelToken: ascii("A")), ascii("A"))
+        }
+        let transition = tokenizer.encode(text: qwenEarlyStopText, addSpecialTokens: false)
+        for expected in transition {
+            XCTAssertEqual(sample(&processor, modelToken: ascii("Z")), expected)
+        }
+
+        processor.finalizeGeneration()
+        XCTAssertEqual(processor.generationReasoningTokenCount, mention.count)
+    }
+
+    func testEmittedReasoningCountEndsBeforeACallAndHoldsATruncatedTag() throws {
+        for (text, count) in [("plan<tool_call>\n{", 4), ("plan<tool_call>\n", 16)] {
+            var processor = try ThinkingBudgetProcessor(
+                configuration: ThinkingBudgetConfiguration(maximumTokenCount: 32),
+                reasoning: reasoning,
+                tokenizer: tokenizer)
+            processor.prompt(tokens("assistant\n<think>\n"))
+            for token in tokenizer.encode(text: text, addSpecialTokens: false) {
+                processor.didEmit(token: token)
+            }
+            processor.finalizeGeneration()
+            XCTAssertEqual(processor.generationReasoningTokenCount, count, text)
+        }
+    }
+
     func testPotentialToolCallAtBudgetBoundaryIsCompletedWithoutCorruptingArguments() throws {
         var processor = try ThinkingBudgetProcessor(
             configuration: ThinkingBudgetConfiguration(maximumTokenCount: 2),

@@ -11,11 +11,16 @@
 public enum QwenReasoningProtocol {
     /// Qwen-compatible `<think>` tags and tool-call boundary, without claiming
     /// that a hard-budget transition is safe for the model.
+    ///
+    /// Qwen can start a call straight from its thinking, and it can also name
+    /// the tag there. Only a tag with the payload of a call after it ends the
+    /// thinking.
     public static let tagged = ReasoningConfig(
         startDelimiter: "<think>", endDelimiter: "</think>",
         promptStrategy: .templateFlag(key: "enable_thinking", defaultOn: true),
         isSpecialToken: true,
-        implicitEndDelimiters: ["<tool_call>"])
+        implicitEndDelimiters: [ToolCallFrameScanner.startTag],
+        implicitEndNeedsPayload: true)
 
     /// The Qwen 3.5 protocol: the tags of ``tagged``, with the reasoning of a
     /// past turn replayed into the history render, and thinking off rendered

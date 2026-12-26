@@ -25,11 +25,12 @@ public struct Qwen35ToolCallParser: ToolCallParser, Sendable {
         guard let payload = payloadBody(in: content) else { return nil }
 
         let call: ToolCall?
-        if payload.hasPrefix("<function=") {
+        switch ToolCallFrameScanner.payloadStart(in: payload[...]) {
+        case .opens(.function, _):
             call = parseCanonicalXML(payload, tools: tools)
-        } else if payload.hasPrefix("{") {
+        case .opens(.json, _):
             call = jsonParser.parsePayload(payload)
-        } else {
+        case .needMore, .none:
             return nil
         }
 

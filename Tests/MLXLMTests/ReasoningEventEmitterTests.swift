@@ -93,6 +93,65 @@ struct ReasoningEventEmitterTests {
         #expect(responseText(segments) == "<tool_call>{}</tool_call>")
     }
 
+    // MARK: - A mention of the call tag in a thought
+
+    /// What a stream of the Qwen protocol routes to each side.
+    struct MentionCase: Sendable, CustomTestStringConvertible {
+        let testDescription: String
+        let text: String
+        let reasoning: String
+        let response: String
+    }
+
+    static let mentionCases = [
+        MentionCase(
+            testDescription: "a mention, the close, then a call",
+            text: "use <tool_call> tags</think>\n\n<tool_call>\n{\"name\":\"f\"}\n</tool_call>",
+            reasoning: "use <tool_call> tags",
+            response: "<tool_call>\n{\"name\":\"f\"}\n</tool_call>"),
+        MentionCase(
+            testDescription: "a mention right before the close",
+            text: "I write <tool_call> \n</think>Done", reasoning: "I write <tool_call>",
+            response: "Done"),
+        MentionCase(
+            testDescription: "a mention at the end of the output",
+            text: "I write <tool_call>\n", reasoning: "I write <tool_call>", response: ""),
+        MentionCase(
+            testDescription: "a mention, then a JSON call from the thought",
+            text: "the <tool_call> tag \n<tool_call>\n{\"name\":\"f\"}",
+            reasoning: "the <tool_call> tag", response: "<tool_call>\n{\"name\":\"f\"}"),
+        MentionCase(
+            testDescription: "two tags, then an XML call from the thought",
+            text: "<tool_call><tool_call>\n<function=f></function>",
+            reasoning: "<tool_call>", response: "<tool_call>\n<function=f></function>"),
+        MentionCase(
+            testDescription: "a tag before another function text",
+            text: "<tool_call><functions> are it</think>Done",
+            reasoning: "<tool_call><functions> are it", response: "Done"),
+    ]
+
+    @Test(arguments: mentionCases, [1, 2, 3, 7, 1000])
+    func onlyACallEndsAQwenThought(mention: MentionCase, chunkLength: Int) {
+        let characters = Array(mention.text)
+        let chunks = stride(from: 0, to: characters.count, by: chunkLength).map {
+            String(characters[$0 ..< min($0 + chunkLength, characters.count)])
+        }
+        let segments = run(config: QwenReasoningProtocol.tagged, primedInside: true, chunks)
+        #expect(reasoningText(segments) == mention.reasoning)
+        #expect(responseText(segments) == mention.response)
+    }
+
+    @Test func aHeldTagKeepsTheThoughtOpen() {
+        var emitter = ReasoningEventEmitter(
+            config: QwenReasoningProtocol.tagged, primedInside: true)
+        #expect(emitter.process("plan <tool_call>\n<func") == [.reasoning("plan")])
+        #expect(emitter.isInsideReasoning)
+        #expect(!emitter.canEndForSteering)
+        #expect(emitter.process("tion") == [])
+        #expect(emitter.process("=f>") == [.response("<tool_call>\n<function=f>")])
+        #expect(emitter.hasClosedReasoning)
+    }
+
     // MARK: - Primed state
 
     @Test func primedClosesAndRoutesAnswer() {

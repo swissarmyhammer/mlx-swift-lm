@@ -29,11 +29,15 @@ public struct ReasoningTokenCollector {
     /// Set when the delimiters are single tokens, which are then matched by id.
     private let delimiterTokens: ReasoningDelimiterTokens?
 
+    /// The tokens up to and with the implicit end delimiter that the emitter held last.
+    private var heldDelimiterTokenCount = 0
+
     /// Every token ingested so far, in order. Phase 2 prefills the model's
     /// prompt + these to continue from the completed reasoning span.
     ///
     /// Because the caller stops ingesting once ``shouldStopAfterReasoning`` is
-    /// true, this ends at the closing-delimiter token. The *opening* delimiter is
+    /// true, this ends at the closing-delimiter token. The tokens of a call that showed
+    /// an implicit end delimiter to be a close are not part of it. The *opening* delimiter is
     /// included when the model generates it (non-primed families, e.g. Qwen3);
     /// for primed families (e.g. DeepSeek-R1) the opening `<think>` lives in the
     /// prompt instead, so it is already part of the Phase-2 prefix.
@@ -65,6 +69,21 @@ public struct ReasoningTokenCollector {
     /// character or a partial delimiter held back across the chunk boundary.
     public mutating func ingest(_ token: Int) -> [ReasoningEventEmitter.Segment] {
         reasoningTokenIDs.append(token)
+        let wasClosed = emitter.hasClosedReasoning
+        let heldCount = emitter.heldImplicitEndCount
+        defer {
+            if emitter.heldImplicitEndCount != heldCount {
+                heldDelimiterTokenCount = reasoningTokenIDs.count
+            }
+            if !wasClosed, emitter.hasClosedReasoning, emitter.closedAtHeldImplicitEnd {
+                reasoningTokenIDs.removeSubrange(heldDelimiterTokenCount...)
+            }
+        }
+        return route(token)
+    }
+
+    /// Advances the detokenizer and the emitter by one token.
+    private mutating func route(_ token: Int) -> [ReasoningEventEmitter.Segment] {
         if let boundary = delimiterTokens?.boundary(for: token), emitter.isBoundary(boundary) {
             // Text the detokenizer still holds precedes the boundary.
             let pending = detokenizer.finish().map { emitter.process($0) } ?? []

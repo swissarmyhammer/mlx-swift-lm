@@ -40,7 +40,7 @@ enum QwenXMLPayloadScanner {
         case malformed(consumed: String.Index)
     }
 
-    static let functionOpen = "<function="
+    static let functionOpen = ToolCallFrameScanner.PayloadOpening.function.rawValue
     static let functionClose = "</function>"
     static let parameterOpen = "<parameter="
     static let parameterClose = "</parameter>"
@@ -267,6 +267,39 @@ enum ToolCallFrameScanner {
     static let startTag = "<tool_call>"
     static let endTag = "</tool_call>"
 
+    /// The text that starts a payload, one for each dialect.
+    enum PayloadOpening: String, CaseIterable {
+        case json = "{"
+        case function = "<function="
+    }
+
+    /// What the text after a start tag is, as far as it has arrived.
+    enum PayloadStart: Equatable {
+        /// A payload of this dialect starts at the index.
+        case opens(PayloadOpening, at: String.Index)
+        /// The text is white space, or white space and a part of an opening:
+        /// more input decides.
+        case needMore
+        /// The text starts no payload.
+        case none
+    }
+
+    /// Whether `text`, which follows a start tag, starts a payload.
+    ///
+    /// This is the one definition of the start of a call. The parsers select
+    /// their dialect with it, and a reasoning protocol separates a call from
+    /// a thought that only names the tag
+    /// (``ReasoningConfig/implicitEndNeedsPayload``).
+    static func payloadStart(in text: Substring) -> PayloadStart {
+        guard let start = text.firstIndex(where: { !$0.isWhitespace }) else { return .needMore }
+        let payload = text[start...]
+        for opening in PayloadOpening.allCases where payload.hasPrefix(opening.rawValue) {
+            return .opens(opening, at: start)
+        }
+        let mayOpen = PayloadOpening.allCases.contains { $0.rawValue.hasPrefix(payload) }
+        return mayOpen ? .needMore : .none
+    }
+
     /// Whether the last `appendedByteCount` bytes of `text` can have completed
     /// an occurrence of `marker`.
     ///
@@ -290,13 +323,14 @@ enum ToolCallFrameScanner {
     /// `<tool_call>`.
     static func frameEnd(in text: String) -> String.Index? {
         guard text.hasPrefix(startTag) else { return nil }
-        var payloadStart = text.index(text.startIndex, offsetBy: startTag.count)
-        while payloadStart < text.endIndex, text[payloadStart].isWhitespace {
-            payloadStart = text.index(after: payloadStart)
-        }
-        guard payloadStart < text.endIndex else { return nil }
+        switch payloadStart(in: text.dropFirst(startTag.count)) {
+        case .needMore:
+            return nil
 
-        if text[payloadStart] == "{" {
+        case .none:
+            return text.range(of: endTag).map(\.upperBound)
+
+        case .opens(.json, let payloadStart):
             let jsonScanner = JSONLeadingObjectScanner(startCharacter: "{")
             let payloadAndSuffix = String(text[payloadStart...])
             guard let split = jsonScanner.splitLeadingObject(from: payloadAndSuffix) else {
@@ -310,9 +344,8 @@ enum ToolCallFrameScanner {
                 text[afterPayload...].hasPrefix(endTag)
             else { return nil }
             return text.index(afterPayload, offsetBy: endTag.count)
-        }
 
-        if text[payloadStart...].hasPrefix(QwenXMLPayloadScanner.functionOpen) {
+        case .opens(.function, let payloadStart):
             guard
                 case .complete(let payload) = QwenXMLPayloadScanner.scan(text[payloadStart...])
             else { return nil }
@@ -325,12 +358,5 @@ enum ToolCallFrameScanner {
             else { return nil }
             return text.index(afterPayload, offsetBy: endTag.count)
         }
-
-        // A split `<function=` prefix may still complete; anything else uses
-        // the first textual close.
-        if QwenXMLPayloadScanner.functionOpen.hasPrefix(String(text[payloadStart...])) {
-            return nil
-        }
-        return text.range(of: endTag).map(\.upperBound)
     }
 }

@@ -232,10 +232,8 @@ public struct ThinkingBudgetProcessor: LogitProcessor {
     ) {
         self.plan = plan
         self.diagnosticHandler = diagnosticHandler
-        self.boundaries = ReasoningBoundaryTracker(
-            start: plan.startTokenIDs, ends: plan.endTokenSequences)
-        self.emittedBoundaries = ReasoningBoundaryTracker(
-            start: plan.startTokenIDs, ends: plan.endTokenSequences)
+        self.boundaries = plan.makeBoundaryTracker()
+        self.emittedBoundaries = plan.makeBoundaryTracker()
         self.detokenizer = NaiveStreamingDetokenizer(tokenizer: plan.tokenizer)
     }
 
@@ -316,7 +314,7 @@ public struct ThinkingBudgetProcessor: LogitProcessor {
     /// True whenever a transition is in progress, and once the remaining budget
     /// is small enough that a decision could fall inside the deferred window.
     private var needsExactTracking: Bool {
-        guard case .observing = state else { return true }
+        guard case .observing = state, !boundaries.awaitsPayload else { return true }
         let remaining = plan.configuration.maximumTokenCount - reasoningTokenCount
         return remaining <= deferredTokens.count + plan.exactTrackingWindow
     }
@@ -539,6 +537,10 @@ struct ThinkingBudgetPlan: Sendable {
     let tokenizer: any Tokenizer
     let startTokenIDs: [Int]
     let endTokenSequences: [[Int]]
+
+    /// The sequences of `endTokenSequences` that end the reasoning only with the payload
+    /// of a call after them (``ReasoningConfig/implicitEndNeedsPayload``).
+    let payloadEndTokenSequences: [[Int]]
     let forcedTransitionTokenIDs: [Int]
 
     /// Tokens of slack before the budget within which tracking becomes exact.
@@ -567,6 +569,12 @@ struct ThinkingBudgetPlan: Sendable {
             }
         }
 
+        let payloadEndTokenSequences =
+            reasoning.implicitEndNeedsPayload
+            ? try reasoning.implicitEndDelimiters.map {
+                try Self.encodeBoundary($0, tokenizer: tokenizer)
+            } : []
+
         let forcedTransition =
             transition.beforeEndDelimiter + reasoning.endDelimiter
             + transition.afterEndDelimiter
@@ -581,8 +589,16 @@ struct ThinkingBudgetPlan: Sendable {
         self.tokenizer = tokenizer
         self.startTokenIDs = startTokenIDs
         self.endTokenSequences = endTokenSequences
+        self.payloadEndTokenSequences = payloadEndTokenSequences
         self.forcedTransitionTokenIDs = forcedTransitionTokenIDs
         self.exactTrackingWindow = (endTokenSequences.map(\.count).max() ?? 1) + 4
+    }
+
+    /// A tracker of the reasoning boundaries of this plan, outside of reasoning.
+    fileprivate func makeBoundaryTracker() -> ReasoningBoundaryTracker {
+        ReasoningBoundaryTracker(
+            start: startTokenIDs, ends: endTokenSequences, payloadEnds: payloadEndTokenSequences,
+            tokenizer: tokenizer)
     }
 
     private static func encodeBoundary(
@@ -612,22 +628,42 @@ private struct ReasoningBoundaryTracker: Sendable {
 
     private let start: [Int]
     private let ends: [[Int]]
+    private let payloadEnds: [[Int]]
+    private let tokenizer: any Tokenizer
     private var pending: [Int] = []
+
+    /// An end that waits for the tokens after it to show whether a call starts there.
+    private struct HeldEnd {
+        /// The number of tokens of the end sequence.
+        let tokenCount: Int
+        /// The tokens after the end sequence.
+        var following: [Int] = []
+    }
+
+    private var heldEnd: HeldEnd?
 
     private(set) var isInsideReasoning = false
 
-    init(start: [Int], ends: [[Int]]) {
+    init(start: [Int], ends: [[Int]], payloadEnds: [[Int]], tokenizer: any Tokenizer) {
         precondition(!start.isEmpty && !ends.isEmpty)
         self.start = start
         self.ends = ends
+        self.payloadEnds = payloadEnds
+        self.tokenizer = tokenizer
     }
 
+    /// Whether an end sequence waits for the text after it to decide. The budget does not
+    /// cut in here: a call that starts must not be corrupted, and a mention is decided by
+    /// its first token that is not white space.
+    var awaitsPayload: Bool { heldEnd != nil }
+
     var hasPendingEndPrefix: Bool {
-        isInsideReasoning && !pending.isEmpty
+        isInsideReasoning && (!pending.isEmpty || awaitsPayload)
     }
 
     mutating func reset(with tokens: [Int]) {
         pending.removeAll(keepingCapacity: true)
+        heldEnd = nil
         isInsideReasoning = false
         for token in tokens {
             _ = observe(token)
@@ -635,10 +671,18 @@ private struct ReasoningBoundaryTracker: Sendable {
     }
 
     mutating func observe(_ token: Int) -> Observation {
+        if let heldEnd { return observe(token, after: heldEnd) }
+
         var observation = Observation()
         pending.append(token)
 
         if isInsideReasoning {
+            if payloadEnds.contains(pending) {
+                heldEnd = HeldEnd(tokenCount: pending.count)
+                pending.removeAll(keepingCapacity: true)
+                return observation
+            }
+
             if ends.contains(pending) {
                 pending.removeAll(keepingCapacity: true)
                 isInsideReasoning = false
@@ -662,9 +706,42 @@ private struct ReasoningBoundaryTracker: Sendable {
         return observation
     }
 
+    /// Observes the next token after an end sequence that waits for a call.
+    ///
+    /// A call ends the reasoning. A mention commits the end sequence as reasoning, and the
+    /// tokens after it are observed again, because they can hold an end of their own.
+    private mutating func observe(_ token: Int, after held: HeldEnd) -> Observation {
+        var held = held
+        held.following.append(token)
+        let text = tokenizer.decode(tokenIds: held.following, skipSpecialTokens: false)
+
+        var observation = Observation()
+        switch ToolCallFrameScanner.payloadStart(in: text[...]) {
+        case .needMore:
+            heldEnd = held
+        case .opens:
+            heldEnd = nil
+            isInsideReasoning = false
+            observation.endedReasoning = true
+        case .none:
+            heldEnd = nil
+            observation.committedReasoningTokenCount = held.tokenCount
+            for token in held.following {
+                let next = observe(token)
+                observation.committedReasoningTokenCount += next.committedReasoningTokenCount
+                observation.endedReasoning = next.endedReasoning
+            }
+        }
+        return observation
+    }
+
     mutating func finish() -> Int {
-        defer { pending.removeAll(keepingCapacity: true) }
-        return isInsideReasoning ? pending.count : 0
+        defer {
+            pending.removeAll(keepingCapacity: true)
+            heldEnd = nil
+        }
+        let heldCount = heldEnd.map { $0.tokenCount + $0.following.count } ?? 0
+        return isInsideReasoning ? pending.count + heldCount : 0
     }
 
     /// When a possible natural end consumes the remaining budget, constrain

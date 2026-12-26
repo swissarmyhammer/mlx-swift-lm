@@ -41,6 +41,7 @@ struct ReasoningDelimiterTokenTests {
         var reasoning: [String] = []
         var response: [String] = []
         var toolCalls: [ToolCall] = []
+        var rejections: [String] = []
         var stopped = false
 
         var reasoningText: String { reasoning.joined() }
@@ -84,7 +85,8 @@ struct ReasoningDelimiterTokenTests {
             case .reasoning(let text): collected.reasoning.append(text)
             case .response(let text): collected.response.append(text)
             case .toolCall(let call): collected.toolCalls.append(call)
-            case .rejectedToolCall, .protocolError: break
+            case .rejectedToolCall(let call): collected.rejections.append(call.rawTextPreview)
+            case .protocolError: break
             case .stop: collected.stopped = true
             }
             return true
@@ -258,6 +260,66 @@ struct ReasoningDelimiterTokenTests {
             config: qwen, toolCallToken: true)
         #expect(result.reasoningText == "after <tool_call> I call")
         #expect(result.toolCalls.map(\.function.name) == ["read"])
+    }
+
+    @Test("A <tool_call> token that starts no call stays in the thought")
+    func mentionedToolCallTokenIsThought() {
+        let result = run(
+            [
+                .open, "use ", .toolCall, " tags", .close, "\n\n",
+                .toolCall, "\n", .text(call), "\n", "</tool_call>",
+            ],
+            config: qwen, toolCallToken: true)
+        #expect(result.reasoningText == "use <tool_call> tags")
+        #expect(result.response.isEmpty)
+        #expect(result.toolCalls.map(\.function.name) == ["read"])
+    }
+
+    /// The false case of the payload rule: a mention whose next line only looks like a call. The
+    /// thought ends at the mention, as it did for every mention before the rule. The rest of the
+    /// thought is then the text of a broken call, which the call after it replaces.
+    @Test("A mention before a line that starts with a brace ends the thought, as a call does")
+    func mentionBeforeABraceLine() {
+        let result = run(
+            [
+                .open, "I write ", .toolCall, "\n", "{the call} there.", .close, "\n\n",
+                .toolCall, "\n", .text(call), "\n", "</tool_call>",
+            ],
+            config: qwen, toolCallToken: true)
+        #expect(result.reasoningText == "I write")
+        #expect(result.response.isEmpty)
+        #expect(result.toolCalls.map(\.function.name) == ["read"])
+        #expect(result.rejections.isEmpty)
+    }
+
+    @Test("A mention before a brace line, with no call after it, is a broken call")
+    func mentionBeforeABraceLineWithoutACall() {
+        let result = run(
+            [.open, "I write ", .toolCall, "\n", "{the call} there.", .close, "\n\nDone."],
+            config: qwen, toolCallToken: true)
+        #expect(result.reasoningText == "I write")
+        #expect(result.response.isEmpty)
+        #expect(result.toolCalls.isEmpty)
+        #expect(result.rejections == ["<tool_call>\n{the call} there.</think>\n\nDone."])
+    }
+
+    @Test("A held <tool_call> token before a close, an opener or the end is thought")
+    func heldToolCallTokenBeforeABoundary() {
+        let closed = run(
+            [.open, "use ", .toolCall, "\n", .close, "Answer."], config: qwen,
+            toolCallToken: true)
+        #expect(closed.reasoningText == "use <tool_call>")
+        #expect(closed.responseText == "Answer.")
+
+        let opened = run(
+            [.open, .toolCall, .open, " more", .close, "Answer."], config: qwen,
+            toolCallToken: true)
+        #expect(opened.reasoningText == "<tool_call><think> more")
+        #expect(opened.responseText == "Answer.")
+
+        let ended = run([.open, "use ", .toolCall], config: qwen, toolCallToken: true)
+        #expect(ended.reasoningText == "use <tool_call>")
+        #expect(ended.toolCalls.isEmpty)
     }
 
     @Test("A <tool_call> token ends a primed thought")
@@ -474,27 +536,27 @@ struct ReasoningDelimiterTokenTests {
         #expect(collector.reasoningTokenIDs == [1, 3, 1, 4])
     }
 
-    @Test("The collector stops on the <tool_call> token, not on its spelling")
+    @Test("The collector stops where a <tool_call> token starts a call, not on its spelling")
     func collectorStopsOnToolCallToken() {
         let tokenizer = VocabularyTokenizer(vocabulary: [
             1: "<think>", 2: "</think>", 3: "<tool_call>", 10: "a ", 11: "<tool_", 12: "call>",
-            13: " b",
+            13: " b", 14: "\n", 15: "{\"",
         ])
         var collector = ReasoningTokenCollector(
             config: qwen, primedInside: false, tokenizer: tokenizer)
         var segments: [ReasoningEventEmitter.Segment] = []
-        for token in [1, 10, 11, 12, 13] {
+        for token in [1, 10, 11, 12, 13, 3, 13, 3, 14] {
             segments += collector.ingest(token)
             #expect(!collector.shouldStopAfterReasoning)
         }
-        segments += collector.ingest(3)
+        segments += collector.ingest(15)
         #expect(collector.shouldStopAfterReasoning)
         segments += collector.finalize()
 
-        #expect(reasoningText(segments) == "a <tool_call> b")
-        // The tag stays in the stream for the tool-call parser.
-        #expect(segments.last == .response("<tool_call>"))
-        #expect(collector.reasoningTokenIDs == [1, 10, 11, 12, 13, 3])
+        #expect(reasoningText(segments) == "a <tool_call> b<tool_call> b")
+        // The tag stays in the stream for the tool-call parser, and the tokens end at it.
+        #expect(segments.last == .response("<tool_call>\n{\""))
+        #expect(collector.reasoningTokenIDs == [1, 10, 11, 12, 13, 3, 13, 3])
     }
 
     private func reasoningText(_ segments: [ReasoningEventEmitter.Segment]) -> String {

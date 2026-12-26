@@ -2302,6 +2302,9 @@ extension MLXLanguageModel.Executor {
                     continue
                 case .token(let token):
                     for segment in collector.ingest(token) {
+                        // The start of a call that closed the reasoning is no answer:
+                        // Phase 2 writes the whole call.
+                        if case .response = segment, collector.shouldStopAfterReasoning { continue }
                         await Self.send(
                             segment, responseEntryID: responseEntryID,
                             reasoningEntryID: reasoningEntryID, channel: channel)
