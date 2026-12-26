@@ -48,6 +48,14 @@ which use extra disk space.
 Neither way loads the whole table into memory, whatever names the model gives the checkpoint
 tensors. A table that the model changes while it prepares the checkpoint is read into memory
 first, with a warning.
+
+A ``MappedRowTablesProviding`` model, such as Qwen4-35B-A3B with its n-gram tables, reads the
+rows of its tables from the checkpoint at any size of the checkpoint. The rows depend on the
+token ids alone, so the CPU reads them while the GPU works and no forward pass waits for a
+round trip. When the checkpoint fits the working set, the end of the load also reads the
+tables into the file cache in the background. The memory footprint of the process does not
+count these pages, and the system can reclaim them.
+
 Select ``EmbeddingStoragePolicy/resident`` to keep normal MLX storage.
 
 > Important: Do not rewrite or truncate checkpoint files while the model is in use.

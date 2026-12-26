@@ -24,6 +24,30 @@ struct SafetensorSpan: Sendable {
     let byteOffset: Int64
 }
 
+/// Where the tensors whose names pass `isIncluded` lie in the safetensors files at `urls`, by
+/// name.
+private func checkpointSpans(in urls: [URL], where isIncluded: (String) -> Bool) throws
+    -> [String: (url: URL, span: SafetensorSpan)]
+{
+    try urls.reduce(into: [:]) { spans, url in
+        for span in try safetensorSpansInFileOrder(url: url) where isIncluded(span.name) {
+            spans[span.name] = (url, span)
+        }
+    }
+}
+
+extension ModelCheckpoint {
+    /// Replaces the unread tensors that `spans` names with their places in the files.
+    fileprivate mutating func mapTensors(at spans: [String: (url: URL, span: SafetensorSpan)]) {
+        for (name, place) in spans {
+            guard let tensor = weights.removeValue(forKey: name) else { continue }
+            mappedTensors[name] = CheckpointTensorLocation(
+                url: place.url, byteOffset: Int(place.span.byteOffset), shape: tensor.shape,
+                dtype: tensor.dtype)
+        }
+    }
+}
+
 /// The tensors of the safetensors file at `url`, ordered by their position in the file.
 ///
 /// Reads the 8-byte header length and the JSON header only, through ``SafetensorsHeader``.
@@ -146,7 +170,7 @@ func loadWeightArrays(urls: [URL]) throws -> (
 /// evaluates. Tensors that pass `leavesUnread` are returned unevaluated in either mode.
 func loadModelCheckpoint(
     urls: [URL], excludedNamespaces: [String] = [], evaluation: WeightEvaluation = .atLoad,
-    leavesUnread: @escaping @Sendable (MLXArray) -> Bool = { _ in false }
+    leavesUnread: @escaping @Sendable (String, MLXArray) -> Bool = { _, _ in false }
 ) throws -> ModelCheckpoint {
     let exclusions = CheckpointNameMapping(excludedNamespaces.map { .excludePrefix($0) })
     return try loadModelCheckpoint(urls: urls, evaluation: evaluation, leavesUnread: leavesUnread) {
@@ -159,7 +183,7 @@ func loadModelCheckpoint(
 /// pass `leavesUnread` are returned unevaluated, so they are read only if they are used.
 func loadModelCheckpoint(
     urls: [URL], evaluation: WeightEvaluation = .atLoad,
-    leavesUnread: @escaping @Sendable (MLXArray) -> Bool = { _ in false },
+    leavesUnread: @escaping @Sendable (String, MLXArray) -> Bool = { _, _ in false },
     isRead: @escaping @Sendable (String) -> Bool
 ) throws -> ModelCheckpoint {
     struct WorkItem {
@@ -235,7 +259,7 @@ func loadModelCheckpoint(
 
                 // force this range's I/O here, on this stream, in file-offset order
                 if evaluation == .atLoad {
-                    let read = selected.values.filter { !leavesUnread($0) }
+                    let read = selected.filter { !leavesUnread($0.key, $0.value) }.map(\.value)
                     if !read.isEmpty { eval(read) }
                 }
                 state.merge(file: item.file, weights: selected, metadata: metadata)
@@ -678,6 +702,9 @@ package func weightFileBytes(of weightURLs: [URL]) -> Int {
 /// storage when the checkpoint is larger than the recommended GPU working set. Select
 /// ``EmbeddingStoragePolicy/backed`` or ``EmbeddingStoragePolicy/resident`` to choose.
 ///
+/// The tables of a ``MappedRowTablesProviding`` model are read row by row from the files at any
+/// size of the checkpoint, unless `embeddingStorage` is ``EmbeddingStoragePolicy/resident``.
+///
 /// - Important: Do not rewrite or truncate mapped checkpoint files while the model is in use.
 ///
 /// Loading blocks its thread on file I/O and fans out with `DispatchQueue.concurrentPerform`.
@@ -767,19 +794,28 @@ private func installWeights(
     // results of preparation never all stand beside the tensors they replace.
     //
     // A deferred load keeps every table resident: its weights evaluate later, after the model
-    // is split, and file-backed tables would bypass that split.
-    let embeddingStorage =
-        evaluation == .atLoad
-        ? embeddingStorage.resolved(
-            checkpointBytes: weightFileBytes(of: weightURLs),
-            workingSetBytes: GPU.maxRecommendedWorkingSetBytes())
-        : .resident
+    // is split, and file-backed tables would bypass that split. Mapped row tables need no
+    // split: every process reads the rows it needs from its own checkpoint files.
+    let rowTables =
+        embeddingStorage == .resident ? nil : model as? any MappedRowTablesProviding
+    let resolvedStorage = embeddingStorage.resolved(
+        checkpointBytes: weightFileBytes(of: weightURLs),
+        workingSetBytes: GPU.maxRecommendedWorkingSetBytes())
+    let embeddingStorage = evaluation == .atLoad ? resolvedStorage : .resident
     var checkpointStorage = CheckpointTensorStorage(
         model: model, policy: embeddingStorage, urls: weightURLs)
+    let mappedSpans =
+        try rowTables.map { model in
+            try checkpointSpans(in: weightURLs) { model.mapsRows(ofTensor: $0) }
+        } ?? [:]
+    let mappedNames = Set(mappedSpans.keys)
     do {
         var checkpoint = try loadModelCheckpoint(
             urls: weightURLs, excludedNamespaces: excludedNamespaces, evaluation: evaluation,
-            leavesUnread: checkpointStorage?.isCandidate ?? { @Sendable _ in false })
+            leavesUnread: { [isCandidate = checkpointStorage?.isCandidate] name, tensor in
+                mappedNames.contains(name) || isCandidate?(tensor) ?? false
+            })
+        checkpoint.mapTensors(at: mappedSpans)
         checkpointStorage?.record(checkpoint.weights)
         checkpoint.perLayerQuantization = perLayerQuantization
         checkpoint = try model.prepareCheckpoint(checkpoint)
@@ -790,6 +826,11 @@ private func installWeights(
         }
         if evaluation == .atLoad {
             checkpoint.materializeWeights()
+        }
+        if let rowTables, !checkpoint.mappedTensors.isEmpty {
+            try rowTables.adoptMappedRowTables(of: checkpoint)
+            // A checkpoint past the working set leaves no memory to keep its tables cached.
+            rowTables.mappedRowTables.forEach { $0.readsAhead = resolvedStorage == .resident }
         }
         try applyCheckpoint(checkpoint, to: model)
     }

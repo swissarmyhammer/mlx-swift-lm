@@ -38,8 +38,11 @@ extension Qwen4ExpCheckpoint {
     /// The parts of a linear or embedding layer, quantized or not.
     private static let tableParts = ["weight", "scales", "biases"]
 
+    /// What stands between a PLE embedding and the name of one of its n-gram tables.
+    private static let tablesSeparator = ".ngram_embedding."
+
     /// The names of the n-gram shards as mlx-vlm saves them, `shards.K`.
-    private static let shardSeparator = ".ngram_embedding.shards."
+    private static let shardSeparator = "\(tablesSeparator)shards."
 
     /// The other spelling of ``shardSeparator``, `shard_K`.
     private static let underscoreShardSeparator = ".ngram_embedding.shard_"
@@ -97,7 +100,8 @@ extension Qwen4ExpCheckpoint {
     static func prepare(_ checkpoint: ModelCheckpoint, for model: Qwen4ExpModel) throws
         -> ModelCheckpoint
     {
-        let folds = storesUnitOffsetNorms(checkpoint.weights.keys)
+        let folds = storesUnitOffsetNorms(
+            Array(checkpoint.weights.keys) + checkpoint.mappedTensors.keys)
         var prepared = try checkpoint.mapNames(textModelName)
         let hashers = model.ngramHashers
         prepared.weights = try sanitizeTextWeights(
@@ -187,31 +191,112 @@ extension Qwen4ExpCheckpoint {
         _ weights: inout [String: MLXArray], hashers: [Int: Qwen4ExpNGramHasher],
         shardCount: Int?, paddingMultiple: Int
     ) throws {
-        let firstShard = "\(shardSeparator)0.weight"
-        for key in Array(weights.keys) where key.hasSuffix(firstShard) {
-            let tables = tablesPrefix(ofFirstShard: key, suffix: firstShard)
-            let shardPrefix = "\(tables)shards."
-            let count = weights.keys.filter {
-                $0.hasPrefix(shardPrefix) && $0.hasSuffix(".weight")
-            }.count
-            let hasher = try hasher(of: key, in: hashers)
-            try checkShardLayout(
-                key: key, shards: count, rows: weights[key]?.dim(0) ?? 0, hasher: hasher,
-                statedCount: shardCount, paddingMultiple: paddingMultiple)
-            let sizes = hasher.headVocabularySizes
-            for part in tableParts where weights["\(shardPrefix)0.\(part)"] != nil {
-                let shards = try (0 ..< count).map { shard in
-                    let shardKey = "\(shardPrefix)\(shard).\(part)"
-                    guard let table = weights.removeValue(forKey: shardKey) else {
-                        throw Qwen4ExpCheckpointError.ngramShardMissing(key: shardKey)
-                    }
-                    return table
+        let tables = try storedNGramTables(
+            .rowShards, in: weights, rows: { $0.dim(0) }, hashers: hashers,
+            shardCount: shardCount, paddingMultiple: paddingMultiple)
+        for table in tables {
+            for (part, shards) in table.parts {
+                for shard in shards.indices {
+                    weights["\(table.prefix)shards.\(shard).\(part)"] = nil
                 }
-                for (head, table) in splitRows(shards, sizes: sizes).enumerated() {
-                    weights["\(tables)\(head).\(part)"] = table
+                let heads = splitRows(shards, sizes: table.hasher.headVocabularySizes)
+                for (head, rows) in heads.enumerated() {
+                    weights["\(table.prefix)\(head).\(part)"] = rows
                 }
             }
         }
+    }
+
+    /// How a checkpoint stores the n-gram tables of a PLE layer.
+    enum NGramStorage: CaseIterable {
+        /// One table over all heads in equal row shards, `ngram_embedding.shards.K`.
+        case rowShards
+        /// One table per head, `ngram_embedding.H`, as mlx-lm saves the model
+        /// (`mlx-community/Qwen4-35B-A3B-4bit`).
+        case heads
+
+        /// What stands before the number of a stored table.
+        fileprivate var numberPrefix: String { self == .rowShards ? "shards." : "" }
+    }
+
+    /// The n-gram tables of one PLE layer as the checkpoint stores them.
+    struct StoredNGramTables<Tensor> {
+        /// How they are stored.
+        let storage: NGramStorage
+        /// The prefix of the per-head tables, `<layer>.ngram_embedding.`.
+        let prefix: String
+        /// The decoder layer.
+        let layer: Int
+        /// The hash of the layer.
+        let hasher: Qwen4ExpNGramHasher
+        /// The rows of the first shard. For ``NGramStorage/rowShards``, every shard but the last
+        /// has as many.
+        let shardRows: Int
+        /// The shards or the per-head tables of each part, `weight` first, in order.
+        let parts: [(name: String, shards: [Tensor])]
+    }
+
+    /// The n-gram tables that `tensors` stores as `storage`, each checked to hold every row the
+    /// hash of its layer can give.
+    ///
+    /// - Parameters:
+    ///   - storage: how the tables are stored.
+    ///   - tensors: the tensors by name, or the places of the tensors in the files.
+    ///   - rows: the number of rows of a tensor.
+    ///   - hashers: the hash of each PLE layer.
+    ///   - shardCount: the row shards that `split_ngram_parts` states, or `nil`.
+    ///   - paddingMultiple: the multiple the checkpoint pads the rows of all shards to.
+    /// - Throws: ``Qwen4ExpCheckpointError`` for tables that do not fit the config.
+    static func storedNGramTables<Tensor>(
+        _ storage: NGramStorage, in tensors: [String: Tensor], rows: (Tensor) -> Int,
+        hashers: [Int: Qwen4ExpNGramHasher], shardCount: Int?, paddingMultiple: Int
+    ) throws -> [StoredNGramTables<Tensor>] {
+        let firstShard = "\(tablesSeparator)\(storage.numberPrefix)0.weight"
+        return try tensors.compactMap { key, weight in
+            guard key.hasSuffix(firstShard) else { return nil }
+            let prefix = tablesPrefix(ofFirstShard: key, suffix: firstShard)
+            let shardPrefix = "\(prefix)\(storage.numberPrefix)"
+            let count = tensors.keys.count {
+                $0.hasPrefix(shardPrefix) && $0.hasSuffix(".weight")
+            }
+            let (layer, hasher) = try pleLayer(of: key, in: hashers)
+            let sizes = hasher.headVocabularySizes
+            let shardRows = rows(weight)
+            if storage == .rowShards {
+                try checkShardLayout(
+                    key: key, shards: count, rows: shardRows, hasher: hasher,
+                    statedCount: shardCount, paddingMultiple: paddingMultiple)
+            }
+            let parts = try tableParts.filter { tensors["\(shardPrefix)0.\($0)"] != nil }.map {
+                part in
+                let shards = try (0 ..< (storage == .heads ? sizes.count : count)).map { shard in
+                    let shardKey = "\(shardPrefix)\(shard).\(part)"
+                    guard let tensor = tensors[shardKey] else {
+                        throw Qwen4ExpCheckpointError.ngramShardMissing(key: shardKey)
+                    }
+                    return tensor
+                }
+                return (name: part, shards: shards)
+            }
+            let stored = parts[0].shards.map(rows)
+            let holdsEveryRow =
+                storage == .heads
+                ? zip(stored, sizes).allSatisfy { $0 >= $1 }
+                : stored.dropLast().allSatisfy { $0 == shardRows }
+                    && stored.reduce(0, +) >= sizes.reduce(0, +)
+            guard holdsEveryRow else { throw Qwen4ExpCheckpointError.ngramRowsMissing(key: key) }
+            return StoredNGramTables(
+                storage: storage, prefix: prefix, layer: layer, hasher: hasher,
+                shardRows: shardRows, parts: parts)
+        }
+    }
+
+    /// Whether a tensor, as the checkpoint names it, is a part of an n-gram table that the text
+    /// model reads, in any ``NGramStorage``.
+    static func isNGramTable(_ name: String) -> Bool {
+        // A name beside the tables, such as `weight_scale`, has no number and no part.
+        textModelName(name)?.components(separatedBy: tablesSeparator).dropFirst().first?
+            .contains(".") ?? false
     }
 
     /// The FP8 dequantization scale that the n-gram shards of a layer share, which an oQ
@@ -276,13 +361,13 @@ extension Qwen4ExpCheckpoint {
     }
 
     /// The prefix of the per-head n-gram tables, `<layer>.ngram_embedding.`, of the name of a
-    /// first shard.
+    /// first shard or of the table of the first head.
     ///
     /// - Parameters:
     ///   - key: the name of the first shard, a tensor or a quantized layer.
-    ///   - suffix: the end of `key` from ``shardSeparator`` on, such as `.ngram_embedding.shards.0`.
+    ///   - suffix: the end of `key` from ``tablesSeparator`` on, such as `.ngram_embedding.shards.0`.
     private static func tablesPrefix(ofFirstShard key: String, suffix: String) -> String {
-        "\(key.dropLast(suffix.count)).ngram_embedding."
+        "\(key.dropLast(suffix.count))\(tablesSeparator)"
     }
 
     /// The hash of the PLE layer that `key` belongs to.
@@ -291,11 +376,20 @@ extension Qwen4ExpCheckpoint {
     private static func hasher(of key: String, in hashers: [Int: Qwen4ExpNGramHasher]) throws
         -> Qwen4ExpNGramHasher
     {
+        try pleLayer(of: key, in: hashers).hasher
+    }
+
+    /// The PLE layer that `key` belongs to: its decoder layer index and its hash.
+    ///
+    /// - Throws: ``Qwen4ExpCheckpointError/noPLELayer(key:)`` when the layer has no PLE.
+    private static func pleLayer(of key: String, in hashers: [Int: Qwen4ExpNGramHasher]) throws
+        -> (index: Int, hasher: Qwen4ExpNGramHasher)
+    {
         let layer = key.components(separatedBy: ".layers.").dropFirst().first?
             .split(separator: ".").first.flatMap { Int($0) }
         guard let layer, let hasher = hashers[layer] else {
             throw Qwen4ExpCheckpointError.noPLELayer(key: key)
         }
-        return hasher
+        return (layer, hasher)
     }
 }

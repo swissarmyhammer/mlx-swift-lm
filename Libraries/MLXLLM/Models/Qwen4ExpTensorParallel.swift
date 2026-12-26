@@ -322,7 +322,8 @@ struct Qwen4ExpLayerShards {
     let sharedExpertDown: Linear
 
     /// The rows of each n-gram head table that this process keeps, or `nil` for a layer
-    /// without a PLE.
+    /// without a PLE, or whose PLE reads its tables from the mapped checkpoint: every process
+    /// then reads the rows it needs from its own files, with no all-sum.
     let ngramWindows: [Qwen4ExpNGramRowWindow]?
 }
 
@@ -354,8 +355,9 @@ extension Qwen4ExpDecoderLayer {
         let sharedExpertDown = try TensorParallel.makeInputShard(
             mlp.sharedExpert.downProj, at: "\(Self.sharedExpertPath).down_proj", group: group)
         let rank = try group.rank
-        let ngramWindows = try ple.map {
-            try plan.ngramPlan(hasher: $0.pleEmbedding.hasher).windows(rank: rank)
+        let ngramWindows = try ple.flatMap { ple in
+            ple.pleEmbedding.mappedTables == nil
+                ? try plan.ngramPlan(hasher: ple.pleEmbedding.hasher).windows(rank: rank) : nil
         }
         return Qwen4ExpLayerShards(
             mixer: try makeMixerShards(plan, group: group), sharedExpertDown: sharedExpertDown,

@@ -56,15 +56,18 @@ package func prepareEmbeddingStorage(
     #endif
 }
 
-/// The arrays of the file-backed embedding tables in `module`.
-func fileBackedEmbeddingArrays(in module: Module) -> [MLXArray] {
+/// The arrays of the tables of `module` that stay in files: its file-backed embeddings and its
+/// mapped row tables.
+func fileBackedArrays(in module: Module) -> [MLXArray] {
     #if canImport(Darwin)
-    return module.namedModules().flatMap { _, module -> [MLXArray] in
-        guard module is FileBackedEmbedding || module is FileBackedQuantizedEmbedding else {
-            return []
+    let mapped = (module as? any MappedRowTablesProviding)?.mappedRowTables.map(\.region) ?? []
+    return mapped
+        + module.namedModules().flatMap { _, module -> [MLXArray] in
+            guard module is FileBackedEmbedding || module is FileBackedQuantizedEmbedding else {
+                return []
+            }
+            return module.parameters().flattened().map(\.1)
         }
-        return module.parameters().flattened().map(\.1)
-    }
     #else
     return []
     #endif

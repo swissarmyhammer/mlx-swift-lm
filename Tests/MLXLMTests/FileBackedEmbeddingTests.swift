@@ -637,7 +637,8 @@ final class FileBackedEmbeddingTests: XCTestCase {
         _ model: BaseLanguageModel, url: URL, storage: CheckpointTensorStorage,
         quantization: BaseConfiguration.PerLayerQuantization? = nil
     ) throws -> ModelCheckpoint {
-        var checkpoint = try loadModelCheckpoint(urls: [url], leavesUnread: storage.isCandidate)
+        var checkpoint = try loadModelCheckpoint(
+            urls: [url], leavesUnread: { [isCandidate = storage.isCandidate] in isCandidate($1) })
         storage.record(checkpoint.weights)
         checkpoint.perLayerQuantization = quantization
         return storage.backTables(in: try model.prepareCheckpoint(checkpoint), of: model)
@@ -852,7 +853,8 @@ final class FileBackedEmbeddingTests: XCTestCase {
             let storage = try XCTUnwrap(
                 CheckpointTensorStorage(model: model, policy: .backed, urls: [url]))
             let checkpoint = try loadModelCheckpoint(
-                urls: [url], leavesUnread: storage.isCandidate)
+                urls: [url],
+                leavesUnread: { [isCandidate = storage.isCandidate] in isCandidate($1) })
             storage.record(checkpoint.weights)
             var prepared = try model.prepareCheckpoint(checkpoint)
             switch change {

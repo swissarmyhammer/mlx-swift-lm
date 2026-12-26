@@ -1,0 +1,217 @@
+// Copyright © 2026 Apple Inc.
+
+#if canImport(Darwin)
+import Foundation
+import MLX
+import MLXNN
+import Testing
+
+@testable import MLXLLM
+@testable import MLXLMCommon
+
+/// The `qwen4_exp` n-gram tables read from the mapped checkpoint against the same tables in
+/// memory, on the tiny checkpoint of ``Qwen4ExpTinyFixture``.
+struct Qwen4ExpMappedNGramTablesTests {
+    /// The tokens a test decodes one by one after the prompt.
+    private static let decodeSteps = 8
+
+    /// The logits of the golden prompt and of ``decodeSteps`` greedy tokens after it.
+    private static func logits(of model: Qwen4ExpModel) throws -> [MLXArray] {
+        let cache = try model.newCache(parameters: nil)
+        var logits = [model(try Qwen4ExpTinyFixture.golden("ids"), cache: cache)]
+        for _ in 0 ..< decodeSteps {
+            let token = argMax(logits[logits.count - 1][0..., -1, 0...], axis: -1)
+            logits.append(model(token.expandedDimensions(axis: 1), cache: cache))
+        }
+        return logits
+    }
+
+    /// The n-gram embedding of the first PLE layer of `model`.
+    private static func embedding(of model: Qwen4ExpModel) throws -> Qwen4ExpNGramEmbedding {
+        try #require(model.model.layers.compactMap(\.ple).first).pleEmbedding
+    }
+
+    @Test("a load keeps the n-gram tables out of the parameters of the model")
+    func theLoadLeavesTheTablesInTheFile() async throws {
+        let model = try await Qwen4ExpTinyFixture.loadModel()
+
+        #expect(try Self.embedding(of: model).tables.isEmpty)
+        #expect(model.mappedRowTables.count == model.ngramHashers.count)
+        #expect(!model.parameters().flattened().contains { $0.0.contains("ngram_embedding") })
+    }
+
+    @Test("resident storage keeps the n-gram tables in memory")
+    func residentStorageKeepsTheTables() async throws {
+        let model = try await Qwen4ExpTinyFixture.loadModel(embeddingStorage: .resident)
+
+        #expect(try !Self.embedding(of: model).tables.isEmpty)
+        #expect(model.mappedRowTables.isEmpty)
+    }
+
+    @Test("mapped tables give the bits of the tables in memory for every row")
+    func everyRowIsTheSame() async throws {
+        let mapped = try Self.embedding(of: await Qwen4ExpTinyFixture.loadModel())
+        let resident = try Self.embedding(
+            of: await Qwen4ExpTinyFixture.loadModel(embeddingStorage: .resident))
+        let sizes = mapped.hasher.headVocabularySizes
+        let rows =
+            MLXArray(0 ..< Int64(sizes.max() ?? 0)).reshaped(1, -1, 1)
+            % MLXArray(sizes.map { Int64($0) })
+
+        let expected = resident.lookup(rows: rows)
+        let actual = mapped.lookup(rows: rows)
+
+        #expect(actual.dtype == expected.dtype)
+        #expect(arrayEqual(actual, expected).item(Bool.self))
+    }
+
+    @Test("a prefill and a compiled decode give the bits of the tables in memory")
+    func theLogitsAreTheSame() async throws {
+        let mapped = try Self.logits(of: await Qwen4ExpTinyFixture.loadModel())
+        let resident = try Self.logits(
+            of: await Qwen4ExpTinyFixture.loadModel(embeddingStorage: .resident))
+
+        for (actual, expected) in zip(mapped, resident) {
+            #expect(arrayEqual(actual, expected).item(Bool.self))
+        }
+    }
+
+    @Test(
+        "a checkpoint in another layout reads its tables from the file, with the same bits",
+        arguments: Qwen4ExpTinyFixture.Layout.allCases)
+    func everyLayoutIsMapped(layout: Qwen4ExpTinyFixture.Layout) async throws {
+        let (mapped, resident) = try await Qwen4ExpTinyFixture.withCheckpoint(layout) {
+            (
+                try await Qwen4ExpTinyFixture.loadModel(from: $0),
+                try await Qwen4ExpTinyFixture.loadModel(from: $0, embeddingStorage: .resident)
+            )
+        }
+
+        #expect(mapped.mappedRowTables.count == mapped.ngramHashers.count)
+        #expect(try Self.embedding(of: mapped).mappedTables?.quantization?.bits == layout.tableBits)
+        for (actual, expected) in try zip(Self.logits(of: mapped), Self.logits(of: resident)) {
+            #expect(arrayEqual(actual, expected).item(Bool.self))
+        }
+    }
+
+    @Test("per-head tables with too few rows do not load")
+    func refusesShortHeadTables() throws {
+        let hasher = try #require(try Qwen4ExpTinyFixture.model().ngramHashers.first)
+        let rows = hasher.value.headVocabularySizes.enumerated().map { head, size in
+            (
+                "model.layers.\(hasher.key).ple.ple_embedding.ngram_embedding.\(head).weight",
+                head == 1 ? size - 1 : size
+            )
+        }
+
+        #expect(
+            throws: Qwen4ExpCheckpointError.ngramRowsMissing(key: rows[0].0)
+        ) {
+            try Qwen4ExpCheckpoint.storedNGramTables(
+                .heads, in: Dictionary(uniqueKeysWithValues: rows), rows: { $0 },
+                hashers: [hasher.key: hasher.value], shardCount: nil, paddingMultiple: 1)
+        }
+    }
+}
+
+/// ``MappedRowTable`` over small files with shards at odd offsets.
+struct MappedRowTableTests {
+    /// The rows of each shard.
+    private static let rowsPerShard = 5000
+
+    /// The shards of each part.
+    private static let shardCount = 3
+
+    /// A directory that the end of `body` removes.
+    private static func withDirectory<R>(_ body: (URL) throws -> R) throws -> R {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        return try body(directory)
+    }
+
+    /// Writes each shard of `table` to a file of its own after `padding` bytes.
+    private static func write(
+        _ table: MLXArray, named name: String, padding: Int, in directory: URL
+    )
+        throws -> [CheckpointTensorLocation]
+    {
+        try table.split(parts: shardCount).enumerated().map { index, shard in
+            let url = directory.appendingPathComponent("\(name)-\(index)")
+            try (Data(count: padding) + shard.asData(access: .copy).data).write(to: url)
+            return CheckpointTensorLocation(
+                url: url, byteOffset: padding, shape: shard.shape, dtype: shard.dtype)
+        }
+    }
+
+    @Test("a lookup reads the rows of every part at any byte offset", arguments: [0, 1, 16_383])
+    func readsRowsAtAnyOffset(padding: Int) throws {
+        try Self.withDirectory { directory in
+            let rowCount = Self.rowsPerShard * Self.shardCount
+            let wide = MLXArray(0 ..< Int32(rowCount * 16)).reshaped(rowCount, 16)
+            let narrow = MLXArray(0 ..< Int32(rowCount)).asType(.float16).reshaped(rowCount, 1)
+            let table = try MappedRowTable(parts: [
+                Self.write(wide, named: "wide", padding: padding, in: directory),
+                Self.write(narrow, named: "narrow", padding: padding, in: directory),
+            ])
+            let shards = MLXArray([0, 0, 1, 1, 0, 2].map { Int64($0) }).reshaped(2, 3)
+            let last = Self.rowsPerShard - 1
+            let rowsInShards = MLXArray([0, last, 0, 2777, 1, last].map { Int64($0) })
+                .reshaped(2, 3)
+            let rows = shards * MLXArray(Int64(Self.rowsPerShard)) + rowsInShards
+
+            let found = table(shards: shards, rows: rowsInShards)
+
+            #expect(found.map(\.shape) == [[2, 3, 16], [2, 3, 1]])
+            for (actual, expected) in zip(found, [wide, narrow]) {
+                #expect(actual.dtype == expected.dtype)
+                #expect(arrayEqual(actual, expected[rows]).item(Bool.self))
+            }
+        }
+    }
+
+    @Test("a tensor past the end of its file does not map")
+    func refusesATruncatedFile() throws {
+        try Self.withDirectory { directory in
+            let table = MLXArray.zeros([Self.rowsPerShard * Self.shardCount, 4], dtype: .uint8)
+            var shards = try Self.write(table, named: "table", padding: 0, in: directory)
+            let last = shards.removeLast()
+            shards.append(
+                CheckpointTensorLocation(
+                    url: last.url, byteOffset: 1, shape: last.shape, dtype: last.dtype))
+
+            #expect(throws: MappedRowTableError.truncatedFile(last.url)) {
+                try MappedRowTable(parts: [shards])
+            }
+        }
+    }
+
+    @Test("a table takes shards of other row counts, but no parts with other shards")
+    func refusesMismatchedShards() throws {
+        try Self.withDirectory { directory in
+            let url = directory.appendingPathComponent("table")
+            try Data(count: 64).write(to: url)
+            func shard(_ rows: Int, columns: Int = 4) -> CheckpointTensorLocation {
+                CheckpointTensorLocation(
+                    url: url, byteOffset: 0, shape: [rows, columns], dtype: .uint8)
+            }
+
+            #expect(throws: Never.self) {
+                try MappedRowTable(parts: [
+                    [shard(2), shard(3)], [shard(2, columns: 1), shard(3, columns: 1)],
+                ])
+            }
+            for parts in [
+                [], [[]], [[shard(2), shard(2)], [shard(2)]],
+                [[shard(2), shard(3)], [shard(3), shard(2)]],
+                [[shard(2), shard(2, columns: 1)]],
+            ] {
+                #expect(throws: MappedRowTableError.mismatchedShards) {
+                    try MappedRowTable(parts: parts)
+                }
+            }
+        }
+    }
+}
+#endif

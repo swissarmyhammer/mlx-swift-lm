@@ -12,6 +12,10 @@ public struct ModelCheckpoint {
     public var weights: [String: MLXArray]
     public var perLayerQuantization: BaseConfiguration.PerLayerQuantization?
 
+    /// The tensors that the model reads row by row from the checkpoint files, which are not in
+    /// ``weights``; see ``MappedRowTablesProviding``.
+    public internal(set) var mappedTensors: [String: CheckpointTensorLocation] = [:]
+
     /// The first nonempty file metadata, for compatibility with existing sanitizers.
     public let metadata: [String: String]
     private var weightMetadata: [String: [String: String]]
@@ -38,13 +42,15 @@ public struct ModelCheckpoint {
         var result = self
         result.weights = [:]
         result.weightMetadata = [:]
+        result.mappedTensors = [:]
         var sources: [String: String] = [:]
-        for name in weights.keys.sorted() {
+        for name in weights.keys.sorted() + mappedTensors.keys.sorted() {
             guard let mapped = transform(name) else { continue }
             if let previous = sources.updateValue(name, forKey: mapped) {
                 throw MappingError.collision(previous, name, destination: mapped)
             }
             result.weights[mapped] = weights[name]
+            result.mappedTensors[mapped] = mappedTensors[name]
             result.weightMetadata[mapped] = metadata(forWeight: name)
         }
         if let perLayerQuantization {

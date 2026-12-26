@@ -289,6 +289,10 @@ public final class Qwen4ExpNGramEmbedding: Module {
     /// head that a tensor-parallel process holds (``windows``).
     @ModuleInfo(key: "ngram_embedding") public var tables: [Embedding]
 
+    /// The tables read from the mapped checkpoint, in place of ``tables``, or `nil` when the
+    /// tables are in memory.
+    let mappedTables: Qwen4ExpMappedNGramTables?
+
     /// The rows of each head table that this tensor-parallel process holds, or `nil` when the
     /// tables are whole.
     private(set) var windows: [Qwen4ExpNGramRowWindow]?
@@ -308,6 +312,19 @@ public final class Qwen4ExpNGramEmbedding: Module {
         _tables.wrappedValue = hasher.headVocabularySizes.map {
             Embedding(embeddingCount: $0, dimensions: configuration.headDimensions)
         }
+        self.mappedTables = nil
+        super.init()
+    }
+
+    /// Creates the embedding of one PLE layer over tables in the mapped checkpoint.
+    ///
+    /// - Parameters:
+    ///   - hasher: the hash of the layer.
+    ///   - mappedTables: the tables of every head.
+    init(hasher: Qwen4ExpNGramHasher, mappedTables: Qwen4ExpMappedNGramTables) {
+        self.hasher = hasher
+        self.mappedTables = mappedTables
+        _tables.wrappedValue = []
         super.init()
     }
 
@@ -355,14 +372,34 @@ public final class Qwen4ExpNGramEmbedding: Module {
     func embedding(
         _ ids: MLXArray, storedContext: MLXArray?, lengths: MLXArray?, after hidden: MLXArray?
     ) -> (embedding: MLXArray, storedContext: MLXArray, storedHistory: MLXArray) {
+        guard let mappedTables else {
+            let step = hash(ids, storedContext: storedContext, lengths: lengths)
+            let embedding = lookup(rows: step.rows)
+            guard let group else { return (embedding, step.storedContext, step.storedHistory) }
+            let ordered = hidden.map { depends(input: embedding, dependencies: [$0]) } ?? embedding
+            return (
+                MLXDistributed.allSum(ordered, group: group), step.storedContext,
+                step.storedHistory
+            )
+        }
+        // The CPU reads the mapped rows. It hashes the tokens too, so that it needs nothing of
+        // this step from the GPU: it reads the rows while the GPU runs the layers before this.
+        let step = Device.withDefaultDevice(.cpu) {
+            hash(ids, storedContext: storedContext, lengths: lengths)
+        }
+        return (mappedTables.lookup(rows: step.rows), step.storedContext, step.storedHistory)
+    }
+
+    /// The rows of the n-grams that end at each token of `ids`, and the n-gram context after the
+    /// call; see ``embedding(_:storedContext:lengths:after:)``.
+    private func hash(_ ids: MLXArray, storedContext: MLXArray?, lengths: MLXArray?) -> (
+        rows: MLXArray, storedContext: MLXArray, storedHistory: MLXArray
+    ) {
         let eos = hasher.eosToken(dtype: ids.dtype)
         let history = hasher.history(ids: ids, context: storedContext.map { $0 ^ eos })
         let context = Qwen4ExpPLELayer.keepLast(
             history, count: hasher.configuration.contextLength, lengths: lengths)
-        let embedding = lookup(rows: hasher.rows(history: history))
-        guard let group else { return (embedding, context ^ eos, history ^ eos) }
-        let ordered = hidden.map { depends(input: embedding, dependencies: [$0]) } ?? embedding
-        return (MLXDistributed.allSum(ordered, group: group), context ^ eos, history ^ eos)
+        return (hasher.rows(history: history), context ^ eos, history ^ eos)
     }
 
     /// Gathers one row of each head table.
@@ -374,6 +411,9 @@ public final class Qwen4ExpNGramEmbedding: Module {
     /// - Parameter rows: the head-local rows, `[B, S, headCount]`.
     /// - Returns: the concatenated head embeddings, `[B, S, embeddingDimensions]`.
     public func lookup(rows: MLXArray) -> MLXArray {
+        if let mappedTables {
+            return mappedTables.lookup(rows: rows)
+        }
         guard let windows else {
             return concatenated(
                 tables.enumerated().map { head, table in table(rows[.ellipsis, head]) }, axis: -1)

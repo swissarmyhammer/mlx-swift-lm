@@ -33,7 +33,7 @@ public struct ModelMemory: Sendable, Equatable {
     public let components: [Component]
     /// Total bytes attributed to the model and its loaded components.
     public var total: Int { model + components.reduce(0) { $0 + $1.bytes } }
-    /// Bytes of ``model`` in file-backed embedding tables.
+    /// Bytes of ``model`` in file-backed embedding tables and mapped row tables.
     ///
     /// The system reads these pages when a lookup uses them and can reclaim them later,
     /// so ``paged`` is usually smaller. See ``EmbeddingStoragePolicy``.
@@ -77,7 +77,9 @@ extension BaseLanguageModel {
     /// - Throws: An MLX error if a tensor has never been evaluated.
     public func memory() throws -> ModelMemory {
         try withError {
-            var arrays = innerState()
+            let backed = fileBackedArrays(in: self)
+            // A mapped row table is not among the parameters of the model. A buffer counts once.
+            var arrays = innerState() + backed
             let model = Memory.bufferSize(arrays)
             var totalBytes = model
             var breakdown = [ModelMemory.Component]()
@@ -100,7 +102,6 @@ extension BaseLanguageModel {
                     totalBytes = currentBytes
                 }
             }
-            let backed = fileBackedEmbeddingArrays(in: self)
             return ModelMemory(
                 model: model, components: breakdown, backed: Memory.bufferSize(backed),
                 paged: pagedBytes(of: backed))

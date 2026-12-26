@@ -58,5 +58,8 @@ package func materializeModelForInference(
     let report = prepareInferenceState(in: model)
     eval(model)
     Memory.clearCache()
+    if let provider = model as? any MappedRowTablesProviding {
+        provider.mappedRowTables.filter(\.readsAhead).forEach { $0.readAhead() }
+    }
     return report
 }

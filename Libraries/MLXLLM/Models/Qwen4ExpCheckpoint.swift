@@ -65,6 +65,10 @@ public enum Qwen4ExpCheckpointError: Error, Equatable, LocalizedError {
     /// tables shorter than the checkpoint's.
     case ngramShardMissing(key: String)
 
+    /// The stored n-gram tables of a layer do not hold every row the hash of the config can give,
+    /// or a row shard before the last is shorter or longer than the first.
+    case ngramRowsMissing(key: String)
+
     /// A linear layer that a merge concatenates lacks a part (weight, scales or biases) that
     /// the other layers of the merge have, so the merge would leave tensors unmerged.
     case linearPartMissing(key: String)
@@ -88,6 +92,9 @@ public enum Qwen4ExpCheckpointError: Error, Equatable, LocalizedError {
                 + "hash parameters"
         case .ngramShardMissing(let key):
             "\(key): an n-gram shard is missing, so the shard numbers have a gap"
+        case .ngramRowsMissing(let key):
+            "\(key): the n-gram tables of this layer do not hold the rows that "
+                + "ngram_vocab_size_base states"
         case .linearPartMissing(let key):
             "\(key): missing, but the other layers of its merge have this part"
         case .ngramWeightScaleNotOne(let key, let value):

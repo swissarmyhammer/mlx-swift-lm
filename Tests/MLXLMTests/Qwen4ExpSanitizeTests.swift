@@ -37,14 +37,9 @@ struct Qwen4ExpSanitizeTests {
         QuantizationSettings(bits: layer.bits, groupSize: layer.groupSize)
     }
 
-    /// A model of random weight with the configuration of the tiny checkpoint.
-    private static func tinyModel() throws -> Qwen4ExpModel {
-        Qwen4ExpModel(try Qwen4ExpTinyFixture.configuration())
-    }
-
-    /// The tiny checkpoint prepared for ``tinyModel()``, and that model.
+    /// The tiny checkpoint prepared for ``Qwen4ExpTinyFixture/model()``, and that model.
     private static func prepared() throws -> (checkpoint: ModelCheckpoint, model: Qwen4ExpModel) {
-        try prepared(model: tinyModel())
+        try prepared(model: Qwen4ExpTinyFixture.model())
     }
 
     /// The tiny checkpoint prepared for `model`, and `model`.
@@ -54,12 +49,12 @@ struct Qwen4ExpSanitizeTests {
         (try model.prepareCheckpoint(Qwen4ExpTinyFixture.rawCheckpoint()), model)
     }
 
-    /// Expects the preparation of `checkpoint` for ``tinyModel()`` to throw the
+    /// Expects the preparation of `checkpoint` for ``Qwen4ExpTinyFixture/model()`` to throw the
     /// ``Qwen4ExpCheckpointError`` that `isExpected` accepts.
     private static func expectPrepareThrows(
         _ checkpoint: ModelCheckpoint, _ isExpected: (Qwen4ExpCheckpointError) -> Bool
     ) throws {
-        try expectPrepareThrows(checkpoint, model: tinyModel(), isExpected)
+        try expectPrepareThrows(checkpoint, model: Qwen4ExpTinyFixture.model(), isExpected)
     }
 
     /// Expects the preparation of the tiny checkpoint for `model` to throw the
@@ -112,7 +107,7 @@ struct Qwen4ExpSanitizeTests {
 
     @Test("every prepared tensor has a parameter of the model")
     func everyTensorHasAParameter() async throws {
-        let model = try await Qwen4ExpTinyFixture.loadModel()
+        let model = try await Qwen4ExpTinyFixture.loadModel(embeddingStorage: .resident)
         let parameters = Set(model.parameters().flattened().map(\.0))
 
         let keys = Set(try Self.prepared().checkpoint.weights.keys)
@@ -156,7 +151,7 @@ struct Qwen4ExpSanitizeTests {
 
     /// A model of the tiny checkpoint whose config states `split_ngram_parts` as `parts`.
     private static func model(ngramShardCount parts: Int) throws -> Qwen4ExpModel {
-        var configuration = try tinyModel().configuration
+        var configuration = try Qwen4ExpTinyFixture.model().configuration
         configuration.textConfiguration.ngramShardCount = parts
         return Qwen4ExpModel(configuration)
     }
@@ -222,7 +217,7 @@ struct Qwen4ExpSanitizeTests {
     func dropsAUnitNGramWeightScale() throws {
         let (raw, _) = try Self.checkpointWithNGramWeightScale(1)
 
-        let prepared = try Self.tinyModel().prepareCheckpoint(raw)
+        let prepared = try Qwen4ExpTinyFixture.model().prepareCheckpoint(raw)
 
         #expect(!prepared.weights.keys.contains { $0.hasSuffix(".weight_scale") })
         #expect(prepared.weights["\(Self.ngramTables).0.weight"] != nil)
@@ -335,7 +330,7 @@ struct Qwen4ExpSanitizeTests {
 
     @Test("a converted checkpoint without shards keeps its norms as stored")
     func keepsTheNormsOfAConvertedCheckpoint() throws {
-        let model = try Self.tinyModel()
+        let model = try Qwen4ExpTinyFixture.model()
         let key = "\(Self.hyperConnection).hc_norm.weight"
         let norm = MLXArray.ones([4])
 
@@ -346,7 +341,7 @@ struct Qwen4ExpSanitizeTests {
 
     @Test("two stored names of one model tensor throw on the sanitize path, as on prepare")
     func sanitizeRejectsTwoNamesOfOneTensor() throws {
-        let model = try Self.tinyModel()
+        let model = try Qwen4ExpTinyFixture.model()
         let path = "layers.0.attn_hyper_connection.hc_norm.weight"
         let norm = MLXArray.zeros([4])
 
@@ -360,7 +355,7 @@ struct Qwen4ExpSanitizeTests {
 
     @Test("an HF checkpoint under model.language_model folds its norms")
     func foldsTheNormsOfAnHFCheckpoint() throws {
-        let model = try Self.tinyModel()
+        let model = try Qwen4ExpTinyFixture.model()
         let key = "\(Self.hyperConnection).hc_norm.weight"
         let norm = MLXArray.zeros([4])
 
@@ -383,7 +378,7 @@ struct Qwen4ExpSanitizeTests {
 
     @Test("an HF expert gate_up_proj splits into the gate and up projections")
     func splitsTheExpertGateUpProjection() throws {
-        let model = try Self.tinyModel()
+        let model = try Qwen4ExpTinyFixture.model()
         let gateUp = MLXArray(0 ..< 24, [2, 4, 3]).asType(.float32)
         let prefix = "model.layers.0.mlp"
 
@@ -408,7 +403,7 @@ struct Qwen4ExpSanitizeTests {
         "a quantized HF expert splits its weight, scales and biases into the switch MLP",
         arguments: ["", ".scales", ".biases"])
     func splitsTheQuantizedExperts(part: String) throws {
-        let model = try Self.tinyModel()
+        let model = try Qwen4ExpTinyFixture.model()
         let gateUp = MLXArray(0 ..< 24, [2, 4, 3]).asType(.float32)
         let down = MLXArray(0 ..< 12, [2, 3, 2]).asType(.float32)
         let prefix = "model.language_model.layers.0.mlp"
@@ -442,23 +437,9 @@ struct Qwen4ExpSanitizeTests {
     /// loader gives each half an array of its own.
     @Test("a checkpoint with fused HF experts loads into contiguous weights")
     func loadsTheFusedExpertsIntoContiguousWeights() async throws {
-        var weights = try Qwen4ExpTinyFixture.rawCheckpoint().weights
-        for key in weights.keys where key.contains(".switch_mlp.gate_proj.") {
-            let up = key.replacingOccurrences(of: ".gate_proj.", with: ".up_proj.")
-            let fused = key.replacingOccurrences(
-                of: ".switch_mlp.gate_proj.", with: ".experts.gate_up_proj."
-            ).replacingOccurrences(of: ".weight", with: "")
-            let halves = [weights.removeValue(forKey: key), weights.removeValue(forKey: up)]
-            weights[fused] = concatenated(halves.compactMap { $0 }, axis: 1)
+        let model = try await Qwen4ExpTinyFixture.withCheckpoint(.fusedExperts) {
+            try await Qwen4ExpTinyFixture.loadModel(from: $0)
         }
-        try #require(weights.keys.contains { $0.hasSuffix(".experts.gate_up_proj") })
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        try save(arrays: weights, url: directory.appendingPathComponent("model.safetensors"))
-
-        let model = try await Qwen4ExpTinyFixture.loadModel(weights: directory)
 
         let expected = try await Qwen4ExpTinyFixture.loadModel()
         for (layer, expectedLayer) in zip(model.model.layers, expected.model.layers) {

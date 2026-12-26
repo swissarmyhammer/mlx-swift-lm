@@ -27,6 +27,9 @@ enum Qwen4ExpTinyFixture {
     /// The extension of a weight file.
     private static let weightsExtension = "safetensors"
 
+    /// The name of the configuration file of a checkpoint.
+    private static let configName = "config.json"
+
     /// The first token of the second chunk of the reference's chunked run
     /// (`tools/qwen4exp_model_goldens.py`).
     private static let secondChunkStart = 7
@@ -48,9 +51,9 @@ enum Qwen4ExpTinyFixture {
         try #require(Bundle.module.url(forResource: checkpointName, withExtension: nil))
     }
 
-    /// The bytes of the `config.json` of the tiny checkpoint.
-    private static func configData() throws -> Data {
-        try Data(contentsOf: directory().appendingPathComponent("config.json"))
+    /// The bytes of the `config.json` of the checkpoint in `directory`, or of the tiny one.
+    private static func configData(in directory: URL? = nil) throws -> Data {
+        try Data(contentsOf: (directory ?? Self.directory()).appendingPathComponent(configName))
     }
 
     /// The base configuration, with its per-layer quantization, in the bytes of a `config.json`.
@@ -73,21 +76,24 @@ enum Qwen4ExpTinyFixture {
     /// inference mode, so that the decode kernels and the compiled decode schedule run.
     ///
     /// - Parameters:
-    ///   - weights: The directory of the weight files; that of the checkpoint by default.
+    ///   - directory: The checkpoint, or `nil` for the tiny one of the resources.
+    ///   - embeddingStorage: Where the n-gram tables live: read from the mapped checkpoint by
+    ///     default, or `.resident` in memory.
     ///   - adjust: Changes the text configuration before the model is made, for a size
     ///     that no weight depends on, such as the indexer budget; nothing by default.
     static func loadModel(
-        weights: URL? = nil,
+        from directory: URL? = nil,
+        embeddingStorage: EmbeddingStoragePolicy = .automatic,
         adjusting adjust: (inout Qwen4ExpTextConfiguration) -> Void = { _ in }
     ) async throws -> Qwen4ExpModel {
-        let data = try configData()
+        let data = try configData(in: directory)
         let base = try baseConfiguration(from: data)
         var configuration = try configuration(from: data)
         adjust(&configuration.textConfiguration)
         let model = Qwen4ExpModel(configuration)
         try await loadWeights(
-            modelDirectory: try weights ?? directory(), model: model,
-            perLayerQuantization: base.perLayerQuantization)
+            modelDirectory: try directory ?? Self.directory(), model: model,
+            perLayerQuantization: base.perLayerQuantization, embeddingStorage: embeddingStorage)
         model.train(false)
         return model
     }
@@ -155,6 +161,133 @@ enum Qwen4ExpTinyFixture {
         return ModelCheckpoint(
             weights: weights,
             perLayerQuantization: try baseConfiguration(from: configData()).perLayerQuantization)
+    }
+
+    /// The layouts of the other real checkpoints.
+    enum Layout: CaseIterable {
+        /// `mlx-community/Qwen4-35B-A3B-affine8-mtp`: the HF names, the n-gram tables as
+        /// `shard_K`, the stacked experts quantized in place, every quantized tensor at the one
+        /// setting of the config, 8 bits, and bfloat16 scales and biases.
+        case affine8
+
+        /// The stacked experts under their HF names, the gate and up projections fused.
+        case fusedExperts
+
+        /// `mlx-community/Qwen4-35B-A3B-4bit`: the tensors as the model names them, with one
+        /// n-gram table per head.
+        case perHeadTables
+
+        /// The bits of the n-gram tables.
+        var tableBits: Int { self == .affine8 ? 8 : 4 }
+    }
+
+    /// Calls `body` with a directory that holds the tiny checkpoint in `layout`, and removes it.
+    static func withCheckpoint<R>(_ layout: Layout, _ body: (URL) async throws -> R) async throws
+        -> R
+    {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(component: "qwen4-\(layout)-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try writeCheckpoint(layout, to: directory)
+        return try await body(directory)
+    }
+
+    /// Writes the tiny checkpoint to `directory` in `layout`.
+    private static func writeCheckpoint(_ layout: Layout, to directory: URL) throws {
+        let weights: [String: MLXArray]
+        var config = try #require(
+            try JSONSerialization.jsonObject(with: configData()) as? [String: Any])
+        config["model_type"] = Qwen4ExpModel.qwen4MoEModelType
+        config["quantization_config"] = nil
+        switch layout {
+        case .affine8:
+            let settings = BaseConfiguration.Quantization(groupSize: 32, bits: 8)
+            weights = try affine8Weights(settings)
+            config["quantization"] = json(of: settings)
+        case .fusedExperts:
+            weights = try fusingExperts(of: rawCheckpoint().weights)
+        case .perHeadTables:
+            let prepared = try model().prepareCheckpoint(rawCheckpoint())
+            weights = prepared.weights
+            let plan = try #require(prepared.perLayerQuantization)
+            var quantization = json(of: try #require(plan.quantization))
+            for (layer, option) in plan.perLayerQuantization {
+                guard case .quantize(let settings) = option else { continue }
+                quantization[layer] = json(of: settings)
+            }
+            config["quantization"] = quantization
+        }
+        try save(
+            arrays: weights, url: directory.appendingPathComponent("model.\(weightsExtension)"))
+        try JSONSerialization.data(withJSONObject: config)
+            .write(to: directory.appendingPathComponent(configName))
+    }
+
+    /// `settings` as a `config.json` states them.
+    private static func json(of settings: BaseConfiguration.Quantization) -> [String: Any] {
+        ["group_size": settings.groupSize, "bits": settings.bits, "mode": "affine"]
+    }
+
+    /// A model of random weight with the configuration of the tiny checkpoint.
+    static func model() throws -> Qwen4ExpModel {
+        try Qwen4ExpModel(configuration())
+    }
+
+    /// The tensors of the tiny checkpoint in ``Layout/affine8``, quantized at `settings`.
+    private static func affine8Weights(_ settings: BaseConfiguration.Quantization) throws
+        -> [String: MLXArray]
+    {
+        let raw = try rawCheckpoint()
+        var weights = raw.weights
+        for name in raw.weights.keys where name.hasSuffix(".scales") {
+            let layer = String(name.dropLast(".scales".count))
+            let stored = try #require(raw.perLayerQuantization?.quantization(layer: layer))
+            let table = dequantized(
+                try #require(weights["\(layer).weight"]),
+                scales: try #require(weights[name]), biases: weights["\(layer).biases"],
+                groupSize: stored.groupSize, bits: stored.bits)
+            let packed = quantized(table, groupSize: settings.groupSize, bits: settings.bits)
+            weights["\(layer).weight"] = packed.wq
+            weights[name] = packed.scales.asType(.bfloat16)
+            weights["\(layer).biases"] = packed.biases?.asType(.bfloat16)
+        }
+        return try Dictionary(
+            uniqueKeysWithValues: fusingExperts(of: weights).map { (hfName($0), $1) })
+    }
+
+    /// `weights` with the gate and up projections of the experts fused under the HF name,
+    /// `experts.gate_up_proj`, which holds the packed weight itself.
+    private static func fusingExperts(of weights: [String: MLXArray]) throws
+        -> [String: MLXArray]
+    {
+        var fused = weights
+        for (name, gateRows) in weights where name.contains(".switch_mlp.gate_proj.") {
+            let upName = name.replacingOccurrences(of: ".gate_proj.", with: ".up_proj.")
+            let upRows = try #require(weights[upName])
+            fused[name] = nil
+            fused[upName] = nil
+            fused[
+                hfExpertName(name).replacingOccurrences(of: ".gate_proj", with: ".gate_up_proj")] =
+                concatenated([gateRows, upRows], axis: 1)
+        }
+        return fused
+    }
+
+    /// The HF name of a stacked expert tensor: `experts`, with the packed weight under the bare
+    /// name of its projection. Any other name stays.
+    private static func hfExpertName(_ name: String) -> String {
+        guard name.contains(".switch_mlp.") else { return name }
+        let expert = name.replacingOccurrences(of: ".switch_mlp.", with: ".experts.")
+        return expert.hasSuffix(".weight") ? String(expert.dropLast(".weight".count)) : expert
+    }
+
+    /// The HF name of a tensor of the tiny checkpoint.
+    private static func hfName(_ name: String) -> String {
+        hfExpertName(name)
+            .replacingOccurrences(of: "language_model.model.", with: "model.language_model.")
+            .replacingOccurrences(of: "language_model.lm_head", with: "lm_head")
+            .replacingOccurrences(of: ".ngram_embedding.shards.", with: ".ngram_embedding.shard_")
     }
 
     /// The goldens of the reference, by name: `ids`, `logits`, `hyperStreams`,
