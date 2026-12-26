@@ -1,14 +1,15 @@
 // Copyright © 2026 Apple Inc.
 //
 // Real-checkpoint tests of Inkling 2 Mini (`inkling2_loop`, upstream PR
-// ml-explore/mlx-swift-lm#821): greedy coherence, prefill and decode
+// ml-explore/mlx-swift-lm#821) and of Neutrino-2, Fermion Research's packed
+// version of it, from its original file: greedy coherence, prefill and decode
 // throughput at a short and a 4k-token context, prompt cache reuse across the
 // turns of a `ChatSession`, a tool call through the `.inkling` format, and the
 // peak memory of each.
 //
-// Each test downloads the pinned checkpoint through the Hugging Face
+// Each test downloads its pinned checkpoint through the Hugging Face
 // downloader (or reuses the cached copy), thus none of them skips. The
-// checkpoint is 16.1 GiB.
+// checkpoints are 16.1 GiB and 4.5 GiB.
 //
 // `swift test` is BLIND to this file. No SwiftPM target holds
 // `IntegrationTesting/`. Build for Release, or the numbers measure the debug
@@ -36,10 +37,18 @@ let inkling2Mini4BitRevision = "9856dc53edead71405f8348930937c3638ff21a2"
 let inkling2Mini4Bit = ModelConfiguration(
     id: "mlx-community/Inkling-2-Mini-4bit", revision: inkling2Mini4BitRevision)
 
+/// The packed checkpoint of Neutrino-2 as Fermion Research publishes it, at the revision of
+/// 2026-12-26. Its terms allow personal, non-commercial use; nothing of it is in this repository.
+let neutrino2 = ModelConfiguration(
+    id: "FermionResearch/Neutrino-2", revision: "527bb71910ee08d4332bbc1e531f2793fe6a7c8c")
+
 /// A checkpoint, loaded at most once per test process, on the first
 /// ``container()`` call. The tool-loop suites share ``shared``, the 4bit checkpoint.
-actor Inkling2MiniCheckpoint {
+actor Inkling2MiniCheckpoint: CustomTestStringConvertible {
     static let shared = Inkling2MiniCheckpoint(configuration: inkling2Mini4Bit)
+    static let neutrino = Inkling2MiniCheckpoint(configuration: neutrino2)
+
+    nonisolated var testDescription: String { configuration.name }
 
     /// The checkpoint this instance loads.
     private let configuration: ModelConfiguration
@@ -79,6 +88,9 @@ private var peakGiB: Double { Double(Memory.peakMemory) / bytesPerGiB }
 @Suite(.serialized, .timeLimit(.minutes(60)))
 struct Inkling2CheckpointIntegrationTests {
 
+    /// The checkpoints every test runs with.
+    private static let checkpoints: [Inkling2MiniCheckpoint] = [.shared, .neutrino]
+
     /// The thinking effort of the turns that measure text. Low effort keeps
     /// the answers short enough to read in the log.
     private static let lowEffort: [String: any Sendable] = ["reasoning_effort": "low"]
@@ -94,9 +106,10 @@ struct Inkling2CheckpointIntegrationTests {
             + "\n\nWhich function multiplies by 18 and adds 3? Explain briefly."
     }()
 
-    @Test
-    func greedyCodingAnswerIsCoherent() async throws {
-        let container = try await Inkling2MiniCheckpoint.shared.container()
+    @Test(arguments: checkpoints)
+    func greedyCodingAnswerIsCoherent(_ checkpoint: Inkling2MiniCheckpoint) async throws {
+        let container = try await checkpoint.container()
+        let name = checkpoint.testDescription
         Memory.peakMemory = 0
         let session = ChatSession(
             container, generateParameters: GenerateParameters(maxTokens: 768, temperature: 0),
@@ -107,28 +120,30 @@ struct Inkling2CheckpointIntegrationTests {
                 to: "Write a Python function `is_prime(n)` that returns whether n is prime. "
                     + "Reply with only the code."))
 
-        Inkling2ResultLog.report("INKLING2", "coding reasoning: \(turn.reasoning)")
-        Inkling2ResultLog.report("INKLING2", "coding answer: \(turn.text)")
+        Inkling2ResultLog.report("INKLING2", "\(name) coding reasoning: \(turn.reasoning)")
+        Inkling2ResultLog.report("INKLING2", "\(name) coding answer: \(turn.text)")
         Inkling2ResultLog.report(
-            "INKLING2", "coding turn: \(turn.summary), peak \(String(format: "%.2f", peakGiB)) GiB")
+            "INKLING2",
+            "\(name) coding turn: \(turn.summary), peak \(String(format: "%.2f", peakGiB)) GiB")
         #expect(turn.text.contains("def is_prime"), "answer: \(turn.text)")
         #expect(turn.text.contains("return"), "answer: \(turn.text)")
     }
 
     /// Prefill and decode throughput at a short prompt and at a prompt of
     /// about 4k tokens, each the median of three greedy runs after a warm-up.
-    @Test
-    func throughputAtShortAndLongContext() async throws {
-        let container = try await Inkling2MiniCheckpoint.shared.container()
+    @Test(arguments: checkpoints)
+    func throughputAtShortAndLongContext(_ checkpoint: Inkling2MiniCheckpoint) async throws {
+        let container = try await checkpoint.container()
+        let name = checkpoint.testDescription
         Memory.peakMemory = 0
         let short = try await Benchmark.llmGeneration(
             container: container,
             prompt: "Write a long, detailed story about a lighthouse keeper and a storm.",
             maxTokens: 256, runs: 3)
-        short.logSummary(label: "Inkling-2-Mini-4bit short context")
+        short.logSummary(label: "\(name) short context")
         Inkling2ResultLog.report(
             "INKLING2",
-            "short: prompt \(short.promptTokenCount) tok, "
+            "\(name) short: prompt \(short.promptTokenCount) tok, "
                 + "prefill \(String(format: "%.1f", short.prefillTokensPerSecond)) tok/s, "
                 + "decode \(short.generationTokenCount) tok "
                 + "\(String(format: "%.1f", short.decodeTokensPerSecond)) tok/s, "
@@ -137,10 +152,10 @@ struct Inkling2CheckpointIntegrationTests {
         Memory.peakMemory = 0
         let long = try await Benchmark.llmGeneration(
             container: container, prompt: Self.longPrompt, maxTokens: 128, runs: 3)
-        long.logSummary(label: "Inkling-2-Mini-4bit 4k context")
+        long.logSummary(label: "\(name) 4k context")
         Inkling2ResultLog.report(
             "INKLING2",
-            "long: prompt \(long.promptTokenCount) tok, "
+            "\(name) long: prompt \(long.promptTokenCount) tok, "
                 + "prefill \(String(format: "%.1f", long.prefillTokensPerSecond)) tok/s, "
                 + "decode \(long.generationTokenCount) tok "
                 + "\(String(format: "%.1f", long.decodeTokensPerSecond)) tok/s, "
@@ -161,10 +176,13 @@ struct Inkling2CheckpointIntegrationTests {
     /// Each follow-up turn of a `ChatSession` serves part of its prompt from
     /// the cache of the turns before it, at the default thinking effort and
     /// with thinking off.
-    @Test(arguments: ["default", "none"])
-    func chatSessionReusesThePromptCache(_ effort: String) async throws {
-        let container = try await Inkling2MiniCheckpoint.shared.container()
+    @Test(arguments: checkpoints, ["default", "none"])
+    func chatSessionReusesThePromptCache(
+        _ checkpoint: Inkling2MiniCheckpoint, _ effort: String
+    ) async throws {
+        let container = try await checkpoint.container()
         Memory.peakMemory = 0
+        let name = checkpoint.testDescription
         let context: [String: any Sendable]? =
             effort == "default" ? nil : ["reasoning_effort": effort]
         let session = ChatSession(
@@ -182,11 +200,12 @@ struct Inkling2CheckpointIntegrationTests {
         for question in questions {
             let turn = try await CollectedGeneration.collect(session.streamDetails(to: question))
             Inkling2ResultLog.report(
-                "INKLING2", "chat[\(effort)] turn \(turns.count): \(turn.summary) -> \(turn.text)")
+                "INKLING2",
+                "\(name) chat[\(effort)] turn \(turns.count): \(turn.summary) -> \(turn.text)")
             turns.append(turn)
         }
         Inkling2ResultLog.report(
-            "INKLING2", "chat[\(effort)] peak \(String(format: "%.2f", peakGiB)) GiB")
+            "INKLING2", "\(name) chat[\(effort)] peak \(String(format: "%.2f", peakGiB)) GiB")
 
         for (index, turn) in turns.enumerated().dropFirst() {
             let cached = turn.info?.cachedPromptTokenCount ?? 0
@@ -199,10 +218,11 @@ struct Inkling2CheckpointIntegrationTests {
 
     /// The model calls a declared tool, and the `.inkling` format parses the
     /// call into a `ToolCall` with its arguments.
-    @Test
-    func toolCallParsesThroughTheInklingFormat() async throws {
-        let container = try await Inkling2MiniCheckpoint.shared.container()
+    @Test(arguments: checkpoints)
+    func toolCallParsesThroughTheInklingFormat(_ checkpoint: Inkling2MiniCheckpoint) async throws {
+        let container = try await checkpoint.container()
         #expect(await container.configuration.toolCallFormat == .inkling)
+        let name = checkpoint.testDescription
         Memory.peakMemory = 0
         let weatherTool: ToolSpec = [
             "type": "function",
@@ -228,8 +248,10 @@ struct Inkling2CheckpointIntegrationTests {
             session.streamDetails(to: "What is the weather in Paris right now?"))
 
         Inkling2ResultLog.report(
-            "INKLING2", "tool turn: \(turn.summary), calls \(turn.toolCalls), text \(turn.text)")
-        Inkling2ResultLog.report("INKLING2", "tool peak \(String(format: "%.2f", peakGiB)) GiB")
+            "INKLING2",
+            "\(name) tool turn: \(turn.summary), calls \(turn.toolCalls), text \(turn.text)")
+        Inkling2ResultLog.report(
+            "INKLING2", "\(name) tool peak \(String(format: "%.2f", peakGiB)) GiB")
         let call = try #require(turn.toolCalls.first, "no tool call; text: \(turn.text)")
         #expect(call.function.name == "get_weather")
         guard case .string(let location) = call.function.arguments["location"] else {
@@ -237,5 +259,33 @@ struct Inkling2CheckpointIntegrationTests {
             return
         }
         #expect(location.lowercased().contains("paris"), "location \(location)")
+    }
+
+    /// The packed weights stay pages of their file, which the system can take back and which count
+    /// as memory of no process, and the memory a load holds is the memory its manifest states.
+    @Test
+    func packedWeightsStayInTheirFile() async throws {
+        let before = Int(ProcessFootprint.current)
+        let context = try await VLMModelFactory.shared.load(
+            from: #hubDownloader(), using: #huggingFaceTokenizerLoader(), configuration: neutrino2)
+        guard case .directory(let directory) = context.configuration.id else {
+            Issue.record("the loaded configuration names no directory")
+            return
+        }
+        let stated = try await CheckpointManifest(modelDirectory: directory).memory()
+        #expect(stated.backed == 0)
+        #expect(stated.unpacked > 0)
+
+        let parameters = GenerateParameters(maxTokens: 16, temperature: 0)
+        for await _ in try generateTokens(
+            input: LMInput(tokens: MLXArray(Int32(1000) ..< 1032)), parameters: parameters,
+            context: context)
+        {}
+        let grown = Int(ProcessFootprint.current) - before
+        let measured = try context.model.memory().held
+        Inkling2ResultLog.report("INKLING2", "\(neutrino2.name) footprint grew \(grown) bytes")
+        #expect(measured <= stated.held)
+        #expect(Double(measured) > 0.95 * Double(stated.held))
+        #expect(grown < stated.held / 3)
     }
 }
