@@ -162,14 +162,16 @@ enum Inkling2CodedCheckpoint {
     ) {
         let small: ClosedRange<Float> = -0.05 ... 0.05
         let norm: ClosedRange<Float> = 0.5 ... 1.5
-        func value(_ name: String, _ shape: [Int], _ range: ClosedRange<Float>) {
-            values("side.layers.\(layer).\(name)", shape, range, .float32)
+        func value(
+            _ name: String, _ shape: [Int], _ range: ClosedRange<Float>, _ dtype: DType = .float32
+        ) {
+            values("side.layers.\(layer).\(name)", shape, range, dtype)
         }
         let sliding = layer != 2
         let kvDims = heads.keys * heads.width
         if layer > 0 { value("attention_input.query", sliding ? [width] : [3, width], small) }
         value("mlp_input.query", [width], small)
-        value("mlp.gate.weight", [experts, width], small)
+        value("mlp.gate.weight", [experts, width], small, .float16)
         value("post_attention_layernorm.weight", [width], norm)
         value("post_attention_convolution.conv1d.weight", [width, 1, 4], small)
         value("post_mlp_convolution.conv1d.weight", [width, 1, 4], small)
@@ -193,9 +195,9 @@ enum Inkling2CodedCheckpoint {
         }
         if core.contains(layer) {
             for gate in ["q", "k", "v", "mlp"].map({ "\($0)_message_gate" }) {
-                value("\(gate).down_proj.weight", [8, 2 * width], small)
-                value("\(gate).forget_gate_proj.weight", [width, 8], small)
-                value("\(gate).message_gate_proj.weight", [width, 8], small)
+                value("\(gate).down_proj.weight", [8, 2 * width], small, .float16)
+                value("\(gate).forget_gate_proj.weight", [width, 8], small, .float16)
+                value("\(gate).message_gate_proj.weight", [width, 8], small, .float16)
             }
         }
     }

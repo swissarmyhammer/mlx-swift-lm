@@ -122,6 +122,9 @@ public enum VLMTypeRegistry {
         "minimax_m3": create(MiniMaxM3TextConfiguration.self, MiniMaxM3Model.init),
         "inkling2": create(Inkling2Configuration.self, Inkling2.init),
         "inkling2_loop": create(Inkling2Configuration.self, Inkling2.init),
+        // The type in the config.json of Neutrino-2. Its weights file holds the rest of the
+        // configuration, which is Inkling 2's.
+        "neutrino2": create(Inkling2Configuration.self, Inkling2.init),
         "granite_docling": create(GraniteDoclingConfiguration.self, GraniteDocling.init),
     ])
 }

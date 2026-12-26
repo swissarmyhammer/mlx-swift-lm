@@ -589,6 +589,11 @@ extension Inkling2: CheckpointPlanProviding {
         var plan = CheckpointPlan.tokenEmbeddings(tied: false)
         plan.components = components
         if configuration.visionConfiguration != nil { plan.onDemandComponents = [.vision] }
+        if configuration.modelType == Inkling2CodedLayout.modelType {
+            plan.widens = Inkling2CodedLayout.widens
+            plan.unpackedBytes = Inkling2TrellisExperts.unpackedBytes(
+                configuration.textConfiguration)
+        }
         return plan
     }
 }

@@ -37,6 +37,14 @@ public struct CheckpointPlan: Sendable {
     /// Whether the model drops a tensor after it is read, by its name as stored.
     public var drops: @Sendable (String) -> Bool = { _ in false }
 
+    /// Whether the model keeps a tensor that is stored in half precision in float32, by its name as
+    /// stored.
+    public var widens: @Sendable (String) -> Bool = { _ in false }
+
+    /// The bytes of the buffers into which the model decodes packed weights for a step of a
+    /// prefill, or 0 when it decodes none.
+    public var unpackedBytes = 0
+
     /// The files the model names in place of the selection of the caller. See
     /// ``IndexedWeightKeyPrefixesProviding`` and ``ExclusiveWeightFilesProviding``.
     public var requiredFiles: WeightFileSelection?

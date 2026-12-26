@@ -311,7 +311,9 @@ struct Inkling2MessageGenerator: MessageGenerator {
 /// Builds the processor from `config.json`, as Inkling 2 checkpoints ship no processor
 /// configuration.
 public struct Inkling2ProcessorLoadingResolver: VLMProcessorLoadingResolver {
-    public static let modelTypes: Set<String> = ["inkling2", "inkling2_loop"]
+    public static let modelTypes: Set<String> = [
+        "inkling2", "inkling2_loop", Inkling2CodedLayout.modelType,
+    ]
 
     public init() {}
 

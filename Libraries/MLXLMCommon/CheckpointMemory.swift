@@ -58,7 +58,7 @@ public struct CheckpointMemory: Sendable, Equatable {
     public struct Tensor: Sendable, Equatable {
         /// The name of the tensor as stored.
         public let name: String
-        /// The bytes of the tensor.
+        /// The bytes of the tensor after the load.
         public let byteCount: Int
         /// Where they are after the load.
         public let residence: Residence
@@ -67,7 +67,16 @@ public struct CheckpointMemory: Sendable, Equatable {
     /// The tensors, ordered by name.
     public let tensors: [Tensor]
 
+    /// The bytes of the buffers into which the model decodes a part of its packed weights for one
+    /// step of a prefill: ``CheckpointPlan/unpackedBytes``. They come on top of ``held`` while a
+    /// step runs.
+    public let unpacked: Int
+
     /// The bytes the model holds in memory.
+    ///
+    /// Packed weights that a model computes on over the mapped file count as held too. The system
+    /// can take back their pages, but every pass reads all of them, so a Mac without room for
+    /// them would read the file again for every token.
     public var held: Int { bytes(.held) }
 
     /// The bytes the model reads from the files.
@@ -189,7 +198,10 @@ public struct CheckpointManifest: Sendable {
         }
         return CheckpointMemory(
             tensors: sizes.sorted { $0.key < $1.key }.map {
-                .init(name: $0.key, byteCount: $0.value, residence: residence(of: $0.key))
-            })
+                .init(
+                    name: $0.key, byteCount: plan.widens($0.key) ? 2 * $0.value : $0.value,
+                    residence: residence(of: $0.key))
+            },
+            unpacked: plan.unpackedBytes)
     }
 }

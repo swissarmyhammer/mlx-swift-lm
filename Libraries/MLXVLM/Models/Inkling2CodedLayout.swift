@@ -24,6 +24,9 @@ struct Inkling2CodedLayout {
         }
     }
 
+    /// The `model_type` of the checkpoints.
+    static let modelType = "neutrino2"
+
     /// Whether `weights` have this layout.
     static func isLayout(of weights: [String: MLXArray]) -> Bool {
         weights["head.inv_perm"] != nil && weights[layerPrefix(0) + "moe.meta"] != nil
@@ -65,8 +68,10 @@ struct Inkling2CodedLayout {
             let path = Self.path(ofPlain: name)
             // The taps of a channel lie along the last axis there, along the middle one here.
             let tensor = path.contains(".conv1d.") ? tensor.swappedAxes(-1, -2) : tensor
-            weights[path] = tensor.asType(
-                Self.fullPrecision.contains(where: path.hasSuffix) ? .float32 : dtype)
+            let type = Self.fullPrecision.contains(where: path.hasSuffix) ? .float32 : dtype
+            // The product copies a tensor that has the type already, so that no plain weight
+            // holds the pages of the file.
+            weights[path] = tensor.dtype == type ? tensor * 1 : tensor.asType(type)
         }
         for (path, module) in modules {
             for (name, tensor) in module.parameters().flattened() {
@@ -100,6 +105,13 @@ struct Inkling2CodedLayout {
     private static let fullPrecision = [
         ".query", "mlp.gate.weight", "forget_gate_proj.weight", "message_gate_proj.weight",
     ]
+
+    /// Whether the plain tensor `name` of the file is wider in the model.
+    static func widens(_ name: String) -> Bool {
+        // The queries have full precision in the file too.
+        name.hasPrefix(plainPrefix) && !name.hasSuffix(".query")
+            && fullPrecision.contains(where: name.hasSuffix)
+    }
 
     private static func path(ofPlain name: String) -> String {
         renamed.reduce(model + name.dropFirst(plainPrefix.count)) {

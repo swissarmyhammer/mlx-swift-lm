@@ -63,20 +63,21 @@ struct CheckpointMemoryTests {
         let loaded = tensors.reduce(0) { $0 + $1.nbytes }
         let tables = model.namedModules().map(\.1).filter { $0 is FileBackedQuantizedEmbedding }
             .reduce(0) { $0 + $1.parameters().flattened().reduce(0) { $0 + $1.1.nbytes } }
+        let memory = try model.memory()
         if castsTensors {
-            #expect(loaded - tables < estimate.held)
-            #expect(Double(loaded - tables) > 0.9 * Double(estimate.held))
+            // The buffers, because modules can share a tensor.
+            #expect(memory.held < estimate.held)
+            #expect(Double(memory.held) > 0.9 * Double(estimate.held))
         } else {
             #expect(loaded - tables == estimate.held)
+            #expect(memory.held >= loaded - tables)
         }
 
         // The buffers that hold them. Each can end on a page of its own, and a mapped region has
         // a page to spare.
-        let memory = try model.memory()
         func roundingBytes(_ residence: CheckpointMemory.Residence, pages: Int) -> Int {
             estimate.tensors.count { $0.residence == residence } * pages * Int(getpagesize())
         }
-        #expect(memory.held >= loaded - tables)
         #expect(memory.held <= estimate.held + roundingBytes(.held, pages: 1))
         #expect(memory.backed >= estimate.backed)
         #expect(memory.backed <= estimate.backed + roundingBytes(.backed, pages: 2))
@@ -104,6 +105,26 @@ struct CheckpointMemoryTests {
         try save(arrays: weights, url: directory.appending(component: "model.safetensors"))
         try Data(json.utf8).write(to: directory.appending(component: "config.json"))
         return try await body(directory)
+    }
+
+    // MARK: - Packed weights
+
+    @Test("the estimate of a weights file that describes its model is what its load holds")
+    func selfDescribingWeights() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(component: "checkpoint-memory-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try Data(#"{"model_type": "neutrino2"}"#.utf8)
+            .write(to: directory.appending(component: "config.json"))
+        try SelfDescribingWeights.write(
+            Inkling2CodedCheckpoint.tensors(seed: 6),
+            configuration: Inkling2CodedCheckpoint.configuration,
+            to: directory.appending(component: "tiny-mac.weights"))
+
+        let estimate = try await expectEstimateMatchesLoad(of: directory, castsTensors: true)
+        #expect(estimate.backed == 0)
+        #expect(estimate.unpacked == 8 * 2 * (1152 * 2304 + 576 * 2304))
     }
 
     // MARK: - Mapped row tables

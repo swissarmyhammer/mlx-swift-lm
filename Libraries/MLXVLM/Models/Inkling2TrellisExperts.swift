@@ -86,6 +86,13 @@ final class Inkling2TrellisExperts: Module, Inkling2ExpertBank {
         return (concatenated(outputs), argSort(order))
     }
 
+    /// The bytes of the matrices that are decoded at a time: more than the projections of the
+    /// attention of a layer take.
+    static func unpackedBytes(_ config: Inkling2TextConfiguration) -> Int {
+        let weights = (gateUpRowsPerChannel + 1) * config.intermediateSize * config.hiddenSize
+        return Inkling2CodedPath.unpackedExperts * weights * DType.float16.size
+    }
+
     /// The slots of ``Inkling2CodedPath/unpackedExperts`` experts.
     struct Batch: Equatable {
         /// The slots, a range of the sorted ones.

@@ -12,10 +12,12 @@ import MLXNN
 /// A coded kernel decodes the weights again for every input row. Past some rows it is faster to
 /// decode a matrix one time into a buffer that lives for one product, and to multiply that.
 enum Inkling2CodedPath {
-    /// The most rows that multiply the packed bytes directly.
-    static let maximumDirectRows = 64
+    /// The most rows that multiply the packed bytes directly, where both ways take
+    /// about the same time.
+    static let maximumDirectRows = 48
 
-    /// The experts whose matrices are decoded at a time.
+    /// The experts whose matrices are decoded at a time. With fewer the GPU waits more often, and
+    /// with more the matrices leave its cache before they are multiplied.
     static let unpackedExperts = 8
 
     static func unpacks(rows: Int) -> Bool { rows > maximumDirectRows }

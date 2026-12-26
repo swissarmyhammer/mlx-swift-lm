@@ -36,7 +36,8 @@ struct FilePages {
 
 /// A range of addresses over pages of files. Its last reference unmaps it.
 ///
-/// The mapping is private.
+/// The mapping only reads, and shares the pages with every process that maps the file. A private
+/// mapping, which could write, would count as memory of this process as soon as a GPU reads it.
 /// The arrays that ``array(dtype:)`` returns keep the mapping. Everything else that reads the pages
 /// must hold the mapping for as long as it reads.
 final class FileMapping: @unchecked Sendable {
@@ -82,7 +83,7 @@ final class FileMapping: @unchecked Sendable {
     ) throws {
         let target = UnsafeMutableRawBufferPointer(rebasing: bytes[start ..< start + pages.length])
         let pointer = try Self.mapped(
-            target.baseAddress, pages.length, MAP_PRIVATE | MAP_FIXED, descriptor,
+            target.baseAddress, pages.length, MAP_SHARED | MAP_FIXED, descriptor,
             off_t(pages.offset))
         switch access {
         case .rows: _ = madvise(pointer, pages.length, MADV_RANDOM)
@@ -109,14 +110,14 @@ final class FileMapping: @unchecked Sendable {
         return array
     }
 
-    /// `mmap` for reads and private writes.
+    /// `mmap` for reads.
     private static func mapped(
         _ address: UnsafeMutableRawPointer?, _ length: Int, _ flags: Int32, _ descriptor: Int32,
         _ offset: off_t
     ) throws -> UnsafeMutableRawPointer {
         guard
             let pointer = mmap(
-                address, length, PROT_READ | PROT_WRITE, flags, descriptor, offset),
+                address, length, PROT_READ, flags, descriptor, offset),
             pointer != MAP_FAILED
         else { throw POSIXError.lastError }
         return pointer

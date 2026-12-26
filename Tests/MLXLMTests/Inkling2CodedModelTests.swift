@@ -113,9 +113,11 @@ struct Inkling2CodedModelTests {
                 return logits
             }
         }
+        // The half precision of the activations moves the logits of a random model by up to a
+        // twentieth on either path. A wrong product moves them by their own size.
         for (coded, plain) in zip(try run(coded), try run(plain)) {
             #expect(coded.shape == plain.shape)
-            #expect(codedError(coded, plain.asType(.float32)) < 0.05)
+            #expect(codedError(coded, plain.asType(.float32)) < 0.1)
         }
     }
 
