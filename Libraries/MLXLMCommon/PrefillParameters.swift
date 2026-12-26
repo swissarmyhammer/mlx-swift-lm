@@ -86,6 +86,11 @@ public struct PrefillParameters: Sendable {
     /// The step size used when neither ``stepSize`` nor a model default applies.
     public static let defaultStepSize = 512
 
+    /// The longest step that a model of this package gives as its
+    /// ``LanguageModel/defaultPrefillStepSize``. The memory of a prefill grows with its step, so
+    /// this one bounds that of a model whose own step is not known.
+    public static let longestDefaultStepSize = 4096
+
     /// The effective step-size ceiling: ``stepSize`` if set, else the model's
     /// `defaultStepSize`, clamped to `maximumStepSize` and floored at 1.
     public func resolvedStepSize(

@@ -21,7 +21,7 @@
 //    path), and the RMS error of each path relative to the RMS of a float32 product of the
 //    dequantized weights and the same bfloat16 rows.
 //  - `qwen38Prefill` and `qwen4ExpPrefill`: the prefill of a prompt of 1536 and of 8192
-//    tokens in steps of 2048 (`Qwen35PrefillPolicy.defaultStepSize`), int8 on and off, timed
+//    tokens in steps of 2048 (`Qwen35PrefillPolicy.expertsStepSize`), int8 on and off, timed
 //    in turn, then the logits of the last token with int8 on against off; then the prompt
 //    cache reuse: a prompt of ``reusePrefixTokens`` tokens, then a continuation of each of
 //    ``continuationTokens`` tokens on the warm cache, against a cold prefill of both, with
@@ -272,8 +272,8 @@ struct Int8QuantizedMatmulProfileTests {
     /// of four steps.
     private static let prefillPromptTokens = [1536, 8192]
 
-    /// The prefill step of both models: `Qwen35PrefillPolicy.defaultStepSize`.
-    private static let prefillStepSize = Qwen35PrefillPolicy.defaultStepSize
+    /// The prefill step of both models: `Qwen35PrefillPolicy.expertsStepSize`.
+    private static let prefillStepSize = Qwen35PrefillPolicy.expertsStepSize
 
     /// The untimed prefills of each setting before the samples.
     private static let prefillWarmUps = 1

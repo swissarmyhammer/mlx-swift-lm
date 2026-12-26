@@ -38,6 +38,9 @@ struct CheckpointMemoryTests {
         try await expect(
             estimate, matchesLoadOf: try #require(model), from: directory,
             quantization: base.perLayerQuantization, options: options, castsTensors: castsTensors)
+        if let languageModel = model as? any LanguageModel {
+            #expect(estimate.prefillStepSize == languageModel.defaultPrefillStepSize)
+        }
         return estimate
     }
 

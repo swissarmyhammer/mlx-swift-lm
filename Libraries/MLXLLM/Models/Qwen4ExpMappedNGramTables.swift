@@ -130,6 +130,7 @@ extension Qwen4ExpModel: CheckpointPlanProviding {
         plan.tiedWordEmbeddings = configuration.textConfiguration.tieWordEmbeddings
         plan.mapsRows = Qwen4ExpCheckpoint.isNGramTable
         plan.drops = Qwen4ExpCheckpoint.isCheckedConstant
+        plan.prefillStepSize = Qwen35PrefillPolicy.expertsStepSize
         return plan
     }
 }

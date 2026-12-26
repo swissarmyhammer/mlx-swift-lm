@@ -2270,17 +2270,10 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
     public var vocabularySize: Int { config.vocabSize }
 
     /// The prefill step when the caller sets none:
-    /// `MLXLMCommon.Qwen35PrefillPolicy.defaultStepSize`, the step of the
+    /// `MLXLMCommon.Qwen35PrefillPolicy.stepSize(experts:)`, the step of the
     /// text models too.
-    public var defaultPrefillStepSize: Int { Qwen35PrefillPolicy.defaultStepSize }
-
-    /// The largest prefill step, also when the caller sets a step:
-    /// `MLXLMCommon.Qwen35PrefillPolicy.maximumStepSize(queryHeads:kvHeads:headDimension:)`.
-    public var maximumPrefillStepSize: Int? {
-        let text = config.textConfiguration
-        return Qwen35PrefillPolicy.maximumStepSize(
-            queryHeads: text.attentionHeads, kvHeads: text.kvHeads,
-            headDimension: text.headDim ?? text.hiddenSize / text.attentionHeads)
+    public var defaultPrefillStepSize: Int {
+        Qwen35PrefillPolicy.stepSize(experts: config.textConfiguration.numExperts)
     }
 
     /// The decoder layers of the language model, where LoRA adapters go.
@@ -2813,6 +2806,7 @@ extension Qwen35: CheckpointPlanProviding {
     public static func checkpointPlan(for configuration: Qwen35Configuration) -> CheckpointPlan {
         Qwen35CheckpointPolicy.targetPlan(
             tiedWordEmbeddings: configuration.textConfiguration.tieWordEmbeddings,
+            experts: configuration.textConfiguration.numExperts,
             onDemand: [.vision])
     }
 }

@@ -72,6 +72,10 @@ public struct CheckpointMemory: Sendable, Equatable {
     /// step runs.
     public let unpacked: Int
 
+    /// The tokens the model reads in one step of a prefill, which the memory of a generation
+    /// grows with.
+    public let prefillStepSize: Int
+
     /// The bytes the model holds in memory.
     ///
     /// Packed weights that a model computes on over the mapped file count as held too. The system
@@ -202,6 +206,7 @@ public struct CheckpointManifest: Sendable {
                     name: $0.key, byteCount: plan.widens($0.key) ? 2 * $0.value : $0.value,
                     residence: residence(of: $0.key))
             },
-            unpacked: plan.unpackedBytes)
+            unpacked: plan.unpackedBytes,
+            prefillStepSize: plan.prefillStepSize)
     }
 }

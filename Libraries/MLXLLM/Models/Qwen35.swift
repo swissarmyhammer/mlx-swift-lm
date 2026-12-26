@@ -1311,21 +1311,13 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider,
     }
 
     /// The prefill step when the caller sets none:
-    /// `MLXLMCommon.Qwen35PrefillPolicy.defaultStepSize`.
-    public var defaultPrefillStepSize: Int { Qwen35PrefillPolicy.defaultStepSize }
-
-    /// The largest prefill step, also when the caller sets a step:
-    /// `MLXLMCommon.Qwen35PrefillPolicy.maximumStepSize(queryHeads:kvHeads:headDimension:)`.
-    public var maximumPrefillStepSize: Int? {
-        Qwen35PrefillPolicy.maximumStepSize(
-            queryHeads: configuration.attentionHeads, kvHeads: configuration.kvHeads,
-            headDimension: configuration.headDim
-                ?? configuration.hiddenSize / configuration.attentionHeads)
+    /// `MLXLMCommon.Qwen35PrefillPolicy.stepSize(experts:)`.
+    public var defaultPrefillStepSize: Int {
+        Qwen35PrefillPolicy.stepSize(experts: configuration.numExperts)
     }
 
     /// Prefills the prompt in steps of at most ``defaultPrefillStepSize``
-    /// tokens unless `prefill` sets its own, never above
-    /// ``maximumPrefillStepSize``, and leaves the rest for the iterator.
+    /// tokens unless `prefill` sets its own, and leaves the rest for the iterator.
     ///
     /// - Parameters:
     ///   - input: The prompt.
@@ -1598,9 +1590,6 @@ public class Qwen35Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyE
     /// The prefill step of the text model when the caller sets none.
     public var defaultPrefillStepSize: Int { languageModel.defaultPrefillStepSize }
 
-    /// The largest prefill step of the text model.
-    public var maximumPrefillStepSize: Int? { languageModel.maximumPrefillStepSize }
-
     /// Prefills the prompt through the prepare of the text model, thus in its
     /// prefill step unless `prefill` sets its own.
     ///
@@ -1702,7 +1691,8 @@ extension Qwen35TextModel {
 extension Qwen35TextModel: CheckpointPlanProviding {
     public static func checkpointPlan(for configuration: Qwen35TextConfiguration) -> CheckpointPlan
     {
-        Qwen35CheckpointPolicy.targetPlan(tiedWordEmbeddings: configuration.tieWordEmbeddings)
+        Qwen35CheckpointPolicy.targetPlan(
+            tiedWordEmbeddings: configuration.tieWordEmbeddings, experts: configuration.numExperts)
     }
 }
 

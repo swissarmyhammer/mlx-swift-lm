@@ -227,7 +227,7 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider,
 
     /// Long chunks give each of the 128 experts enough rows to fill its matmul tiles. 4096
     /// prefills 4-7% faster than 2048 on an M5 Ultra for about 1 GiB more peak memory.
-    static let prefillStepSize = 4096
+    static let prefillStepSize = PrefillParameters.longestDefaultStepSize
 
     /// The chunk of a model on packed bytes, which is for Macs with little memory: the arrays of a
     /// chunk grow with its rows, and the decoded experts are shared by enough of them.
@@ -595,10 +595,12 @@ extension Inkling2: CheckpointPlanProviding {
         var plan = CheckpointPlan.tokenEmbeddings(tied: false)
         plan.components = components
         if configuration.visionConfiguration != nil { plan.onDemandComponents = [.vision] }
+        plan.prefillStepSize = prefillStepSize
         if configuration.modelType == Inkling2CodedLayout.modelType {
             plan.widens = Inkling2CodedLayout.widens
             plan.unpackedBytes = Inkling2TrellisExperts.unpackedBytes(
                 configuration.textConfiguration)
+            plan.prefillStepSize = codedPrefillStepSize
         }
         return plan
     }

@@ -52,6 +52,10 @@ public struct CheckpointPlan: Sendable {
     /// The files the model reads beside the selected ones. See ``AdditionalWeightFilesProviding``.
     public var additionalFiles: [String] = []
 
+    /// The tokens the model reads in one step of a prefill:
+    /// ``LanguageModel/defaultPrefillStepSize``.
+    public var prefillStepSize = PrefillParameters.defaultStepSize
+
     /// The plan that holds every tensor.
     public init() {}
 

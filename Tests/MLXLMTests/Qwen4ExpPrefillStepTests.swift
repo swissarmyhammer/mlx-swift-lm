@@ -1,9 +1,9 @@
 // Copyright © 2026 Apple Inc.
 //
-// The prefill step of qwen4_exp (Qwen3.8-Flash-Next): the 2048-token step of Qwen 3.5, its cap at
-// the attention shape of the checkpoint, the forwards of a prompt and of a checkpoint feed, a
-// prefill past the indexer budget at the real attention widths in steps of 2048 against steps of
-// 512, and the peak memory of the indexer's block scores for a step of 2048 rows.
+// The prefill step of qwen4_exp (Qwen3.8-Flash-Next): the 2048-token step of Qwen 3.5, the
+// forwards of a prompt and of a checkpoint feed, a prefill past the indexer budget at the real
+// attention widths in steps of 2048 against steps of 512, and the peak memory of the indexer's
+// block scores for a step of 2048 rows.
 //
 // XCTest, not Swift Testing: the peak-memory check reads the process-wide peak, and XCTest runs
 // its cases one at a time.
@@ -97,18 +97,11 @@ final class Qwen4ExpPrefillStepTests: XCTestCase {
                 low: 0, high: vocabularySize, [count], key: MLXRandom.key(promptSeed)))
     }
 
-    // MARK: - The step and its cap
+    // MARK: - The step
 
     func testDefaultStepIsTheStepOfQwen35() throws {
         let model = Qwen4ExpModel(try realAttentionConfiguration())
         XCTAssertEqual(model.defaultPrefillStepSize, qwen35PrefillStep)
-    }
-
-    func testRealAttentionShapeHasNoCap() throws {
-        let model = Qwen4ExpModel(try realAttentionConfiguration())
-        XCTAssertNil(
-            Qwen35PrefillPolicy.maximumStepSize(queryHeads: 24, kvHeads: 2, headDimension: 256))
-        XCTAssertNil(model.maximumPrefillStepSize)
     }
 
     // MARK: - Forwards

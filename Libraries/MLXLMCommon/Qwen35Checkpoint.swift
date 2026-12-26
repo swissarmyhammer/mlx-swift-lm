@@ -55,13 +55,14 @@ package struct Qwen35CheckpointPolicy: Sendable {
     package static var excludedTargetNamespaces: [String] { mtpComponent.namespaces }
 
     /// The plan of a target: its vision tower on demand or absent, its MTP head unread.
-    package static func targetPlan(tiedWordEmbeddings: Bool, onDemand: Set<ModelComponent> = [])
-        -> CheckpointPlan
-    {
+    package static func targetPlan(
+        tiedWordEmbeddings: Bool, experts: Int, onDemand: Set<ModelComponent> = []
+    ) -> CheckpointPlan {
         var plan = CheckpointPlan.tokenEmbeddings(tied: tiedWordEmbeddings)
         plan.unreadNamespaces = excludedTargetNamespaces
         plan.components = components
         plan.onDemandComponents = onDemand
+        plan.prefillStepSize = Qwen35PrefillPolicy.stepSize(experts: experts)
         return plan
     }
 
