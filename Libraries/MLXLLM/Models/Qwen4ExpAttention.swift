@@ -955,18 +955,20 @@ final class Qwen4ExpAttention: Module {
     /// indexer cache, which beside a window counts the tokens and keeps no keys (see
     /// ``Qwen4ExpIndexerKeyCache``).
     ///
-    /// KV quantization converts the attention cache later, as the plan of the generation
-    /// reaches its start, and never the indexer cache.
+    /// KV quantization applies to the attention cache, and never to the indexer cache.
     ///
     /// mlx-lm makes `CacheList(KVCache(), KVCache())` whatever the parameters. A window here
     /// replaces the sparse attention of the indexer with the window: each query attends to the
     /// window, at most `maxKVSize` tokens, which is the rule of the indexer (every past token
     /// in the budget needs no mask) for a window no longer than `indexer_budget`.
     ///
-    /// - Parameter parameters: The parameters of the generation, or `nil`.
+    /// - Parameters:
+    ///   - parameters: The parameters of the generation, or `nil`.
+    ///   - start: How the attention cache starts.
     /// - Throws: ``KVCacheConfigurationError`` when the request is invalid.
-    static func makeCache(parameters: GenerateParameters?) throws -> CacheList {
-        let attention = try makeAttentionKVCache(parameters: parameters, start: .deferred)
+    static func makeCache(parameters: GenerateParameters?, start: KVCacheStart) throws -> CacheList
+    {
+        let attention = try makeAttentionKVCache(parameters: parameters, start: start)
         return CacheList(
             attention, Qwen4ExpIndexerKeyCache(storesKeys: !(attention is RotatingKVCache)))
     }

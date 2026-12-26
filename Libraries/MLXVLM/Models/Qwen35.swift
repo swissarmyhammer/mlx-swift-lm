@@ -2171,11 +2171,14 @@ public enum Qwen35Language {
         }
 
         func makeCache(parameters: GenerateParameters?) throws -> [KVCache] {
-            try model.layers.map { layer in
+            let text = config.textConfiguration
+            let headDim = text.headDim ?? text.hiddenSize / text.attentionHeads
+            return try model.layers.map { layer in
                 if layer.isLinear {
                     return MambaCache()
                 }
-                return try makeAttentionKVCache(parameters: parameters, start: .deferred)
+                return try makeAttentionKVCache(
+                    parameters: parameters, start: .compressed(headDim: headDim))
             }
         }
 

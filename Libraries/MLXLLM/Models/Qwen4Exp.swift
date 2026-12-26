@@ -578,12 +578,15 @@ final class Qwen4ExpDecoderLayer: Module {
     /// A new cache for this layer under the parameters of a generation: a window or KV
     /// quantization applies to the attention cache of a full-attention layer only.
     ///
-    /// - Parameter parameters: The parameters of the generation, or `nil`.
+    /// - Parameters:
+    ///   - parameters: The parameters of the generation, or `nil`.
+    ///   - kvCacheStart: How the attention cache starts.
     /// - Throws: ``KVCacheConfigurationError`` when the request is invalid.
-    func makeCache(parameters: GenerateParameters?) throws -> KVCache {
+    func makeCache(parameters: GenerateParameters?, kvCacheStart: KVCacheStart) throws -> KVCache {
         switch kind {
         case .linearAttention: makeLinearCache()
-        case .fullAttention: try Qwen4ExpAttention.makeCache(parameters: parameters)
+        case .fullAttention:
+            try Qwen4ExpAttention.makeCache(parameters: parameters, start: kvCacheStart)
         }
     }
 
@@ -1020,7 +1023,9 @@ public final class Qwen4ExpModelInner: Module {
 /// the `qwen4_exp` MTP head. When the state also names target layers (`mtpTargetLayerIdsKey`),
 /// it writes the features of those layers there, side by side, the input of a DFlash 2 draft.
 public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
-    public var kvCacheStart: KVCacheStart { .deferred }
+    public var kvCacheStart: KVCacheStart {
+        .compressed(headDim: configuration.textConfiguration.headDim)
+    }
     /// The configuration of the checkpoint.
     public let configuration: Qwen4ExpConfiguration
 
@@ -1172,10 +1177,12 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
     /// full-attention layer.
     ///
     /// `maxKVSize` (or the capacity of `kvCache`) gives each attention cache a rotating window,
-    /// and KV quantization converts the attention caches as the generation reaches its start.
+    /// and KV quantization applies to the attention caches from their first token on.
     /// Neither touches the indexer cache nor the recurrent state of a linear layer.
     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
-        try model.layers.map { try $0.makeCache(parameters: parameters) }
+        try model.layers.map {
+            try $0.makeCache(parameters: parameters, kvCacheStart: kvCacheStart)
+        }
     }
 
     /// Fuses the projections of each decoder layer that read one input; see

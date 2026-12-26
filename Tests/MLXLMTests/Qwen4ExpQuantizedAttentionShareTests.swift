@@ -88,13 +88,16 @@ struct Qwen4ExpQuantizedAttentionShareTests {
     }
 
     /// A prefill and ``decodeSteps`` decode steps of `attention` through one cache of
-    /// ``parameters``, which the KV-cache plan converts after each step, as a generation does.
+    /// ``parameters``, with the KV-cache plan applied after each step, as a generation does.
     private static func run(_ attention: Qwen4ExpAttention) throws -> QuantizedRun {
         let x = MLXRandom.normal(
             [1, prefillTokens + decodeSteps, try configuration().hiddenSize],
             key: MLXRandom.key(inputSeed))
         let plan = try parameters.kvCachePlan()
-        var caches: [KVCache] = [try Qwen4ExpAttention.makeCache(parameters: parameters)]
+        var caches: [KVCache] = [
+            try Qwen4ExpAttention.makeCache(
+                parameters: parameters, start: .compressed(headDim: try configuration().headDim))
+        ]
         func step(_ hidden: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode) throws
             -> MLXArray
         {
