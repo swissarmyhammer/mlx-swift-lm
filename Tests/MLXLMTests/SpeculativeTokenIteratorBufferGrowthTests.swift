@@ -29,9 +29,9 @@ private final class UnreadStateCache: KVCacheSimple {
 ///
 /// ``SpeculativeTokenIterator`` must evaluate the ``KVCache/evaluationState`` of the main and the
 /// draft cache each round, as ``TokenIterator`` does each step; else the unread state chains
-/// every step's arrays until MLX runs out of Metal buffers. The suite counts the live buffers with
-/// ``MetalBufferCensus``, which each test starts anew, so a buffer an earlier test releases late
-/// does not move the count; it is an XCTest case, so it runs alone and no other test runs beside it.
+/// every step's arrays until MLX runs out of Metal buffers. The suite counts the live buffers on
+/// the test's own thread with ``SessionBufferCensus``; it is an XCTest case, so it runs alone and
+/// no other test runs beside it.
 final class SpeculativeTokenIteratorBufferGrowthTests: XCTestCase {
 
     /// The prompt of the first call.
@@ -40,9 +40,8 @@ final class SpeculativeTokenIteratorBufferGrowthTests: XCTestCase {
     /// The tokens each later call feeds after the cache, as the next turn of a session.
     private static let turn = [12, 6, 10, 3]
 
-    /// The calls of a short session and of a long one.
-    private static let shortSessionCalls = 2
-    private static let longSessionCalls = 12
+    /// The tokens the draft model proposes per round.
+    private static let draftTokens = 2
 
     private static let parameters = GenerateParameters(maxTokens: 16, temperature: 0)
 
@@ -58,37 +57,9 @@ final class SpeculativeTokenIteratorBufferGrowthTests: XCTestCase {
         return model
     }
 
-    /// The live buffers once the GPU finished its work and MLX's buffer cache is empty.
-    private static func liveBuffers() -> Int {
-        Stream.defaultStream.synchronize()
-        Memory.clearCache()
-        return MetalBufferCensus.liveBufferCount
-    }
-
-    /// The buffers the caches of a session hold after `calls` calls.
-    private static func buffersHeld(
-        afterCalls calls: Int, context: ModelContext, draftModel: LlamaModel
-    ) async throws -> Int {
-        let withCache = try await { () async throws -> Int in
-            let cache: [KVCache] = [UnreadStateCache()]
-            let draftCache: [KVCache] = [UnreadStateCache()]
-            for call in 0 ..< calls {
-                let tokens = call == 0 ? prompt : turn
-                _ = try await Qwen35MTPFixture.collect(
-                    try generateTokens(
-                        input: LMInput(tokens: MLXArray(tokens.map(Int32.init))),
-                        cache: cache, parameters: parameters, context: context,
-                        draftModel: draftModel, draftCache: draftCache))
-            }
-            return liveBuffers()
-        }()
-        return withCache - liveBuffers()
-    }
-
     func testDraftModelStreamOverCachesWithUnreadStateHoldsAsManyBuffersAfterManyCalls()
-        async throws
+        throws
     {
-        MetalBufferCensus.start()
         let main = Self.makeModel(seed: 1)
         let draftModel = Self.makeModel(seed: 2)
         let tokenizer = ScalarTokenizer(vocabularySize: 32)
@@ -99,13 +70,17 @@ final class SpeculativeTokenIteratorBufferGrowthTests: XCTestCase {
                 tokenizer: tokenizer, configuration: configuration),
             tokenizer: tokenizer)
 
-        _ = try await Self.buffersHeld(
-            afterCalls: Self.shortSessionCalls, context: context, draftModel: draftModel)
-        let short = try await Self.buffersHeld(
-            afterCalls: Self.shortSessionCalls, context: context, draftModel: draftModel)
-        let long = try await Self.buffersHeld(
-            afterCalls: Self.longSessionCalls, context: context, draftModel: draftModel)
+        let held = try SessionBufferCensus(
+            context: context, prompt: Self.prompt, turn: Self.turn,
+            makeCaches: { (main: [UnreadStateCache()], draft: [UnreadStateCache()]) },
+            makeIterator: { input, caches in
+                try SpeculativeTokenIterator(
+                    input: input, mainModel: main, draftModel: draftModel,
+                    mainCache: caches.main, draftCache: caches.draft,
+                    parameters: Self.parameters, numDraftTokens: Self.draftTokens)
+            }
+        ).buffersHeldByShortAndLongSessions()
 
-        XCTAssertEqual(long, short)
+        XCTAssertEqual(held.long, held.short)
     }
 }

@@ -1,6 +1,7 @@
 // Copyright © 2026 Apple Inc.
 
 import Foundation
+import MLX
 import Metal
 import ObjectiveC
 import os
@@ -12,8 +13,8 @@ import os
 /// (`[metal::malloc] Resource limit (499000) exceeded`), and it counts the buffers of its cache
 /// with the live ones. MLX does not expose that count, so the census counts each buffer that a
 /// device or a heap makes with `newBufferWithLength:options:`, the call of the allocator, until
-/// the buffer is deallocated. Call `Memory.clearCache()` before a read to count the live buffers
-/// alone.
+/// the buffer is deallocated. ``countingEveryBuffer(_:)`` keeps that cache empty, so the count is
+/// the live buffers alone.
 ///
 /// The count is global to the process, so a test that reads it runs alone: an XCTest case,
 /// which runs serially. Each ``start()`` begins a new census, so an earlier test of the process
@@ -29,6 +30,31 @@ public enum MetalBufferCensus {
     public static func start() {
         _ = installation
         counter.restart()
+    }
+
+    /// Runs `body` in a new census that counts the buffer of every array `body` makes, and no
+    /// other.
+    ///
+    /// The buffer cache of MLX is empty and stays empty meanwhile: it would count the buffers it
+    /// keeps, and hand `body` buffers made before the census, which the census does not count.
+    ///
+    /// - Parameter body: The work, which reads ``settledBufferCount``.
+    /// - Returns: The result of `body`.
+    /// - Throws: The error of `body`.
+    public static func countingEveryBuffer<Result>(_ body: () throws -> Result) rethrows -> Result {
+        let cacheLimit = Memory.cacheLimit
+        Memory.cacheLimit = 0
+        defer { Memory.cacheLimit = cacheLimit }
+        Memory.clearCache()
+        start()
+        return try body()
+    }
+
+    /// The live buffers of the current census once the GPU finished the work of the default
+    /// stream, whose completion releases the temporaries of each kernel.
+    public static var settledBufferCount: Int {
+        Stream.defaultStream.synchronize()
+        return liveBufferCount
     }
 
     /// The count, guarded by a lock: Metal deallocates buffers on its completion threads.
