@@ -171,5 +171,14 @@ struct SelfDescribingWeightsTests {
             #expect(try WeightFileListing(modelDirectory: directory).all() == ["tiny-mac.weights"])
         }
     }
+
+    @Test("Only a checkpoint with a tokenizer configuration names the class of its tokenizer")
+    func tokenizerClass() throws {
+        try withDirectory { directory, _ in
+            #expect(!namesTokenizerClass(in: directory))
+            try Data("{}".utf8).write(to: directory.appending(component: "tokenizer_config.json"))
+            #expect(namesTokenizerClass(in: directory))
+        }
+    }
 }
 #endif
