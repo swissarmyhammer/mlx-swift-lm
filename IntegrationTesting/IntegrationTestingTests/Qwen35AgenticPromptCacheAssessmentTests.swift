@@ -1,15 +1,23 @@
 // Copyright © 2026 Apple Inc.
 //
 // Real-weights measurement of the executor prompt cache across TOOL ROUNDS on
-// a Qwen 3.5 hybrid checkpoint, `mlx-community/Qwen3.5-9B-4bit`, in the
-// shape an agent uses: one long user turn, then one tool call and one tool
-// result for each round, with thinking on and tools enabled on every round.
+// two hybrid checkpoints, `mlx-community/Qwen3.5-9B-4bit` and
+// `mlx-community/Qwen4-35B-A3B-oQ4e-mtp`, in the shape an agent uses: one long
+// user turn, then one tool call and one tool result for each round, with
+// thinking on and tools enabled on every round.
 //
 // Each tool round must give one tool call. The control model is too small to
 // choose the call every time, and its choice is no property of the prompt
 // cache, thus its rounds require the call (`GenerationOptions.toolCallingMode`).
-// The hybrid model chooses its calls: with a required call it loses its cache
-// position in some rounds (^0xxx4v8).
+// The hybrid models run both ways: a required call takes a reasoning phase and
+// a grammar phase, and the model then writes the call as JSON, which its chat
+// template renders as XML.
+//
+// The last round has a cold control: the same tokens the model read in that
+// round, fed to a new cache. The control takes them from the ledger and not
+// from a render of the transcript, because the two differ wherever the
+// template writes a turn otherwise than the model did. A control that read the
+// render would compare two prompts, not a cache with no cache.
 //
 // The path under measurement is `MLXLanguageModel.Executor.respond`, thus the
 // numbers come from the CHANNEL (`updateUsage`) and from the executor's test
@@ -61,12 +69,13 @@
 
 #if FoundationModelsIntegration && canImport(FoundationModels, _version: 2)
 
+import BenchmarkHelpers
 import Foundation
 import FoundationModels
 import IntegrationTestHelpers
 import MLX
 import MLXLLM
-import MLXLMCommon
+@testable import MLXLMCommon
 import Testing
 import os
 
@@ -81,9 +90,38 @@ private let measurementPrefix = "QWEN35 CACHE:"
 private let measurementLog = Logger(
     subsystem: "com.apple.FoundationModels-MLX", category: "Qwen35AgenticPromptCacheAssessment")
 
-/// The hybrid checkpoint under measurement. It must already stand in the
+/// The hybrid checkpoints under measurement. Each must already stand in the
 /// local Hugging Face cache; this suite downloads nothing.
-private let hybridModel = qwen35NineBillionFourBit
+private enum HybridModel: CaseIterable, Sendable {
+    /// `mlx-community/Qwen3.5-9B-4bit`, whose template drops the reasoning
+    /// before the last user message.
+    case qwen35NineBillion
+    /// `mlx-community/Qwen4-35B-A3B-oQ4e-mtp`, whose template keeps it.
+    case qwen4MoE
+
+    /// The checkpoint.
+    var configuration: ModelConfiguration {
+        switch self {
+        case .qwen35NineBillion: qwen35NineBillionFourBit
+        case .qwen4MoE: qwen4MoEOQ4eMTP
+        }
+    }
+}
+
+/// How the tool rounds of a hybrid run come to their calls.
+private enum HybridCalls: CaseIterable, Sendable {
+    case allowed
+    case required
+
+    /// The mode each tool round requests.
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    var toolCallingMode: GenerationOptions.ToolCallingMode {
+        switch self {
+        case .allowed: .allowed
+        case .required: .required
+        }
+    }
+}
 
 /// The pure-attention control.
 private let controlModelID = TestFixtures.qwen3ModelID
@@ -150,7 +188,7 @@ private let toolCallOpener = "<tool_call>"
 /// Greedy decoding keeps a cached round and its cold control comparable.
 private let greedyTemperature = 0.0
 
-/// The round whose transcript the cold control runs again. Zero-based: the
+/// The round whose prompt the cold control reads again. Zero-based: the
 /// last round.
 private let coldControlRoundIndex = roundCount - 1
 
@@ -165,9 +203,6 @@ private let diskOnlyMemoryBudgetBytes = 0
 /// The memory budget of the memory run: no entry is too large for it, thus
 /// no round spills its cache to disk.
 private let unlimitedMemoryBudgetBytes = Int.max
-
-/// The label of the hybrid model in every measurement line.
-private let hybridLabel = "qwen3.5-9b"
 
 /// The system turn of the agent. The tool name is `stockToolName`, which
 /// `DeepseekV4IntegrationTests.swift` declares for the whole target.
@@ -291,10 +326,33 @@ private struct RoundMeasurement {
     /// The bytes of the store's spill files after the round and after its
     /// spills ended.
     let diskByteCountAfterRound: Int
+    /// The tokens the model read as its prompt: what the caches held of the
+    /// rounds before, and what the round fed.
+    let promptTokens: [Int]
+    /// The tokens the model wrote after ``promptTokens``, as the caches hold
+    /// them.
+    let generatedTokens: [Int]
 
-    /// The generated stream as one text, for the cold comparison.
+    /// The generated stream as one text, to compare two runs by.
     var generatedText: String {
         reasoning + "\n" + text + "\n" + (toolCall?.arguments ?? "")
+    }
+}
+
+/// The token streams the store keeps of a session, in memory or in its file.
+private struct SessionLedger {
+    /// The tokens the caches hold.
+    let tokens: [Int]
+    /// The prompt the last round rendered.
+    let renderTokens: [Int]
+    /// The tokens the last round wrote that the caches do not hold.
+    let uncommittedTokens: [Int]
+
+    /// The streams of `entry`, all empty for a session the store has never seen.
+    init(_ entry: ExecutorPromptCacheEntry?) {
+        tokens = entry?.tokens ?? []
+        renderTokens = entry?.renderTokens ?? []
+        uncommittedTokens = entry?.uncommittedTokens ?? []
     }
 }
 
@@ -375,6 +433,27 @@ private struct SessionDriver {
     let label: String
     /// How a tool round comes to its call.
     let toolCallingMode: GenerationOptions.ToolCallingMode
+    /// The spool folder of the store, or nil for a store that spills nothing.
+    var spoolDirectory: URL?
+
+    /// The ledger the store keeps for `key`: that of the entry in memory, or
+    /// that of the one file in ``spoolDirectory``.
+    private func ledger(of key: ExecutorPromptCacheKey) async throws -> SessionLedger {
+        if let entry = await ExecutorPromptCacheStore.current.peek(key) {
+            return SessionLedger(entry)
+        }
+        guard let spoolDirectory,
+            let files = FileManager.default.enumerator(
+                at: spoolDirectory, includingPropertiesForKeys: nil),
+            let file = files.lazy.compactMap({ $0 as? URL })
+                .first(where: { $0.pathExtension == "safetensors" })
+        else { return SessionLedger(nil) }
+        return try await container.perform { context in
+            SessionLedger(
+                try ExecutorPromptCacheFile.read(
+                    from: file, key: key, templates: try context.model.newCache(parameters: nil)))
+        }
+    }
 
     /// Greedy options with the round budget. A tool round calls in
     /// `toolCallingMode`; the last round answers from the results.
@@ -408,7 +487,7 @@ private struct SessionDriver {
             MLXLanguageModel.Executor.sessionCacheKey(
                 for: request, modelID: model.modelID, kvCache: model.kvCache))
         let store = ExecutorPromptCacheStore.current
-        let ledgerBefore = await store.peek(key)?.tokens ?? []
+        let ledgerBefore = try await ledger(of: key)
 
         let start = Date()
         var events = RoundEvents()
@@ -419,26 +498,37 @@ private struct SessionDriver {
         let roundSeconds = Date().timeIntervalSince(start)
 
         await store.waitForSpills()
-        let entryAfter = await store.peek(key)
+        let isInMemory = await store.peek(key) != nil
+        let ledgerAfter = try await ledger(of: key)
         let diskByteCountAfterRound = await store.diskByteCount
         let seam = try await describeLedgerSeam(
-            ledger: ledgerBefore, render: entryAfter?.renderTokens ?? [])
+            ledger: ledgerBefore.tokens, render: ledgerAfter.renderTokens)
         let completion = try #require(
             events.completion, "round \(number) ended without a completion report")
+        let fedTokenCount = events.renderedTokenCount - events.cachedTokenCount
+        // A round that goes on from the whole ledger reads that ledger, the
+        // tokens it still missed, and what the round fed. Any other round reads
+        // its render.
+        let promptTokenCount =
+            ledgerAfter.tokens.starts(with: ledgerBefore.tokens)
+            ? ledgerBefore.tokens.count + ledgerBefore.uncommittedTokens.count + fedTokenCount
+            : events.renderedTokenCount
         return RoundMeasurement(
             number: number,
             reasoning: events.reasoning,
             text: events.text,
             toolCall: events.toolCall,
             renderedTokenCount: events.renderedTokenCount,
-            fedTokenCount: events.renderedTokenCount - events.cachedTokenCount,
+            fedTokenCount: fedTokenCount,
             cachedTokenCount: events.cachedTokenCount,
             prefillSeconds: completion.promptTime,
             generatedTokenCount: events.generatedTokenCount,
             roundSeconds: roundSeconds,
             seam: seam,
-            isInMemoryAfterRound: entryAfter != nil,
-            diskByteCountAfterRound: diskByteCountAfterRound)
+            isInMemoryAfterRound: isInMemory,
+            diskByteCountAfterRound: diskByteCountAfterRound,
+            promptTokens: Array(ledgerAfter.tokens.prefix(promptTokenCount)),
+            generatedTokens: Array(ledgerAfter.tokens.dropFirst(promptTokenCount)))
     }
 
     /// Measures where `render` parts from `ledger`, and decodes both sides.
@@ -455,8 +545,9 @@ private struct SessionDriver {
             sharedPrefixLength: shared, renderTail: renderTail, ledgerTail: ledgerTail)
     }
 
-    /// The entries a tool round adds to the transcript: its reasoning, its
-    /// tool call and the tool's answer.
+    /// The entries a tool round adds to the transcript, as the framework adds
+    /// them: its reasoning, the text before its call, the call and the tool's
+    /// answer.
     ///
     /// - Parameters:
     ///   - round: the finished round.
@@ -470,7 +561,12 @@ private struct SessionDriver {
             ? [] : [.reasoning(Transcript.Reasoning(segments: [textSegment(round.reasoning)]))]
         let toolCall = Transcript.ToolCall(
             id: call.id, toolName: call.name, arguments: try GeneratedContent(json: call.arguments))
-        return reasoning + [
+        let isBlank = round.text.allSatisfy(\.isWhitespace)
+        let text: [Transcript.Entry] =
+            isBlank
+            ? []
+            : [.response(Transcript.Response(assetIDs: [], segments: [textSegment(round.text)]))]
+        return reasoning + text + [
             .toolCalls(Transcript.ToolCalls(id: "toolcalls_\(roundIndex)", [toolCall])),
             .toolOutput(
                 Transcript.ToolOutput(
@@ -481,9 +577,8 @@ private struct SessionDriver {
 
     /// Runs every round of one session.
     ///
-    /// - Returns: the measurements, and the transcript of the last round.
-    func runSession() async throws -> (rounds: [RoundMeasurement], lastEntries: [Transcript.Entry])
-    {
+    /// - Returns: the measurements.
+    func runSession() async throws -> [RoundMeasurement] {
         var entries = [instructionsEntry(), promptEntry(makeStockReportPrompt())]
         var rounds: [RoundMeasurement] = []
         for roundIndex in 0 ..< roundCount {
@@ -494,36 +589,27 @@ private struct SessionDriver {
                 entries += try entriesAdded(by: round, roundIndex: roundIndex)
             }
         }
-        return (rounds, entries)
+        return rounds
     }
 
-    /// Runs `entries`, the transcript of the last round, once more in a session
-    /// the store has never seen.
+    /// Feeds `promptTokens` to a new cache of the model and generates from
+    /// there, greedily, as each round does.
     ///
-    /// - Parameter entries: the transcript to run cold. Its first entry is
-    ///   replaced by a new instructions entry with the same content, thus the
-    ///   executor finds no cache for it.
-    /// - Returns: the measurement.
-    func runCold(entries: [Transcript.Entry]) async throws -> RoundMeasurement {
-        let cold = [instructionsEntry()] + entries.dropFirst()
-        let round = try await runRound(entries: cold, roundIndex: coldControlRoundIndex)
-        report(round, name: "cold control")
-        return round
-    }
-
-    /// The first `comparedTokenCount` tokens of `text` through the model's
-    /// tokenizer.
-    func leadingTokens(of text: String) async -> [Int] {
-        await container.perform { context in
-            Array(
-                context.tokenizer.encode(text: text, addSpecialTokens: false)
-                    .prefix(comparedTokenCount))
+    /// - Parameter promptTokens: the tokens a cached round read.
+    /// - Returns: the first `comparedTokenCount` tokens the model writes.
+    func leadingColdTokens(after promptTokens: [Int]) async throws -> [Int] {
+        try await container.perform { context in
+            let iterator = try TokenIterator(
+                input: LMInput(tokens: MLXArray(promptTokens)), model: context.model,
+                parameters: GenerateParameters(
+                    maxTokens: comparedTokenCount, temperature: Float(greedyTemperature)))
+            return Array(iterator)
         }
     }
 
     /// Logs every number of one round under the measurement prefix.
-    private func report(_ round: RoundMeasurement, name: String? = nil) {
-        let line = "\(measurementPrefix) \(label) \(name ?? "round \(round.number)")"
+    private func report(_ round: RoundMeasurement) {
+        let line = "\(measurementPrefix) \(label) round \(round.number)"
         let emitted = round.toolCall.map { "tool call \($0.name) \($0.arguments)" } ?? "text"
         let lines = [
             "rendered prompt tokens = \(round.renderedTokenCount)",
@@ -548,22 +634,26 @@ private struct SessionDriver {
 @Suite(.serialized, .timeLimit(.minutes(suiteTimeLimitMinutes)))
 struct Qwen35AgenticPromptCacheAssessmentTests {
 
-    /// Five rounds on the hybrid model: the cache carries, the fed tokens
+    /// Five rounds on each hybrid model: the cache carries, the fed tokens
     /// stay small, the prefill stays flat, and a cached round decodes the
     /// same tokens as a cold one.
-    @Test func hybridModelCarriesThePromptCacheAcrossToolRounds() async throws {
+    @Test(arguments: HybridModel.allCases, HybridCalls.allCases)
+    fileprivate func hybridModelCarriesThePromptCacheAcrossToolRounds(
+        hybrid: HybridModel, calls: HybridCalls
+    ) async throws {
         guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
-        try await measure(label: hybridLabel, toolCallingMode: .allowed) {
-            makeReasoningTestModel(hybridModel)
+        try await measure(label: "\(hybrid) \(calls)", toolCallingMode: calls.toolCallingMode) {
+            makeReasoningTestModel(hybrid.configuration)
         }
     }
 
-    /// Five rounds on the hybrid model with a spill to disk after each round:
+    /// Five rounds on the Qwen 3.5 hybrid model with a spill to disk after each round:
     /// each round after the first restores the render of the round before it
     /// from disk, and the disk run gives the output of a memory run.
-    @Test func hybridModelRestoresEachToolRoundFromDisk() async throws {
+    @Test(arguments: HybridCalls.allCases)
+    fileprivate func hybridModelRestoresEachToolRoundFromDisk(calls: HybridCalls) async throws {
         if #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) {
-            try await compareDiskRunWithMemoryRun()
+            try await compareDiskRunWithMemoryRun(calls)
         } else {
             Issue.record(.unsupportedSystem)
         }
@@ -603,47 +693,66 @@ struct Qwen35AgenticPromptCacheAssessmentTests {
             container: try await model.loadContainer(), label: label,
             toolCallingMode: toolCallingMode)
 
-        let session = try await driver.runSession()
-        let cachedRound = session.rounds[coldControlRoundIndex]
-        let cold = try await driver.runCold(entries: session.lastEntries)
-        let cachedTokens = await driver.leadingTokens(of: cachedRound.generatedText)
-        let coldTokens = await driver.leadingTokens(of: cold.generatedText)
-        let sharedGenerated = commonPrefixLength(cachedTokens, coldTokens)
+        let rounds = try await driver.runSession()
+        let cachedRound = rounds[coldControlRoundIndex]
+        let coldTokens = try await driver.leadingColdTokens(after: cachedRound.promptTokens)
+        let sharedGenerated = commonPrefixLength(cachedRound.generatedTokens, coldTokens)
         let comparison =
             "\(measurementPrefix) \(label) cached round \(cachedRound.number) and cold control "
             + "share \(sharedGenerated) of the first \(comparedTokenCount) generated tokens"
         measurementLog.info("\(comparison, privacy: .public)")
 
-        expectRounds(session.rounds, label: label)
+        expectRounds(rounds, label: label)
         #expect(
-            cold.cachedTokenCount == 0,
+            rounds.first?.cachedTokenCount == 0,
             "\(label): a session the store has never seen must reuse nothing")
-        #expect(
-            sharedGenerated == comparedTokenCount,
-            """
-            \(label): the cached round and the cold control part after \(sharedGenerated) of \
-            \(comparedTokenCount) generated tokens. Cached: <<<\(cachedRound.generatedText.prefix(400))>>> \
-            Cold: <<<\(cold.generatedText.prefix(400))>>>
-            """)
+        try await expectPartsOnlyAsRoundingParts(
+            Array(cachedRound.generatedTokens.prefix(comparedTokenCount)),
+            from: Array(coldTokens.prefix(cachedRound.generatedTokens.count)),
+            after: cachedRound.promptTokens, driver: driver)
         await releaseAllGPUMemory()
+    }
+
+    /// Holds that two runs over one prompt wrote the same tokens, or part as
+    /// ``MTPChatTokenMatch`` lets rounding part them. A restored cache holds the
+    /// bits a straight run holds (`PromptCacheCheckpointExactnessTests`), but a
+    /// prompt fed in other chunks rounds otherwise.
+    ///
+    /// - Parameters:
+    ///   - tokens: the tokens of the run under test.
+    ///   - reference: the tokens of the run it must agree with.
+    ///   - promptTokens: the prompt both runs went on from.
+    ///   - driver: the driver that names the runs and holds their model.
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    private func expectPartsOnlyAsRoundingParts(
+        _ tokens: [Int], from reference: [Int], after promptTokens: [Int], driver: SessionDriver
+    ) async throws {
+        guard
+            let parting = try await MTPReplayedDivergence.find(
+                driver.container, render: promptTokens, mtp: tokens, plain: reference)
+        else { return }
+        let comparison = "\(measurementPrefix) \(driver.label) \(parting.match.summary)"
+        measurementLog.info("\(comparison, privacy: .public)")
+        #expect(parting.match.holds, "\(driver.label): \(parting.summary)")
     }
 
     /// Runs the rounds of the hybrid model one time with a spill to disk
     /// after each round, and one time in memory, and holds the requirements
     /// of both runs.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    private func compareDiskRunWithMemoryRun() async throws {
+    private func compareDiskRunWithMemoryRun(_ calls: HybridCalls) async throws {
         await releaseAllGPUMemory()
-        let model = makeReasoningTestModel(hybridModel)
+        let hybrid = HybridModel.qwen35NineBillion
+        let model = makeReasoningTestModel(hybrid.configuration)
         try model.requireLocalWeights()
         let executor = try makeMLXExecutor(for: model)
         let container = try await model.loadContainer()
         let diskDriver = SessionDriver(
-            model: model, executor: executor, container: container, label: "\(hybridLabel) disk",
-            toolCallingMode: .allowed)
+            model: model, executor: executor, container: container,
+            label: "\(hybrid) \(calls) disk", toolCallingMode: calls.toolCallingMode)
         let memoryDriver = SessionDriver(
             model: model, executor: executor, container: container,
-            label: "\(hybridLabel) memory", toolCallingMode: .allowed)
+            label: "\(hybrid) \(calls) memory", toolCallingMode: calls.toolCallingMode)
 
         let diskRounds = try await runSession(
             diskDriver, memoryBudgetBytes: diskOnlyMemoryBudgetBytes)
@@ -654,7 +763,7 @@ struct Qwen35AgenticPromptCacheAssessmentTests {
         expectEachRoundReusesThePreviousRender(diskRounds, label: diskDriver.label)
         expectEachRoundSpilledToDisk(diskRounds, label: diskDriver.label)
         expectEachRoundStayedInMemory(memoryRounds, label: memoryDriver.label)
-        expectSameOutput(disk: diskRounds, memory: memoryRounds)
+        try await expectSameOutput(disk: diskRounds, memory: memoryRounds, driver: memoryDriver)
         await releaseAllGPUMemory()
     }
 
@@ -674,8 +783,10 @@ struct Qwen35AgenticPromptCacheAssessmentTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = ExecutorPromptCacheStore(directory: directory)
         await store.configure(memoryBudgetBytes: memoryBudgetBytes)
-        return try await ExecutorPromptCacheStore.$current.withValue(store) {
-            try await driver.runSession().rounds
+        var driver = driver
+        driver.spoolDirectory = directory
+        return try await ExecutorPromptCacheStore.$current.withValue(store) { [driver] in
+            try await driver.runSession()
         }
     }
 
@@ -709,12 +820,22 @@ struct Qwen35AgenticPromptCacheAssessmentTests {
     }
 
     /// Holds that the disk run and the memory run gave the same reasoning,
-    /// the same text and the same tool calls in each round.
-    private func expectSameOutput(disk: [RoundMeasurement], memory: [RoundMeasurement]) {
+    /// the same text and the same tool call in each tool round, and the same
+    /// answer in the last round up to rounding.
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    private func expectSameOutput(
+        disk: [RoundMeasurement], memory: [RoundMeasurement], driver: SessionDriver
+    ) async throws {
         #expect(
             disk.count == memory.count,
             "the disk run ran \(disk.count) rounds and the memory run ran \(memory.count)")
-        for (diskRound, memoryRound) in zip(disk, memory) {
+        let diskAnswer = try #require(disk.last)
+        let memoryAnswer = try #require(memory.last)
+        #expect(diskAnswer.promptTokens == memoryAnswer.promptTokens)
+        try await expectPartsOnlyAsRoundingParts(
+            diskAnswer.generatedTokens, from: memoryAnswer.generatedTokens,
+            after: memoryAnswer.promptTokens, driver: driver)
+        for (diskRound, memoryRound) in zip(disk, memory).prefix(queriedBays.count) {
             #expect(
                 diskRound.toolCall?.name == memoryRound.toolCall?.name,
                 """

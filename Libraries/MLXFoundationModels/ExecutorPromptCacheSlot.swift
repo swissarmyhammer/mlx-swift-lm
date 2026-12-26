@@ -97,6 +97,10 @@ final class ExecutorPromptCacheSlot: @unchecked Sendable {
     /// The checkpoint the pass took at the end of its prompt, or nil.
     private var promptEndCheckpoint: PromptCacheCheckpoint?
 
+    /// The render of the turn whose generation the next pass continues, until
+    /// that pass is planned, or nil (see ``continueTurn(rendering:withPrompt:)``).
+    private var continuedTurnRender: [Int]?
+
     /// The session the cache belongs to, which every log line names, or nil
     /// when the request names no session.
     private let key: ExecutorPromptCacheKey?
@@ -245,28 +249,43 @@ final class ExecutorPromptCacheSlot: @unchecked Sendable {
             promptEndCheckpointPlan =
                 checkpointBoundaries.transcriptEnd == planned.promptTokens.count ? planned : nil
         }
+        plan?.continuedTurnRender = continuedTurnRender
+        continuedTurnRender = nil
         prefilledTokenCount = plan?.prefilledTokenCount ?? 0
         uncommittedTokenCount = plan?.uncommittedTokens.count ?? 0
         return plan
     }
 
-    /// Takes the carried cache back to the token before the last token of
-    /// `promptTokens`, when its ledger holds the whole of `promptTokens` and its
-    /// caches can rewind there, thus a pass of that prompt extends the ledger
-    /// by its last token.
+    /// Readies the slot for a pass that continues the generation of the pass
+    /// before it: the grammar phase of a required tool turn after its reasoning
+    /// phase.
     ///
-    /// A pass that continues the generation of the pass before it -- the
-    /// grammar phase of a required tool turn after its reasoning phase --
-    /// renders a prompt that the ledger holds whole: the generation fed that
-    /// prompt, and the tokens it wrote before its stop reached it. No reuse
-    /// rule serves a prompt the ledger holds whole, as a pass feeds one token
-    /// at least. Caches that cannot rewind stay as they are, and the plan of
-    /// the pass goes back to a checkpoint of the entry. A rewind that fails
-    /// leaves the caches where no ledger names them, thus the slot then holds
-    /// no cache.
+    /// The prompt of that pass is the prompt of the pass before it and the
+    /// tokens that pass wrote. Two streams of tokens then part, and the slot
+    /// keeps them apart:
     ///
-    /// - Parameter promptTokens: the whole prompt of the next pass.
-    func rewindLedger(toFeedLastTokenOf promptTokens: [Int]) {
+    /// - The ledger names the tokens the caches hold. It holds the whole of
+    ///   `promptTokens`: the generation fed that prompt, and the tokens it wrote
+    ///   before its stop reached it. No reuse rule serves such a prompt, as a
+    ///   pass feeds one token at least. Caches that can rewind thus go back to
+    ///   the token before the last token of `promptTokens`, and the pass extends
+    ///   the ledger by that token. Caches that cannot rewind stay as they are,
+    ///   and the plan of the pass goes back to a checkpoint of the entry. A
+    ///   rewind that fails leaves the caches where no ledger names them, thus
+    ///   the slot then holds no cache.
+    /// - The render names what the template wrote for the turn. The next turn
+    ///   renders that prompt again and not `promptTokens`, thus the entry the
+    ///   pass commits names `turnRender` (see
+    ///   ``ExecutorPromptCachePlan/continuedTurnRender``).
+    ///
+    /// The next ``plan(input:model:parameters:protocolRules:checkpointBoundaries:speculation:decodeTokens:)``
+    /// takes `turnRender`, thus it reaches that one pass and no later one.
+    ///
+    /// - Parameters:
+    ///   - turnRender: the rendered prompt of the turn.
+    ///   - promptTokens: the whole prompt of the next pass.
+    func continueTurn(rendering turnRender: [Int], withPrompt promptTokens: [Int]) {
+        continuedTurnRender = turnRender
         let keptTokenCount = promptTokens.count - 1
         guard let entry, keptTokenCount > 0, entry.tokens.starts(with: promptTokens),
             entry.canRewind(keepingTokens: keptTokenCount)

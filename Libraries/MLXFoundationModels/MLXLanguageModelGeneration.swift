@@ -461,10 +461,12 @@ extension MLXLanguageModel.Executor {
     /// turn (``grammarPhasePrompt(continuing:opener:reasoning:splicedPrompt:checkpointBoundaries:)``)
     /// -- which that ledger holds whole: the slot takes caches
     /// that rewind back to the last reasoning token
-    /// (``ExecutorPromptCacheSlot/rewindLedger(toFeedLastTokenOf:)``), and
+    /// (``ExecutorPromptCacheSlot/continueTurn(rendering:withPrompt:)``), and
     /// the plan of a model whose caches cannot rewind goes back to the
-    /// checkpoint the reasoning phase took. The usage of the turn is the usage
-    /// of the reasoning phase, whose prompt is the prompt of the turn.
+    /// checkpoint the reasoning phase took. The grammar phase checks in the
+    /// render of the turn, not its own prompt, thus the next turn finds that
+    /// render at the start of its own. The usage of the turn is the usage of
+    /// the reasoning phase, whose prompt is the prompt of the turn.
     ///
     /// - Parameters:
     ///   - request: The generation request for this turn
@@ -598,7 +600,9 @@ extension MLXLanguageModel.Executor {
                 splicedPrompt: splicedPrompt, checkpointBoundaries: checkpointBoundaries)
         let phase2Input = phase2Prompt.input
         if !reasoningTokenIDs.isEmpty {
-            promptCache.rewindLedger(toFeedLastTokenOf: phase2Input.text.tokens.asArray(Int.self))
+            promptCache.continueTurn(
+                rendering: toolAwareInput.text.tokens.asArray(Int.self),
+                withPrompt: phase2Input.text.tokens.asArray(Int.self))
         }
         // Shared budget (match the unconstrained path): the
         // envelope continues under the remaining budget, floored

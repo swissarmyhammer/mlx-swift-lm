@@ -343,6 +343,45 @@ struct ExecutorPromptCachePlanTests: PromptCacheKeyFixtures, PromptCachePlanFixt
         #expect(committed?.renderTokens == promptTokens)
     }
 
+    /// Plans `render` on `slot`, feeds the pass and `generated` into `caches`, and commits.
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    private func runPass(
+        of render: [Int], generating generated: [Int], on slot: ExecutorPromptCacheSlot
+    ) throws {
+        let planned = try #require(
+            try slot.plan(
+                input: LMInput(tokens: MLXArray(render)), model: hybridScriptedModel(),
+                parameters: GenerateParameters(), decodeTokens: decodeAsNumbers))
+        feed(planned.caches, tokenCount: planned.input.text.tokens.size + generated.count)
+        slot.commit(planned, generatedTokens: generated)
+    }
+
+    @Test("a pass that continues a turn commits the render of the turn beside its own tokens")
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    func aContinuingPassCommitsTheRenderOfItsTurn() throws {
+        let slot = ExecutorPromptCacheSlot(nil)
+        try runPass(of: [1, 2], generating: [7, 8], on: slot)
+
+        slot.continueTurn(rendering: [1, 2], withPrompt: [1, 2, 7])
+        try runPass(of: [1, 2, 7], generating: [30], on: slot)
+
+        #expect(slot.entry?.renderTokens == [1, 2])
+        #expect(slot.entry?.tokens == [1, 2, 7, 30])
+    }
+
+    @Test("a pass after a continuing pass commits its own render")
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    func aPassAfterAContinuingPassCommitsItsOwnRender() throws {
+        let slot = ExecutorPromptCacheSlot(nil)
+        try runPass(of: [1, 2], generating: [7, 8], on: slot)
+        slot.continueTurn(rendering: [1, 2], withPrompt: [1, 2, 7])
+        try runPass(of: [1, 2, 7], generating: [30], on: slot)
+
+        try runPass(of: [1, 2, 9, 9], generating: [], on: slot)
+
+        #expect(slot.entry?.renderTokens == [1, 2, 9, 9])
+    }
+
     // MARK: - Carrying model state
 
     /// The state key of the fixtures below, the way a Qwen 3.5 VL model keys

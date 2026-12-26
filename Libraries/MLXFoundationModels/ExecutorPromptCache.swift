@@ -90,8 +90,18 @@ struct ExecutorPromptCachePlan {
     /// pass does not feed to the model.
     let reusedTokenCount: Int
 
-    /// The whole rendered prompt of this pass.
+    /// The whole prompt of this pass. It is the render of the turn, unless the
+    /// pass continues the generation of the pass before it (see
+    /// ``continuedTurnRender``).
     let promptTokens: [Int]
+
+    /// The render of the turn whose generation this pass continues, or nil for
+    /// a pass whose prompt is the render of its turn.
+    ///
+    /// The prompt of a continuing pass holds tokens the model wrote, thus no
+    /// later render starts with it. The entry the pass commits names this
+    /// render, and the tokens the model wrote stay in its ledger alone.
+    var continuedTurnRender: [Int]?
 
     /// The tokens `caches` represents once this pass has fed `input`, before
     /// generation. This is `promptTokens` on the standard path. A protocol rule
@@ -612,7 +622,7 @@ struct ExecutorPromptCachePlan {
             ExecutorPromptCacheEntry(
                 caches: caches,
                 tokens: ledger,
-                renderTokens: promptTokens,
+                renderTokens: continuedTurnRender ?? promptTokens,
                 uncommittedTokens: Array(generatedTokens.dropFirst(committedGeneratedTokenCount)),
                 state: state,
                 checkpoint: checkpoint,

@@ -106,58 +106,6 @@ struct ThinkThenCallPromptCacheTests {
         }
     }
 
-    /// A ``ToolCallAlphabetTokenizer`` whose chat template closes each assistant answer with the
-    /// Qwen end-of-turn marker, and writes the answer without its last character, as the Qwen
-    /// template trims the answer the model wrote. A render after an answer thus holds other
-    /// tokens than the model wrote, and the Qwen committed-turn rule splices past the marker.
-    ///
-    /// The marker is the end-of-sequence token, thus a generation never writes it inside its
-    /// answer. The tokenizer has no think-block markers, thus the rule splices every turn.
-    private struct CommittedTurnAlphabetTokenizer: Tokenizer {
-
-        /// The tokenizer that spells each character.
-        private let base = ToolCallAlphabetTokenizer()
-
-        /// A character the template drops from the end of an answer.
-        static let rewrittenTail = "a"
-
-        var bosToken: String? { base.bosToken }
-        var eosToken: String? { base.eosToken }
-        var unknownToken: String? { base.unknownToken }
-
-        /// The end-of-turn marker of the Qwen protocol: the end-of-sequence token.
-        private var endOfTurnToken: Int? { base.eosToken.flatMap(base.convertTokenToId) }
-
-        func encode(text: String, addSpecialTokens: Bool) -> [Int] {
-            base.encode(text: text, addSpecialTokens: addSpecialTokens)
-        }
-
-        func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
-            base.decode(tokenIds: tokenIds, skipSpecialTokens: skipSpecialTokens)
-        }
-
-        func convertTokenToId(_ token: String) -> Int? {
-            token == QwenCommittedTurnRule.endOfTurnMarker
-                ? endOfTurnToken : base.convertTokenToId(token)
-        }
-
-        func convertIdToToken(_ id: Int) -> String? { base.convertIdToToken(id) }
-
-        func applyChatTemplate(
-            messages: [[String: any Sendable]], tools _: [[String: any Sendable]]?,
-            additionalContext _: [String: any Sendable]?
-        ) throws -> [Int] {
-            messages.flatMap { message in
-                let content = message["content"] as? String ?? ""
-                guard message["role"] as? String == "assistant" else {
-                    return encode(text: content, addSpecialTokens: false)
-                }
-                return encode(text: String(content.dropLast()), addSpecialTokens: false)
-                    + (endOfTurnToken.map { [$0] } ?? [])
-            }
-        }
-    }
-
     /// The tokens of the instructions: more than the window of eight of the sliding layers.
     private static let instructions = [7, 21, 4, 33, 12, 18, 25, 30, 9, 41, 16, 22]
 
