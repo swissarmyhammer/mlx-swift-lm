@@ -134,6 +134,7 @@ struct Qwen4ExpSparseMoeBlockTests {
     func decodeRowThroughTheOperationsHasTheBitsOfTheChainRouter(shape: RouterShape) throws {
         let block = try Self.block(shape)
         let input = try Self.input(tokens: 1)
+        try #require(block.kernel(for: input.dtype) == nil, "the block runs the operations")
 
         let output = block(input)
         let expected = Self.chainRouted(block, input)

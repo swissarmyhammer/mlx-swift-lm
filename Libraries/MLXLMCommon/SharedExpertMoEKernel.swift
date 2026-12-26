@@ -188,10 +188,20 @@ package struct SharedExpertMoEKernel {
         }
     }
 
-    /// The kernels of a block, or `nil` when they cannot read its layers: a projection that is
-    /// not a plain affine one of 4 or 8 bits, widths that do not fill the SIMD groups, experts
-    /// with an activation other than `silu`, or more of them than a threadgroup has threads. The
-    /// router and the shared gate may also be dense, as some checkpoints keep them.
+    /// The kernels of a block, or `nil` when they cannot read its layers:
+    ///
+    /// - The default device is not the GPU.
+    /// - ``RowDot/Weights`` cannot read a projection: it is not a plain affine one of 4 or 8 bits,
+    ///   it has a bias, its scales are not of `dtype` or are too few, or its groups do not fill
+    ///   the SIMD lanes. The router and the shared gate may also be dense, as some checkpoints
+    ///   keep them.
+    /// - The projections of the experts, or those of the shared expert, differ in format.
+    /// - The shapes do not fit: a width that does not fill the SIMD groups, a shared expert of
+    ///   another inner width than the experts, a shared gate of more than one row, or a router
+    ///   that does not score each expert once.
+    /// - The experts are a subclass of ``SwitchGLU``, or their activation is not `silu`.
+    /// - A token chooses more experts than the kernels take, or the block has more experts than
+    ///   a threadgroup has threads.
     ///
     /// The inner width is that of the packed rows, not the one the layers were made with: a
     /// process of a tensor-parallel group holds a slice of it.
@@ -236,7 +246,9 @@ package struct SharedExpertMoEKernel {
         self.shared = shared
     }
 
-    /// The output of the block, or `nil` for more than ``maxRows`` rows.
+    /// The output of the block, or `nil` for an input the kernels do not take: no rows or more
+    /// than ``maxRows``, a last dimension other than the width of the block, or a dtype other
+    /// than the one the kernels were made for.
     ///
     /// - Parameter x: The input, `[..., width]`, of the dtype of the kernels.
     /// - Returns: The softmax-weighted sum of the chosen experts plus the gated shared expert,

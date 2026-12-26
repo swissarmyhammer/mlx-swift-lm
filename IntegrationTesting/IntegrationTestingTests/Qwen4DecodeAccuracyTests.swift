@@ -133,7 +133,7 @@ extension ModelLoadingSuite {
         /// Without this a block that falls back to the operations scores as well as they do.
         @Test("Every decoder layer of the checkpoint (dense router) runs in the kernels")
         func everyLayerRunsInTheKernels() async throws {
-            let model = try await Self.model().model.model
+            let model = try await Self.model(Qwen4Workload.checkpoint).model.model
             Self.expectKernels(in: model.layers, mixer: model.hyperConnectionMixer)
         }
 
@@ -170,11 +170,13 @@ extension ModelLoadingSuite {
         }
 
         @Test(
-            "The compiled decode and verify are as near the float32 forward pass as the operations")
-        func compiledDecodeIsAccurate() async throws {
-            let (texts, decodes) = try await Self.decodes()
-            Memory.clearCache()
-            let references = try await Self.referenceLogits(of: texts)
+            "The compiled decode and verify are as near the float32 forward pass as the operations",
+            arguments: [Qwen4Workload.checkpoint, Qwen4MoEMTPCheckpoint.affine8.configuration])
+        func compiledDecodeIsAccurate(checkpoint: ModelConfiguration) async throws {
+            let (texts, decodes) = try await Self.decodes(checkpoint)
+            // Two copies of the 8-bit checkpoint do not fit.
+            await TestModelManager.shared.unload()
+            let references = try await Self.referenceLogits(of: texts, checkpoint)
 
             var agreements = [Path: [LogitAgreement]]()
             for (index, text) in texts.enumerated() {
@@ -205,17 +207,27 @@ extension ModelLoadingSuite {
             }
         }
 
-        /// The checkpoint, in inference mode.
-        private static func model() async throws -> (
+        /// The model of `checkpoint`, in inference mode.
+        private static func model(_ checkpoint: ModelConfiguration) async throws -> (
             model: Qwen4ExpModel, tokenizer: any MLXLMCommon.Tokenizer
         ) {
-            let context = try await loadLLMContext(Qwen4Workload.checkpoint)
+            let context = try await TestModelManager.shared.load("llm-context", checkpoint) {
+                try await load(checkpoint)
+            }
             return (try #require(context.model as? Qwen4ExpModel), context.tokenizer)
         }
 
+        private static func load(_ checkpoint: ModelConfiguration) async throws -> ModelContext {
+            try await LLMModelFactory.shared.load(
+                from: #hubDownloader(), using: #huggingFaceTokenizerLoader(),
+                configuration: checkpoint)
+        }
+
         /// Writes the texts with the compiled decode, and reads each one again along every path.
-        private static func decodes() async throws -> (texts: [Text], logits: [Path: [MLXArray]]) {
-            let (model, tokenizer) = try await model()
+        private static func decodes(_ checkpoint: ModelConfiguration) async throws -> (
+            texts: [Text], logits: [Path: [MLXArray]]
+        ) {
+            let (model, tokenizer) = try await model(checkpoint)
             let texts = try [0, longLeadIn].flatMap { leadIn in
                 try Qwen4Workload.accuracy.map { workload in
                     Text(
@@ -286,12 +298,11 @@ extension ModelLoadingSuite {
         /// The logits after each scored token but the last, of an uncached forward pass with float32 activations.
         /// The quantized weights stay as they are; the scales, biases and norms that set the
         /// precision of the activations become float32, and TF32 is off while the pass runs.
-        private static func referenceLogits(of texts: [Text]) async throws -> [MLXArray] {
+        private static func referenceLogits(of texts: [Text], _ checkpoint: ModelConfiguration)
+            async throws -> [MLXArray]
+        {
             // Not the shared model: this one changes its weights.
-            let model = try await LLMModelFactory.shared.load(
-                from: #hubDownloader(), using: #huggingFaceTokenizerLoader(),
-                configuration: Qwen4Workload.checkpoint
-            ).model
+            let model = try await load(checkpoint).model
             model.update(
                 parameters: model.mapParameters { $0.dtype == .bfloat16 ? $0.asType(.float32) : $0 }
             )
