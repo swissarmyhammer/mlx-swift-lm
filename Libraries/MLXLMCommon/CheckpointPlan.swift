@@ -63,6 +63,32 @@ public struct CheckpointPlan: Sendable {
         return plan
     }
 
+    /// The plan of a model that reads all but some namespaces.
+    package static func leavingOut(namespaces: [String]) -> CheckpointPlan {
+        var plan = CheckpointPlan()
+        plan.unreadNamespaces = namespaces
+        return plan
+    }
+
+    /// The plan of a drafter that keeps only the tensors whose names start with one of
+    /// `prefixes`, and drops the target's in the same files.
+    package static func keeping(prefixes: [String]) -> CheckpointPlan {
+        var plan = CheckpointPlan()
+        plan.requiredFiles = .indexedKeyPrefixes(prefixes)
+        plan.drops = { name in !prefixes.contains(where: name.hasPrefix) }
+        return plan
+    }
+
+    /// The plan of a model whose `components` all load on first use.
+    package static func onDemand(_ components: [ModelComponent: [CheckpointComponent]])
+        -> CheckpointPlan
+    {
+        var plan = CheckpointPlan()
+        plan.components = components
+        plan.onDemandComponents = Set(components.keys)
+        return plan
+    }
+
     /// The namespaces of the components a load does not read now.
     private func unloadedNamespaces(excluded: Set<ModelComponent>, loading: ComponentLoading)
         -> [String]
@@ -118,6 +144,23 @@ extension CheckpointPlanProviding {
     /// The plan for a configuration of an unknown type, or `nil` when the model has another.
     fileprivate static func checkpointPlan(forAny configuration: Any) -> CheckpointPlan? {
         (configuration as? PlanConfiguration).map(checkpointPlan(for:))
+    }
+}
+
+/// A model that never reads some namespaces of its checkpoint, whatever its configuration, such
+/// as a multi-token prediction head that generation does not use.
+///
+/// The names are both what the loader skips and what the plan leaves out.
+public protocol UnreadNamespacesProviding: CheckpointPlanProviding {
+    /// The namespaces the model never reads, as the checkpoint names them.
+    static var unreadNamespaces: [String] { get }
+}
+
+extension UnreadNamespacesProviding {
+    public var excludedCheckpointNamespaces: [String] { Self.unreadNamespaces }
+
+    public static func checkpointPlan(for _: PlanConfiguration) -> CheckpointPlan {
+        .leavingOut(namespaces: unreadNamespaces)
     }
 }
 

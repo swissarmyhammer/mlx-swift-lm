@@ -858,15 +858,9 @@ extension DeepSeekV4Model {
     public var reasoningConfig: ReasoningConfig? { DeepSeekV4EncodingTokenizer.reasoningConfig }
 }
 
-extension DeepSeekV4Model: CheckpointPlanProviding {
+extension DeepSeekV4Model: UnreadNamespacesProviding {
+    public typealias PlanConfiguration = DeepSeekV4Configuration
+
     /// The multi-token prediction head, which generation does not use.
-    private static let predictionNamespaces = ["mtp"]
-
-    public var excludedCheckpointNamespaces: [String] { Self.predictionNamespaces }
-
-    public static func checkpointPlan(for _: DeepSeekV4Configuration) -> CheckpointPlan {
-        var plan = CheckpointPlan()
-        plan.unreadNamespaces = predictionNamespaces
-        return plan
-    }
+    public static let unreadNamespaces = ["mtp"]
 }

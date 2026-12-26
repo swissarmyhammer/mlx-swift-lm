@@ -1426,11 +1426,6 @@ public final class MistralLarge5Model: Module, LLMModel, KVCacheDimensionProvide
         return model.layers.map { $0.makeCache(usesPlan: usesPlan) }
     }
 
-    /// The MTP head, the vision encoder and its projector, which this text model never reads.
-    public var excludedCheckpointNamespaces: [String] {
-        MistralLarge5Checkpoint.excludedNamespaces
-    }
-
     /// Strips the `language_model` prefix from the tensors and from the per-layer quantization.
     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
         try checkpoint.mapNames(using: MistralLarge5Checkpoint.textNameMapping)
@@ -1486,10 +1481,9 @@ enum MistralLarge5Checkpoint {
         ])
 }
 
-extension MistralLarge5Model: CheckpointPlanProviding {
-    public static func checkpointPlan(for _: MistralLarge5Configuration) -> CheckpointPlan {
-        var plan = CheckpointPlan()
-        plan.unreadNamespaces = MistralLarge5Checkpoint.excludedNamespaces
-        return plan
-    }
+extension MistralLarge5Model: UnreadNamespacesProviding {
+    public typealias PlanConfiguration = MistralLarge5Configuration
+
+    /// The MTP head, the vision encoder and its projector, which this text model never reads.
+    public static var unreadNamespaces: [String] { MistralLarge5Checkpoint.excludedNamespaces }
 }

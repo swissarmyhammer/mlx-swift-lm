@@ -56,6 +56,20 @@ struct UnreadCheckpointTowersTests {
                     + #""vision_config": \#(qwen35VisionConfigJSON)}"#))
         try await expectUnread(["mtp.fc.weight", "language_model.mtp.norm.weight"], loading: model)
     }
+
+    /// ``UnreadNamespacesProviding`` states the names one time, for the loader and for the plan.
+    @Test func modelWithUnreadNamespacesSkipsThem() async throws {
+        let model = MiMoModel(
+            try decode(
+                MiMoConfiguration.self,
+                #"{"hidden_size": 16, "num_hidden_layers": 1, "intermediate_size": 32, "#
+                    + #""num_attention_heads": 2, "num_key_value_heads": 2, "rms_norm_eps": 1e-6, "#
+                    + #""vocab_size": 32}"#))
+        #expect(
+            MiMoModel.checkpointPlan(for: model.configuration).unreadNamespaces
+                == model.excludedCheckpointNamespaces)
+        try await expectUnread(["model.mtp_layers.0.input_layernorm.weight"], loading: model)
+    }
 }
 
 /// Saves the model's own tensors together with `unread`, then expects the model to load and

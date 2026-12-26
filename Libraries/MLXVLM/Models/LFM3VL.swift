@@ -268,9 +268,6 @@ extension LFM3VL: PreparedInputSplitting {
 
 extension LFM3VL: CheckpointPlanProviding {
     static func checkpointPlan(for _: LFM3VLConfiguration) -> CheckpointPlan {
-        var plan = CheckpointPlan()
-        plan.components = components
-        plan.onDemandComponents = [.vision]
-        return plan
+        .onDemand(components)
     }
 }

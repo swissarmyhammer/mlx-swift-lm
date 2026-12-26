@@ -1107,15 +1107,9 @@ extension NemotronHModel {
     }
 }
 
-extension NemotronHModel: CheckpointPlanProviding {
+extension NemotronHModel: UnreadNamespacesProviding {
+    public typealias PlanConfiguration = NemotronHConfiguration
+
     /// The multi-token prediction head, which generation does not use.
-    private static let predictionNamespaces = ["mtp"]
-
-    public var excludedCheckpointNamespaces: [String] { Self.predictionNamespaces }
-
-    public static func checkpointPlan(for _: NemotronHConfiguration) -> CheckpointPlan {
-        var plan = CheckpointPlan()
-        plan.unreadNamespaces = predictionNamespaces
-        return plan
-    }
+    public static let unreadNamespaces = ["mtp"]
 }

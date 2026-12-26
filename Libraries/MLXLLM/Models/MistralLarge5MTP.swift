@@ -339,11 +339,7 @@ extension MistralLarge5MTPConfiguration {
 }
 
 extension MistralLarge5MTPDraftModel: CheckpointPlanProviding {
-    /// The drafter keeps the tensors of the MTP head, and drops the target's in the same files.
     public static func checkpointPlan(for _: MistralLarge5Configuration) -> CheckpointPlan {
-        var plan = CheckpointPlan()
-        plan.requiredFiles = .indexedKeyPrefixes(checkpointPrefixes)
-        plan.drops = { name in !checkpointPrefixes.contains(where: name.hasPrefix) }
-        return plan
+        .keeping(prefixes: checkpointPrefixes)
     }
 }

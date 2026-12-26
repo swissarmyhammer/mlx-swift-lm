@@ -1797,9 +1797,6 @@ extension MuseGlimmer: HiddenStateLanguageModel, DFlash2Target {
 
 extension MuseGlimmer: CheckpointPlanProviding {
     public static func checkpointPlan(for _: MuseGlimmerConfiguration) -> CheckpointPlan {
-        var plan = CheckpointPlan()
-        plan.components = components
-        plan.onDemandComponents = [.vision]
-        return plan
+        .onDemand(components)
     }
 }

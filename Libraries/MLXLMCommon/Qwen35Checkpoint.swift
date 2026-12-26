@@ -67,11 +67,10 @@ package struct Qwen35CheckpointPolicy: Sendable {
 
     /// The plan of a drafter that reads the MTP head of a `modelType` checkpoint.
     package static func drafterPlan(modelType: String) -> CheckpointPlan {
-        var plan = CheckpointPlan()
         // The layout alone, not the convention of its norms, decides what the drafter reads.
-        plan.unreadNamespaces =
-            Self(modelType: modelType, preconvertedNorms: false).excludedCheckpointNamespaces
-        return plan
+        .leavingOut(
+            namespaces: Self(modelType: modelType, preconvertedNorms: false)
+                .excludedCheckpointNamespaces)
     }
 
     package static func targetWeights(_ weights: [String: MLXArray]) -> [String: MLXArray] {

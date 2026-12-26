@@ -968,15 +968,9 @@ extension Qwen3NextModel {
     public var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.tagged }
 }
 
-extension Qwen3NextModel: CheckpointPlanProviding {
+extension Qwen3NextModel: UnreadNamespacesProviding {
+    public typealias PlanConfiguration = Qwen3NextConfiguration
+
     /// The multi-token prediction head, which generation does not use.
-    private static let predictionNamespaces = ["mtp"]
-
-    public var excludedCheckpointNamespaces: [String] { Self.predictionNamespaces }
-
-    public static func checkpointPlan(for _: Qwen3NextConfiguration) -> CheckpointPlan {
-        var plan = CheckpointPlan()
-        plan.unreadNamespaces = predictionNamespaces
-        return plan
-    }
+    public static let unreadNamespaces = ["mtp"]
 }

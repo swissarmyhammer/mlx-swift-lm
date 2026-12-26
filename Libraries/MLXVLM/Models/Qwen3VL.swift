@@ -2154,9 +2154,6 @@ extension Qwen3VL {
 
 extension Qwen3VL: CheckpointPlanProviding {
     public static func checkpointPlan(for _: Qwen3VLConfiguration) -> CheckpointPlan {
-        var plan = CheckpointPlan()
-        plan.components = components
-        plan.onDemandComponents = [.vision]
-        return plan
+        .onDemand(components)
     }
 }
