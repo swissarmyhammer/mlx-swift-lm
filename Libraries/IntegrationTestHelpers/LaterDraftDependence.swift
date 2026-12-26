@@ -18,12 +18,13 @@ import MLXLMCommon
 ///   - tokens: The tokens of the verify: the bonus token and its drafts.
 ///   - shifts: The amounts that turn each later draft into another token.
 ///   - vocabularySize: The tokens of the vocabulary.
+///   - taps: The layers whose features the verify also returns for a draft, or `nil` for none.
 /// - Returns: One line for each dependence, and for each verify that did not read its own drafts;
 ///   none for a correct verify.
 /// - Throws: The error of the cache.
 public func laterDraftDependences(
     of model: any LanguageModel, after prompt: [Int], verifying tokens: [Int], shifts: [Int],
-    vocabularySize: Int
+    vocabularySize: Int, taps: [Int]? = nil
 ) throws -> [String] {
     let prefilled = try model.newCache(parameters: nil)
     eval(model(batch(prompt), cache: prefilled)[0, -1])
@@ -35,6 +36,7 @@ public func laterDraftDependences(
         var state = LMOutput.State()
         state[mtpEmitFlagKey] = true
         state[mtpVerifyKeepsSnapshotsKey] = true
+        state[mtpTargetLayerIdsKey] = taps
         let logits = model(
             LMInput.Text(tokens: batch(tokens[..<kept] + drafts)), cache: cache, state: state
         ).logits[0]

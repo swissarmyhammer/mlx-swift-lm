@@ -144,12 +144,15 @@ struct Qwen4ExpCompiledVerifyTests {
     ) async throws {
         let model = try await Qwen4ExpTinyFixture.model(build)
         for tokenCount in CompiledVerifyShape.tokenRange {
-            let dependences = try laterDraftDependences(
-                of: model, after: Self.prompt.prefix(promptTokenCount).map(Int.init),
-                verifying: Self.verifyTokens.prefix(tokenCount).map(Int.init),
-                shifts: Self.draftShifts,
-                vocabularySize: model.configuration.textConfiguration.vocabularySize)
-            #expect(dependences.isEmpty)
+            for taps in [nil, Qwen4ExpDFlash2Tests.taps] {
+                let dependences = try laterDraftDependences(
+                    of: model, after: Self.prompt.prefix(promptTokenCount).map(Int.init),
+                    verifying: Self.verifyTokens.prefix(tokenCount).map(Int.init),
+                    shifts: Self.draftShifts,
+                    vocabularySize: model.configuration.textConfiguration.vocabularySize,
+                    taps: taps)
+                #expect(dependences.isEmpty)
+            }
         }
         #expect(model.model.compiledVerifySegmentCount > 0)
     }
