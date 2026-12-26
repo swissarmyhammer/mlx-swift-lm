@@ -8,6 +8,7 @@ import MLXLMTestSupport
 import MLXNN
 import Testing
 import XCTest
+import os
 
 @testable import MLXLMCommon
 @testable import MLXVLM
@@ -976,40 +977,51 @@ struct Inkling2ProcessorTests {
 final class Inkling2PrefillMemoryTests: XCTestCase {
 
     /// A text prefill embeds each chunk on its own, so it never holds the whole prompt's
-    /// embeddings. With bounded caches, a 4 times longer prompt then raises the peak by much
-    /// less than its extra embeddings.
+    /// embeddings. With bounded caches, a 4 times longer prompt then holds the same memory after
+    /// each chunk.
+    ///
+    /// The test reads the memory held once the GPU has done a chunk, not the peak. The peak also
+    /// counts the temporaries of a chunk, which MLX frees when it hears that a command buffer is
+    /// done. On a loaded Mac that is late, and the peak of any prompt then rises to a multiple.
     func testTextPrefillHoldsTheEmbeddingsOfOneChunk() throws {
         let model = try Inkling2ModelTests.makeModel()
-        func peakGrowth(_ length: Int) throws -> Int {
+        func mostHeldBytes(_ length: Int) throws -> Int {
             let tokens = MLXArray((0 ..< length).map { Int32(($0 * 5 + 1) % 48) })
                 .reshaped(1, -1)
             let parameters = GenerateParameters(
                 kvCache: KVCacheConfiguration(capacity: try .init(maxTokens: 64)))
             let cache = try model.newCache(parameters: parameters)
             eval(tokens)
-            Memory.clearCache()
+            Stream.gpu.synchronize()
             let baseline = Memory.activeMemory
-            Memory.peakMemory = 0
+            let mostHeld = OSAllocatedUnfairLock(initialState: 0)
             let result = try model.prepare(
-                LMInput(tokens: tokens), cache: cache, state: nil, prefill: .init(stepSize: 64))
+                LMInput(tokens: tokens), cache: cache, state: nil,
+                prefill: .init(
+                    stepSize: 64,
+                    progress: { _, _ in
+                        Stream.gpu.synchronize()
+                        let held = Memory.activeMemory - baseline
+                        mostHeld.withLock { $0 = max($0, held) }
+                    }))
             guard case .logits(let output) = result else {
                 XCTFail("prepare did not return logits")
                 return 0
             }
             eval(output.logits)
-            return Memory.peakMemory - baseline
+            return mostHeld.withLock { $0 }
         }
-        // The peak is global to the process, and tests running in parallel can raise it, so
+        // Active memory is global to the process, and tests running in parallel can raise it, so
         // keep the lowest of a few runs.
-        func lowestPeakGrowth(_ length: Int) throws -> Int {
-            try (0 ..< 3).map { _ in try peakGrowth(length) }.min()!
+        func lowestHeldBytes(_ length: Int) throws -> Int {
+            try (0 ..< 3).map { _ in try mostHeldBytes(length) }.min()!
         }
         let (short, long) = (4_096, 16_384)
-        let shortGrowth = try lowestPeakGrowth(short)
-        let longGrowth = try lowestPeakGrowth(long)
+        let shortHeld = try lowestHeldBytes(short)
+        let longHeld = try lowestHeldBytes(long)
         let extraEmbeddingBytes = (long - short) * 64 * MemoryLayout<Float>.size
         XCTAssertLessThan(
-            longGrowth - shortGrowth, extraEmbeddingBytes / 2,
-            "peak grew by \(shortGrowth) bytes for \(short) tokens, \(longGrowth) for \(long)")
+            longHeld - shortHeld, extraEmbeddingBytes / 2,
+            "the prefill held \(shortHeld) bytes for \(short) tokens, \(longHeld) for \(long)")
     }
 }
