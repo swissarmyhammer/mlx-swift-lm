@@ -115,6 +115,15 @@ struct TranscriptConverter {
             let placeholder = replays ? reasoningOnlyTurn(of: entry) : nil
             guard var message = try placeholder ?? convert(entry: entry) else { continue }
             replay.settle(before: &message, in: &messages)
+            if case .toolCalls = entry, let answer = messages.last, answer.role == .assistant,
+                answer.tool == nil
+            {
+                // The text a model writes before its calls stands in the response entry of the
+                // same turn. The model wrote one turn, thus the history renders one.
+                messages.removeLast()
+                message.content = answer.content
+                message.reasoning = ReasoningReplay.joined(answer.reasoning, message.reasoning)
+            }
             messages.append(message)
             if message.role == .assistant {
                 replay.anchor = messages.count - 1
@@ -170,10 +179,11 @@ struct TranscriptConverter {
         ///
         /// - Parameters:
         ///   - earlier: The text so far, or `nil` when there is none.
-        ///   - later: The text that follows it.
-        /// - Returns: The joined text.
-        private static func joined(_ earlier: String?, _ later: String) -> String {
-            earlier.map { $0 + "\n" + later } ?? later
+        ///   - later: The text that follows it, or `nil` when there is none.
+        /// - Returns: The joined text, or `nil` when there is none.
+        static func joined(_ earlier: String?, _ later: String?) -> String? {
+            guard let earlier, let later else { return earlier ?? later }
+            return earlier + "\n" + later
         }
 
         /// Hands the pending text to `message` when it is an assistant
@@ -182,8 +192,7 @@ struct TranscriptConverter {
         mutating func settle(before message: inout Chat.Message, in messages: inout [Chat.Message])
         {
             if message.role == .assistant {
-                message.reasoning =
-                    pending.map { Self.joined(message.reasoning, $0) } ?? message.reasoning
+                message.reasoning = Self.joined(message.reasoning, pending)
                 pending = nil
             } else {
                 settle(in: &messages)
@@ -194,7 +203,7 @@ struct TranscriptConverter {
         /// Hands the pending text to the anchored assistant message, and drops
         /// it when no assistant message stands right before it.
         mutating func settle(in messages: inout [Chat.Message]) {
-            if let anchor, let pending {
+            if let anchor {
                 messages[anchor].reasoning = Self.joined(messages[anchor].reasoning, pending)
             }
             pending = nil

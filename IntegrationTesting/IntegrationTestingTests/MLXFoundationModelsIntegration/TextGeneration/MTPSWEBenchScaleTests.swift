@@ -521,9 +521,6 @@ struct MTPSWEBenchScaleTests {
             #expect(first.events.renderedTokenCount >= Self.minimumPromptTokenCount)
             // Each follow-up reuses the whole ledger of the turn before it, up to the seam of a
             // tool call, thus it feeds only its new messages.
-            //
-            // The MTP session fails this on turn 4: the executor drops the answer that the model
-            // writes before a tool call, so the next prompt lacks it (^2gfgv4v).
             for index in passes.indices.dropFirst() {
                 let (previous, next) = (passes[index - 1], passes[index])
                 #expect(

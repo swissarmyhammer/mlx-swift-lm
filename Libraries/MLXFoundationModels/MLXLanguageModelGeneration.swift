@@ -397,6 +397,13 @@ extension MLXLanguageModel.Executor {
         if result.endedInsideReasoning {
             await Self.emitIncompleteOutput(entryID: entryID, into: channel)
         } else if !result.toolCalls.isEmpty {
+            // What the model wrote beside its calls is part of its answer. The response entry of
+            // the turn stands before its tool-calls entry in the transcript. A typed answer has
+            // no place for it: the framework decodes each response text of a request with a
+            // schema, and throws on prose.
+            if schemaJSON == nil, result.responseText.contains(where: { !$0.isWhitespace }) {
+                await Self.emitResponse(result.responseText, entryID: entryID, into: channel)
+            }
             for call in result.toolCalls {
                 let argumentsData = try JSONEncoder().encode(
                     call.function.arguments)

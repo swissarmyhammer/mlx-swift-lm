@@ -549,6 +549,38 @@ struct TranscriptConverterTests {
     }
 
     @Test
+    func textBeforeToolCallsIsOneMessageWithThem() throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+
+        // The model answers and calls a tool in one turn. The history must render one turn too,
+        // or the next prompt parts from the tokens the prompt cache holds.
+        func text(_ content: String) -> Transcript.Segment {
+            .text(Transcript.TextSegment(content: content))
+        }
+        let toolCall = Transcript.ToolCall(
+            id: "call_1", toolName: "get_weather",
+            arguments: try GeneratedContent(json: #"{"location":"Paris"}"#))
+        let entries: [Transcript.Entry] = [
+            .prompt(Transcript.Prompt(segments: [text("Weather in Paris?")], responseFormat: nil)),
+            .reasoning(Transcript.Reasoning(segments: [text("I need the tool.")])),
+            .response(Transcript.Response(assetIDs: [], segments: [text("I look that up.")])),
+            .toolCalls(Transcript.ToolCalls(id: "tc_1", [toolCall])),
+            .toolOutput(
+                Transcript.ToolOutput(
+                    id: "call_1", toolName: "get_weather", segments: [text("18C")])),
+            .response(Transcript.Response(assetIDs: [], segments: [text("It is 18C.")])),
+        ]
+
+        let messages = try TranscriptConverter.mlxMessages(for: entries, reasoning: .everyTurn)
+
+        #expect(messages.map(\.role) == [.user, .assistant, .tool, .assistant])
+        #expect(messages[1].content == "I look that up.")
+        #expect(messages[1].reasoning == "I need the tool.")
+        #expect(messages[1].tool?.calls?.map(\.function.name) == ["get_weather"])
+        #expect(messages[3].content == "It is 18C.")
+    }
+
+    @Test
     func replayedReasoningRidesOnTheToolCallsThatFollowIt() throws {
         guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
 
