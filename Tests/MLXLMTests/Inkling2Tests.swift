@@ -600,6 +600,51 @@ struct Inkling2ModelTests {
         #expect(maxAbsoluteDifference(logits, withoutExperts) > Self.expertLogitEffect)
     }
 
+    /// The tiny target with its NVFP4 experts dequantized to plain float32 weights, loaded the way
+    /// a checkpoint of plain weights loads.
+    private static func makeModelWithPlainExperts() throws -> Inkling2 {
+        let model = try makeModel()
+        var weights = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+        for path in weights.keys.filter({ $0.contains(".mlp.experts.") && $0.hasSuffix(".scales") })
+            .map({ String($0.dropLast(".scales".count)) })
+        {
+            let weight = try #require(weights["\(path).weight"])
+            let scales = try #require(weights["\(path).scales"])
+            let globalScale = try #require(weights["\(path).global_scale"])
+            weights["\(path).weight"] = stacked(
+                (0 ..< weight.dim(0)).map {
+                    dequantized(
+                        weight[$0], scales: scales[$0], biases: nil, groupSize: 16, bits: 4,
+                        mode: .nvfp4, globalScale: globalScale[$0], dtype: .float32)
+                })
+            weights["\(path).scales"] = nil
+            weights["\(path).global_scale"] = nil
+        }
+        let checkpoint = try model.prepareCheckpoint(ModelCheckpoint(weights: weights))
+        try model.update(
+            parameters: ModuleParameters.unflattened(checkpoint.weights), verify: .all)
+        eval(model)
+        return model
+    }
+
+    @Test("Plain expert weights compute what their quantized form computes")
+    func plainExperts() throws {
+        let tokens = MLXArray((0 ..< 21).map { Int32(($0 * 7 + 3) % 48) }).reshaped(1, -1)
+        let quantized = try Self.makeModel()(tokens, cache: nil)
+        let model = try Self.makeModelWithPlainExperts()
+        #expect(maxAbsoluteDifference(model(tokens, cache: nil), quantized) < 1e-2)
+
+        let cache = try model.newCache(parameters: nil)
+        _ = model(tokens[0..., ..<5], cache: cache)
+        for position in 5 ..< 21 {
+            let step = position ..< (position + 1)
+            #expect(
+                maxAbsoluteDifference(
+                    model(tokens[0..., step], cache: cache), quantized[0..., step]) < 1e-2,
+                "position \(position)")
+        }
+    }
+
     @Test("Pinned keys keep their positions in the reference distances")
     func pinnedDistances() {
         let masks = Inkling2DecodeMasks()

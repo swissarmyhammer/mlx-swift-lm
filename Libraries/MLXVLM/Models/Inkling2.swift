@@ -480,13 +480,11 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider,
         let text = config.textConfiguration
         for layer in 0 ..< text.hiddenLayers {
             let path = "language_model.layers.\(layer).mlp.experts"
-            guard
-                let gateUp = Inkling2ExpertFormat(
-                    path: "\(path).gate_up_proj", weights: weights, inputDims: text.hiddenSize),
-                let down = Inkling2ExpertFormat(
-                    path: "\(path).down_proj", weights: weights,
-                    inputDims: text.intermediateSize)
-            else { continue }
+            guard weights["\(path).gate_up_proj.weight"] != nil else { continue }
+            let gateUp = Inkling2ExpertFormat(
+                path: "\(path).gate_up_proj", weights: weights, inputDims: text.hiddenSize)
+            let down = Inkling2ExpertFormat(
+                path: "\(path).down_proj", weights: weights, inputDims: text.intermediateSize)
             let mlp = languageModel.layers[layer].mlp
             if mlp.experts.gateUpProj.format != gateUp || mlp.experts.downProj.format != down {
                 let experts = Inkling2Experts(text, gateUp: gateUp, down: down)

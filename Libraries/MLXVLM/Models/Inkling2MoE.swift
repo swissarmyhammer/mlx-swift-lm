@@ -1,7 +1,6 @@
 // Copyright © 2026 Apple Inc.
 //
-// The sparse mixture of experts of Inkling 2: the router, the quantized experts and their decode
-// paths.
+// The sparse mixture of experts of Inkling 2: the router, the experts and their decode paths.
 
 import Foundation
 import MLX
@@ -41,45 +40,61 @@ private let residualAdd: @Sendable (MLXArray, MLXArray) -> MLXArray = compile(sh
     (residual + x.asType(.float32)).asType(x.dtype)
 }
 
-/// One projection of all experts, quantized in the checkpoint's own format.
+/// One projection of all experts, in the checkpoint's own format: quantized, or plain weights.
 final class Inkling2ExpertProjection: Module {
     @ParameterInfo var weight: MLXArray
-    @ParameterInfo var scales: MLXArray
+    @ParameterInfo var scales: MLXArray?
     @ParameterInfo var biases: MLXArray?
     @ParameterInfo(key: "global_scale") var globalScale: MLXArray?
 
-    let format: Inkling2ExpertFormat
+    /// The quantization of the weights, or `nil` for plain weights.
+    let format: Inkling2ExpertFormat?
 
-    init(experts: Int, inputDims: Int, outputDims: Int, format: Inkling2ExpertFormat) {
+    init(experts: Int, inputDims: Int, outputDims: Int, format: Inkling2ExpertFormat?) {
         self.format = format
-        let packed = inputDims * format.bits / UInt32.bitWidth
-        let groups = inputDims / format.groupSize
-        self._weight.wrappedValue = MLXArray.zeros([experts, outputDims, packed], dtype: .uint32)
-        let scaleType: DType = format.mode == .affine ? .bfloat16 : .uint8
-        self._scales.wrappedValue = MLXArray.zeros(
-            [experts, outputDims, groups], dtype: scaleType)
-        if format.mode == .affine {
-            self._biases.wrappedValue = MLXArray.zeros(
-                [experts, outputDims, groups], dtype: .bfloat16)
-        }
-        if format.hasGlobalScale {
-            self._globalScale.wrappedValue = MLXArray.ones([experts], dtype: .float32)
+        if let format {
+            let packed = inputDims * format.bits / UInt32.bitWidth
+            let groups = [experts, outputDims, inputDims / format.groupSize]
+            self._weight.wrappedValue = MLXArray.zeros(
+                [experts, outputDims, packed], dtype: .uint32)
+            self._scales.wrappedValue = MLXArray.zeros(
+                groups, dtype: format.mode == .affine ? .bfloat16 : .uint8)
+            if format.mode == .affine {
+                self._biases.wrappedValue = MLXArray.zeros(groups, dtype: .bfloat16)
+            }
+            if format.hasGlobalScale {
+                self._globalScale.wrappedValue = MLXArray.ones([experts], dtype: .float32)
+            }
+        } else {
+            self._weight.wrappedValue = MLXArray.zeros(
+                [experts, outputDims, inputDims], dtype: .bfloat16)
         }
         super.init()
         freeze()
     }
 
-    var tensors: Inkling2ExpertTensors {
-        .init(
+    /// The inputs of each expert that this process holds.
+    var inputDims: Int {
+        weight.dim(-1) * (format.map { UInt32.bitWidth / $0.bits } ?? 1)
+    }
+
+    /// The tensors the fused decode kernels read, or `nil` for plain weights.
+    var tensors: Inkling2ExpertTensors? {
+        guard let format, let scales else { return nil }
+        return .init(
             weight: weight, scales: scales, biases: biases, globalScale: globalScale,
             format: format)
     }
 
     func callAsFunction(_ x: MLXArray, _ indices: MLXArray, sorted: Bool) -> MLXArray {
-        gatherQuantizedMM(
-            x, weight, scales: scales, biases: biases, rhsIndices: indices, transpose: true,
-            groupSize: format.groupSize, bits: format.bits, mode: format.mode,
-            globalScale: globalScale, sortedIndices: sorted)
+        guard let tensors else {
+            return gatherMM(
+                x, weight.swappedAxes(-1, -2), rhsIndices: indices, sortedIndices: sorted)
+        }
+        return gatherQuantizedMM(
+            x, weight, scales: tensors.scales, biases: biases, rhsIndices: indices,
+            transpose: true, groupSize: tensors.format.groupSize, bits: tensors.format.bits,
+            mode: tensors.format.mode, globalScale: globalScale, sortedIndices: sorted)
     }
 }
 
@@ -141,8 +156,8 @@ final class Inkling2Experts: Module {
     private let softcaps: Inkling2ConstantBox
 
     init(
-        _ config: Inkling2TextConfiguration, gateUp: Inkling2ExpertFormat,
-        down: Inkling2ExpertFormat
+        _ config: Inkling2TextConfiguration, gateUp: Inkling2ExpertFormat?,
+        down: Inkling2ExpertFormat?
     ) {
         let (dims, hidden) = (config.hiddenSize, config.intermediateSize)
         _gateUpProj.wrappedValue = Inkling2ExpertProjection(
@@ -190,6 +205,24 @@ final class Inkling2Experts: Module {
         return (out.reshaped(-1, out.dim(-1)), inverseOrder)
     }
 
+    /// The tensors of both projections when the fused decode kernels take `rows` rows of
+    /// `expertsPerRow` experts each: up to the rows of a verify pass, so that each row of a
+    /// verify computes what a decode step of that row computes.
+    private func fusedDecodeTensors(
+        rows: Int, expertsPerRow: Int
+    ) -> (gateUp: Inkling2ExpertTensors, down: Inkling2ExpertTensors)? {
+        guard let gateUp = gateUpProj.tensors, let down = downProj.tensors else { return nil }
+        let (dims, hidden) = (down.weight.dim(1), gateUp.weight.dim(1) / gateUpRowsPerChannel)
+        guard rows <= Inkling2.speculativeVerifyPositions,
+            expertsPerRow <= Self.fusedDecodeMaximumExperts,
+            hidden.isMultiple(of: Self.fusedDecodeHiddenMultiple),
+            dims.isMultiple(of: Self.fusedDecodeWidthMultiple),
+            gateUp.supportsFusedDecode(inputDims: dims),
+            down.supportsFusedDecode(inputDims: hidden)
+        else { return nil }
+        return (gateUp, down)
+    }
+
     /// The layer output `residual + conv(sum(weights * experts(x)))` of one token per row and
     /// the next convolution state. Up to ``Inkling2/speculativeVerifyPositions`` rows run
     /// through the fused expert kernels.
@@ -197,16 +230,8 @@ final class Inkling2Experts: Module {
         _ x: MLXArray, indices: MLXArray, weights: MLXArray, residual: MLXArray, state: MLXArray,
         convolutionWeight: MLXArray
     ) -> (MLXArray, MLXArray) {
-        let (gateUp, down) = (gateUpProj.tensors, downProj.tensors)
-        let (dims, hidden) = (down.weight.dim(1), gateUp.weight.dim(1) / gateUpRowsPerChannel)
-        // Up to the rows of a verify pass, so that each row of a verify computes what a decode
-        // step of that row computes.
-        if indices.dim(0) <= Inkling2.speculativeVerifyPositions,
-            indices.dim(-1) <= Self.fusedDecodeMaximumExperts,
-            hidden.isMultiple(of: Self.fusedDecodeHiddenMultiple),
-            dims.isMultiple(of: Self.fusedDecodeWidthMultiple),
-            gateUp.supportsFusedDecode(inputDims: dims),
-            down.supportsFusedDecode(inputDims: hidden)
+        if let (gateUp, down) = fusedDecodeTensors(
+            rows: indices.dim(0), expertsPerRow: indices.dim(-1))
         {
             let activations = inkling2ExpertGateUp(
                 x, experts: gateUp, indices: indices, softcaps: softcaps.value)
@@ -225,14 +250,7 @@ final class Inkling2Experts: Module {
         _ x: MLXArray, logits: MLXArray, bias: MLXArray, topK: Int, scoreEps: Float,
         routeScale: Float, residual: MLXArray, state: MLXArray, convolutionWeight: MLXArray
     ) -> (MLXArray, MLXArray)? {
-        let (gateUp, down) = (gateUpProj.tensors, downProj.tensors)
-        let (dims, hidden) = (down.weight.dim(1), gateUp.weight.dim(1) / gateUpRowsPerChannel)
-        guard logits.dim(0) <= Inkling2.speculativeVerifyPositions,
-            topK <= Self.fusedDecodeMaximumExperts,
-            hidden.isMultiple(of: Self.fusedDecodeHiddenMultiple),
-            dims.isMultiple(of: Self.fusedDecodeWidthMultiple),
-            gateUp.supportsFusedDecode(inputDims: dims),
-            down.supportsFusedDecode(inputDims: hidden)
+        guard let (gateUp, down) = fusedDecodeTensors(rows: logits.dim(0), expertsPerRow: topK)
         else { return nil }
         let routed = inkling2RoutedExpertGateUp(
             x, experts: gateUp, logits: logits, bias: bias, topK: topK, scoreEps: scoreEps,

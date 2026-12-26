@@ -141,12 +141,11 @@ extension Inkling2DecoderLayer {
         try TensorParallel.requireWholeRows(
             experts.gateUpProj.weight.dim(Inkling2TensorParallelPlan.gateUpRowAxis),
             at: "mlp.experts.gate_up_proj", across: plan.groupSize)
-        let down = experts.downProj.format
-        let packedInputs = experts.downProj.weight.dim(Inkling2TensorParallelPlan.downInputAxis)
         try TensorParallel.requireWholeInputs(
-            packedInputs * UInt32.bitWidth / down.bits,
-            quantization: TensorParallel.QuantizationGroups(
-                mode: down.mode, bits: down.bits, groupSize: down.groupSize),
+            experts.downProj.inputDims,
+            quantization: experts.downProj.format.map {
+                .init(mode: $0.mode, bits: $0.bits, groupSize: $0.groupSize)
+            },
             at: "mlp.experts.down_proj", across: plan.groupSize)
     }
 
