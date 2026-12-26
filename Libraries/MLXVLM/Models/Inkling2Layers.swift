@@ -169,10 +169,19 @@ func rowwiseMatvecInput(_ x: MLXArray) -> MLXArray {
     return concatenated([rows, rows], axis: 1)[0..., ..<1, 0...]
 }
 
+/// `matmul` over the rows of `x`, `[L, 1, N]`, each row of a speculative verify pass with the bits
+/// of a decode step over that row alone: the matmul over one row sums in another order than the
+/// one over several. A call with more rows is a prefill, and takes one matmul.
+func rowwiseMatmul(_ x: MLXArray, _ matrix: MLXArray) -> MLXArray {
+    let rows = x.reshaped(-1, 1, x.dim(-1))
+    guard rows.dim(0) <= Inkling2.speculativeVerifyPositions else { return matmul(rows, matrix) }
+    return concatenated((0 ..< rows.dim(0)).map { matmul(rows[$0 ..< $0 + 1], matrix) })
+}
+
 /// The projection of the rows of a speculative verify pass by `layer`, each row with the bits of
 /// a decode step over that row alone.
 ///
-/// The rows run through ``MultiRowQuantizedMatvec`` when it reads `layer` for this many rows,
+/// The rows of a dense layer take ``rowwiseMatmul(_:_:)``. Those of a quantized one run through ``MultiRowQuantizedMatvec`` when it reads `layer` for this many rows,
 /// which reads the weights one time for every row; else each row takes its own matvec through
 /// ``rowwiseMatvecInput(_:)``, which reads the weights again for each row.
 ///
@@ -182,6 +191,9 @@ func rowwiseMatvecInput(_ x: MLXArray) -> MLXArray {
 /// - Returns: the projection of each row, `[L, 1, N]`.
 func rowwiseProjection(_ x: MLXArray, by layer: any UnaryLayer) -> MLXArray {
     if layer is any Inkling2RowwiseLayer { return layer(x) }
+    if let layer = layer as? Linear, !(layer is QuantizedLinear), layer.bias == nil {
+        return rowwiseMatmul(x, layer.weight.T)
+    }
     guard let layer = layer as? Linear, MultiRowQuantizedMatvec.canRun(x, layer) else {
         return layer(rowwiseMatvecInput(x))
     }

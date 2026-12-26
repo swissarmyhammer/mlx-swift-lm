@@ -69,8 +69,10 @@ final class Inkling2CodedLinear: Linear, Inkling2RowwiseLayer {
         let correction = correction.map {
             (
                 factor: $0.factor,
-                inputs: matmul(x.asType(rotated.dtype), $0.inputs.asType(rotated.dtype).T)
-                    .reshaped(rows, -1)
+                inputs: rowwiseMatmul(
+                    x.asType(rotated.dtype), $0.inputs.asType(rotated.dtype).T
+                )
+                .reshaped(rows, -1)
             )
         }
         let product: MLXArray
@@ -144,8 +146,7 @@ final class Inkling2CodedHead: Module, Inkling2RowwiseLayer {
                 fourBit.products(rotated, outputDType: x.dtype),
                 threeBit.products(rotated, outputDType: x.dtype),
                 trellis.products(rotated, outputDType: x.dtype),
-                // One matvec a row, as the coded tiers take.
-                matmul(rows.expandedDimensions(axis: 1), plain.asType(x.dtype).T).squeezed(axis: 1),
+                rowwiseMatmul(rows, plain.asType(x.dtype).T).squeezed(axis: 1),
             ], axis: -1)
         return logits.take(rowOfToken, axis: -1)
             .reshaped(Array(x.shape.dropLast()) + [rowOfToken.dim(0)])

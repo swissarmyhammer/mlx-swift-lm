@@ -17,9 +17,9 @@ enum Inkling2CodedCheckpoint {
     static var vocabulary: Int { tierRows.reduce(0, +) }
 
     private static let layers = 4
-    /// More than one batch of unpacked experts. Every token takes all of them, so that rounding
-    /// flips no routing.
-    private static let experts = Inkling2CodedPath.unpackedExperts + 1
+    /// Two batches of unpacked experts, and a count the router kernel reads. Every token
+    /// takes all of them, so that rounding flips no routing.
+    private static let experts = Inkling2CodedPath.unpackedExperts * 2
     private static let hidden = 576
     private static let blocks = 9
     private static let heads = (count: 2, keys: 1, width: 128, relative: 16)

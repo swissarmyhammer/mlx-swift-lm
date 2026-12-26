@@ -121,6 +121,36 @@ struct Inkling2CodedModelTests {
         }
     }
 
+    /// The small dense matrices beside the coded ones round differently when several rows take
+    /// one matmul, but only in a few rows of a hundred, so the test runs many sequences. Each
+    /// stays inside the sliding window, past which a verify pass adds in another order.
+    @Test("A verify pass computes the logits of decode steps bit for bit")
+    func verifyPass() throws {
+        let model = try Self.load(Inkling2CodedCheckpoint.tensors(seed: 3))
+        var generator = SeededGenerator(seed: 7)
+        let (prompt, count) = (4, 8)
+
+        /// The logits of the tokens after the prompt, `width` tokens a pass.
+        func logits(_ tokens: MLXArray, width: Int) throws -> MLXArray {
+            let cache = try model.newCache(parameters: nil)
+            eval(model(tokens[0..., ..<prompt], cache: cache))
+            return concatenated(
+                stride(from: prompt, to: count, by: width).map {
+                    let logits = model(tokens[0..., $0 ..< $0 + width], cache: cache)
+                    eval(logits)
+                    return logits
+                }, axis: 1)
+        }
+        for _ in 0 ..< 24 {
+            let vocabulary = Int32(Inkling2CodedCheckpoint.vocabulary)
+            let tokens = MLXArray(
+                (0 ..< count).map { _ in Int32.random(in: 0 ..< vocabulary, using: &generator) },
+                [1, count])
+            let steps = try logits(tokens, width: 1)
+            #expect(arrayEqual(steps, try logits(tokens, width: 4)).item(Bool.self))
+        }
+    }
+
     @Test("A lookup decodes the rows of every tier")
     func embedding() throws {
         let tensors = Inkling2CodedCheckpoint.tensors(seed: 5)
