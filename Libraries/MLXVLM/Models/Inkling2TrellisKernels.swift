@@ -62,45 +62,13 @@ struct Inkling2TrellisExpertTensors {
     fileprivate var inputs: [MLXArray] { [payload, layout, scales, codewords] }
 }
 
-// MARK: - Rotation
-
-/// The orthogonal input basis of trellis-coded matrices: signs and a Hadamard transform of each
-/// of nine blocks, then a 9 by 9 mix of the blocks.
-///
-/// All experts of a layer share one basis, so rotating the input once stands in for rotating
-/// every decoded matrix back.
-struct Inkling2TrellisRotation {
-    /// float32, one ±1 per input.
-    let signs: MLXArray
-    /// float32 `[9, 9]`, orthogonal.
-    let mix: MLXArray
-
-    /// `x`, shaped `[..., D]`, in the basis of the coded weights.
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let (blocks, width) = (mix.dim(0), x.dim(-1))
-        precondition(
-            width.isMultiple(of: blocks * metalSimdWidth)
-                && SignedBlockHadamard.isValidBlockSize(width / blocks),
-            "a rotation takes a power of two inputs a block, at least one a lane")
-        let threads = blocks * metalSimdWidth
-        return Inkling2TrellisKernels.rotation(
-            [x, signs, mix],
-            template: [("T", x.dtype), ("BLOCKS", blocks), ("N", width / blocks)],
-            grid: (threads, x.size / width, 1), threadGroup: (threads, 1, 1),
-            outputShapes: [x.shape], outputDTypes: [x.dtype])[0]
-    }
-}
-
 // MARK: - Kernels
 
 /// The decoder: one simdgroup takes one ring of tiles, and each lane one of its 32 rows.
 ///
 /// Sums within a tile stay in 16 bits for 16-bit activations; the tiles add up in 32.
 private let trellisHeader =
-    inkling2SwiGLUHeader + """
-        template <typename T> struct trellis_scalar { using type = half; };
-        template <> struct trellis_scalar<float> { using type = float; };
-
+    inkling2SwiGLUHeader + inkling2CodedScalarHeader + """
         inline half4 trellis_unpack(uint codeword, half) { return unpack_snorm4x8_to_half(codeword); }
         inline float4 trellis_unpack(uint codeword, float) { return unpack_snorm4x8_to_float(codeword); }
 
@@ -173,7 +141,7 @@ private let trellisHeader =
         inline float trellis_ring_dot(
             uint rate, const device uint* matrix, uint band, uint ring, const device T* x, uint row,
             const device uint* codewords) {
-            using A = typename trellis_scalar<T>::type;
+            using A = typename coded_scalar<T>::type;
             const device uint* tiles = matrix + (band * TILES + ring * 9) * 16 * rate;
             const device T* v = x + ring * 576;
             switch (rate) {
@@ -185,37 +153,6 @@ private let trellisHeader =
             }
         }
         """
-
-/// One threadgroup a row: each simdgroup transforms one block, then mixes one block of the output.
-private let trellisRotationSource = """
-        constexpr int R = N / 32;
-        const uint lane = thread_index_in_simdgroup;
-        const uint block = simdgroup_index_in_threadgroup;
-        const size_t row = size_t(threadgroup_position_in_grid.y) * BLOCKS * N;
-        threadgroup float blocks[BLOCKS * N];
-        float v[R];
-        #pragma clang loop unroll(full)
-        for (int r = 0; r < R; r++) {
-            const uint c = block * N + r * 32 + lane;
-            v[r] = float(x[row + c]) * signs[c];
-        }
-        hadamard_butterflies<32>(v, lane);
-        #pragma clang loop unroll(full)
-        for (int r = 0; r < R; r++) {
-            blocks[block * N + r * 32 + lane] = v[r];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float scale = 1.0f / metal::precise::sqrt(float(N));
-        #pragma clang loop unroll(full)
-        for (int r = 0; r < R; r++) {
-            const uint c = r * 32 + lane;
-            float sum = 0.0f;
-            for (int b = 0; b < BLOCKS; b++) {
-                sum += mix[block * BLOCKS + b] * blocks[b * N + c];
-            }
-            out[row + block * N + c] = T(sum * scale);
-        }
-    """
 
 /// One threadgroup per 32 channels of one routed expert: the rings of its gate rows, then those
 /// of its up rows, which follow all gate rows in the matrix.
@@ -239,8 +176,8 @@ private let trellisGateUpSource = """
                 dots[i / RINGS] += sums[i * 32 + lane];
             }
             const device half* s = scales + size_t(e) * 2 * I + c;
-            const float gate = float(T(dots[0] * float(s[0]) * unit[0]));
-            const float up = float(T(dots[1] * float(s[I]) * unit[0]));
+            const float gate = dots[0] * float(s[0]) * unit[0];
+            const float up = dots[1] * float(s[I]) * unit[0];
             act[size_t(slot) * I + c] = T(inkling2_softcapped_swiglu(gate, up, caps[0], caps[1]));
         }
     """
@@ -272,18 +209,14 @@ private let trellisDownSource = """
                 for (int i = 0; i < RINGS; i++) {
                     dot += sums[(k * RINGS + i) * 32 + lane];
                 }
-                sum += float(T(dot * routed[k * 32 + lane])) * weights[row * KE + k];
+                sum += dot * routed[k * 32 + lane] * weights[row * KE + k];
             }
-            out[size_t(row) * D + d] = T(sum);
+            out[size_t(row) * D + d] = OUT(sum);
         }
     """
 
 private enum Inkling2TrellisKernels {
     private static let experts = ["payload", "layout", "scales", "codewords", "indices"]
-
-    static let rotation = MLXFast.metalKernel(
-        name: "inkling2_trellis_rotation", inputNames: ["x", "signs", "mix"],
-        outputNames: ["out"], source: trellisRotationSource, header: signedBlockHadamardHeader)
 
     static let gateUp = MLXFast.metalKernel(
         name: "inkling2_trellis_gate_up", inputNames: ["x"] + experts + ["caps", "unit"],
@@ -338,18 +271,21 @@ func inkling2TrellisExpertGateUp(
 ///   - activations: `[B, K, I]`, in the basis of the coded weights.
 ///   - indices: uint32 `[B, K]`.
 ///   - weights: float32 `[B, K]`.
+///   - outputDType: the type of the sums.
 /// - Returns: `[B, D]`.
 func inkling2TrellisExpertDown(
     _ activations: MLXArray, experts: Inkling2TrellisExpertTensors, indices: MLXArray,
-    weights: MLXArray
+    weights: MLXArray, outputDType: DType
 ) -> MLXArray {
     let (rows, k, inner) = activations.shape3
     let outputs = experts.scales.dim(1)
     let threads = k * Inkling2TrellisKernels.rings(columns: inner) * metalSimdWidth
     return Inkling2TrellisKernels.down(
         [activations] + experts.inputs + [indices, weights, Inkling2TrellisKernels.unit],
-        template: [("T", activations.dtype), ("I", inner), ("D", outputs), ("KE", k)],
+        template: [
+            ("T", activations.dtype), ("OUT", outputDType), ("I", inner), ("D", outputs), ("KE", k),
+        ],
         grid: (outputs / Inkling2TrellisFormat.tileRows * threads, rows, 1),
         threadGroup: (threads, 1, 1),
-        outputShapes: [[rows, outputs]], outputDTypes: [activations.dtype])[0]
+        outputShapes: [[rows, outputs]], outputDTypes: [outputDType])[0]
 }
