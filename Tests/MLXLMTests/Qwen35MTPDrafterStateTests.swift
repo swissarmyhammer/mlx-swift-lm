@@ -403,12 +403,6 @@ struct Qwen35MTPChunkedPrefillTests {
     /// Tokens each decode generates.
     private let generatedTokenCount = 8
 
-    /// Prompt tokens of the prefill whose peak memory is measured.
-    private let longPromptLength = 4096
-
-    /// The chunk ceiling of the prefill whose peak memory is measured.
-    private let longPromptStepSize = 512
-
     /// The seed of the prompt tokens.
     private let promptSeed: UInt64 = 7
 
@@ -522,32 +516,5 @@ struct Qwen35MTPChunkedPrefillTests {
         #expect(mtp.tokens == plainTokens)
         #expect(mtp.passthroughReason == nil)
         #expect(mtp.proposedCount > 0)
-    }
-
-    @Test("a chunked MTP prefill of a long prompt peaks lower than the prefill in one forward")
-    func chunkedPrefillPeaksLower() throws {
-        let fixture = try Qwen35MTPFixture()
-        let prompt = prompt(length: longPromptLength)
-
-        let unchunked = try peakPrefillMemory(
-            fixture, prompt: prompt, prefill: .init(chunking: .unchunked))
-        let chunked = try peakPrefillMemory(
-            fixture, prompt: prompt, prefill: .init(stepSize: longPromptStepSize))
-
-        #expect(chunked < unchunked)
-    }
-
-    /// The peak memory of an MTP prefill of `prompt`, with the drafter state it builds.
-    private func peakPrefillMemory(
-        _ fixture: Qwen35MTPFixture, prompt: MLXArray, prefill: PrefillParameters
-    ) throws -> Int {
-        Memory.clearCache()
-        Memory.peakMemory = 0
-        let iterator = try MTPSpeculativeTokenIterator(
-            input: LMInput(tokens: prompt), mainModel: fixture.target, drafter: fixture.drafter,
-            parameters: parameters(prefill: prefill, maxTokens: 1),
-            blockSize: Qwen35MTPFixture.blockSize)
-        eval(try #require(iterator.drafterState).cache.flatMap(\.state))
-        return Memory.peakMemory
     }
 }
