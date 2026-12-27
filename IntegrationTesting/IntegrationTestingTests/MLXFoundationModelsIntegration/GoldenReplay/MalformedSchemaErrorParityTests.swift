@@ -65,12 +65,8 @@ extension ModelLoadingSuite.MalformedSchemaErrorParityTests {
 
         let container = try await loadTestModelContainer(id: TestFixtures.defaultModelID)
         try await container.perform { context in
-            let vocab = TokenizerVocabExtractor.extractForGrammar(from: context.tokenizer)
             let tokenizer = try GrammarTokenizer(
-                vocab: vocab.vocab,
-                vocabType: vocab.vocabType,
-                eosTokenId: Int32(context.tokenizer.eosTokenId ?? 0)
-            )
+                tokenizer: context.tokenizer, configuration: context.configuration)
 
             for (index, entry) in Self.malformedSchemas.enumerated() {
                 // Each malformed schema must throw. Anything else — a

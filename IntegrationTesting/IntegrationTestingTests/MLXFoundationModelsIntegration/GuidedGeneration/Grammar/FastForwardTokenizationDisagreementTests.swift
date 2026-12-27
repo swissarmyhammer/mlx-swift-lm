@@ -125,7 +125,7 @@ extension ModelLoadingSuite.FastForwardTokenizationDisagreementTests {
     private struct GemmaSeeds: Sendable {
         let vocab: [String]
         let vocabType: VocabType
-        let eosTokenId: Int32
+        let stopTokenIDs: Set<Int>
         let seedTokenId: Int32
     }
 
@@ -159,7 +159,7 @@ extension ModelLoadingSuite.FastForwardTokenizationDisagreementTests {
             return GemmaSeeds(
                 vocab: gemmaVocab.vocab,
                 vocabType: gemmaVocab.vocabType,
-                eosTokenId: Int32(gemmaContext.tokenizer.eosTokenId ?? 0),
+                stopTokenIDs: gemmaContext.stopTokenIDs,
                 seedTokenId: Int32(firstId)
             )
         }
@@ -168,7 +168,7 @@ extension ModelLoadingSuite.FastForwardTokenizationDisagreementTests {
             let grammarTokenizer = try GrammarTokenizer(
                 vocab: seeds.vocab,
                 vocabType: seeds.vocabType,
-                eosTokenId: seeds.eosTokenId
+                stopTokenIDs: seeds.stopTokenIDs
             )
 
             // Cross-wire: GrammarTokenizer is Gemma, hostTokenizer is Qwen.

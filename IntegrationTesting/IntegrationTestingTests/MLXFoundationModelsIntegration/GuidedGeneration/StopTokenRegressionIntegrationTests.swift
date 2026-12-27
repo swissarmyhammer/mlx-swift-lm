@@ -37,10 +37,7 @@ extension ModelLoadingSuite.StopTokenRegressionIntegrationTests {
     func gemmaStopSetIncludesEndOfTurn() async throws {
         guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
         try await withContext(modelID: TestFixtures.gemmaModelID) { tokenizer, configuration in
-            let stopSet = GuidedGenerationLoop.buildStopTokenIDs(
-                tokenizer: tokenizer,
-                configuration: configuration
-            )
+            let stopSet = configuration.stopTokenIDs(for: tokenizer)
 
             // <eos> (primary EOS) must remain.
             #expect(
@@ -64,10 +61,7 @@ extension ModelLoadingSuite.StopTokenRegressionIntegrationTests {
         guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
         try await withContext(modelID: TestFixtures.defaultModelID) {
             tokenizer, configuration in
-            let stopSet = GuidedGenerationLoop.buildStopTokenIDs(
-                tokenizer: tokenizer,
-                configuration: configuration
-            )
+            let stopSet = configuration.stopTokenIDs(for: tokenizer)
 
             #expect(
                 stopSet.contains(151645),
@@ -91,12 +85,10 @@ extension ModelLoadingSuite.StopTokenRegressionIntegrationTests {
                     "Test fixture tokenizer is missing <|endoftext|>; cannot verify union")
                 return
             }
-            let baseline = GuidedGenerationLoop.buildStopTokenIDs(
-                tokenizer: tokenizer, configuration: configuration)
+            let baseline = configuration.stopTokenIDs(for: tokenizer)
             var extendedConfig = configuration
             extendedConfig.extraEOSTokens.insert("<|endoftext|>")
-            let extended = GuidedGenerationLoop.buildStopTokenIDs(
-                tokenizer: tokenizer, configuration: extendedConfig)
+            let extended = extendedConfig.stopTokenIDs(for: tokenizer)
             #expect(extended.contains(extraTokenID))
             #expect(extended == baseline.union([extraTokenID]))
             // The cached configuration is a separate value; mutating the copy
@@ -105,16 +97,14 @@ extension ModelLoadingSuite.StopTokenRegressionIntegrationTests {
         }
     }
 
-    /// Two `buildStopTokenIDs` calls with the same inputs produce the same
+    /// Two `stopTokenIDs(for:)` calls with the same inputs produce the same
     /// stop set — the function is a pure projection of tokenizer + config.
-    @Test("buildStopTokenIDs is deterministic for identical inputs")
-    func buildStopTokenIDsIsDeterministic() async throws {
+    @Test("stopTokenIDs(for:) is deterministic for identical inputs")
+    func stopTokenIDsAreDeterministic() async throws {
         guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
         try await withContext(modelID: TestFixtures.gemmaModelID) { tokenizer, configuration in
-            let baseline = GuidedGenerationLoop.buildStopTokenIDs(
-                tokenizer: tokenizer, configuration: configuration)
-            let repeated = GuidedGenerationLoop.buildStopTokenIDs(
-                tokenizer: tokenizer, configuration: configuration)
+            let baseline = configuration.stopTokenIDs(for: tokenizer)
+            let repeated = configuration.stopTokenIDs(for: tokenizer)
             #expect(baseline == repeated)
         }
     }

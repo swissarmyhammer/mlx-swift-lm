@@ -69,12 +69,8 @@ extension ModelLoadingSuite.ToolCallRoundTripTests {
 
         let container = try await loadTestModelContainer(id: TestFixtures.defaultModelID)
         try await container.perform { context in
-            let vocab = TokenizerVocabExtractor.extractForGrammar(from: context.tokenizer)
             let tokenizer = try GrammarTokenizer(
-                vocab: vocab.vocab,
-                vocabType: vocab.vocabType,
-                eosTokenId: Int32(context.tokenizer.eosTokenId ?? 0)
-            )
+                tokenizer: context.tokenizer, configuration: context.configuration)
 
             // fastForward: false so commitToken advances exactly one
             // token without auto-emitting jump-forward ids. Compile-time

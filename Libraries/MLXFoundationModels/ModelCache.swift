@@ -230,17 +230,14 @@ actor ModelCache {
     /// Gets or creates a cached GrammarTokenizer for the given model.
     func makeGrammarTokenizer(
         modelID: String,
-        tokenizer: any Tokenizer
+        tokenizer: any Tokenizer,
+        configuration: ModelConfiguration
     ) throws -> GrammarTokenizer {
         if let cached = grammarTokenizers[modelID] {
             return cached
         }
-        let vocabulary = TokenizerVocabExtractor.extractForGrammar(from: tokenizer)
         let grammarTokenizer = try GrammarTokenizer(
-            vocab: vocabulary.vocab,
-            vocabType: vocabulary.vocabType,
-            eosTokenId: Int32(tokenizer.eosTokenId ?? 0)
-        )
+            tokenizer: tokenizer, configuration: configuration)
         grammarTokenizers[modelID] = grammarTokenizer
         return grammarTokenizer
     }
@@ -256,14 +253,15 @@ actor ModelCache {
     /// Gets or creates the cached tokenizer-derived logit biases for a model.
     func makeTokenizerBias(
         modelID: String,
-        tokenizer: any Tokenizer
+        tokenizer: any Tokenizer,
+        configuration: ModelConfiguration
     ) -> TokenizerBias {
         if let cached = tokenizerBiases[modelID] {
             return cached
         }
         let closing = ClosingTokenBias.compute(
             tokenizer: tokenizer,
-            eosTokenId: tokenizer.eosTokenId
+            stopTokenIDs: configuration.stopTokenIDs(for: tokenizer)
         )
         let (whitespace, whitespaceTokenIDs) = WhitespaceTokenBias.compute(
             tokenizer: tokenizer

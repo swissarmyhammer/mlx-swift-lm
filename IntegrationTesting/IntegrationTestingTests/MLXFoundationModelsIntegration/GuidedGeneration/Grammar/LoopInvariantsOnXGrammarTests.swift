@@ -58,12 +58,8 @@ extension ModelLoadingSuite.LoopInvariantsOnXGrammarTests {
         let container = try await loadTestModelContainer(id: TestFixtures.gemmaModelID)
 
         try await container.perform { context in
-            let vocab = TokenizerVocabExtractor.extractForGrammar(from: context.tokenizer)
             let tokenizer = try GrammarTokenizer(
-                vocab: vocab.vocab,
-                vocabType: vocab.vocabType,
-                eosTokenId: Int32(context.tokenizer.eosTokenId ?? 0)
-            )
+                tokenizer: context.tokenizer, configuration: context.configuration)
             let constraint = try GrammarConstraint(
                 tokenizer: tokenizer,
                 jsonSchema: #"{"type":"object"}"#

@@ -286,18 +286,22 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
     /// Gets or creates a cached GrammarTokenizer for the given model.
     static func makeGrammarTokenizer(
         modelID: String,
-        tokenizer: any Tokenizer
+        tokenizer: any Tokenizer,
+        configuration: ModelConfiguration
     ) async throws -> GrammarTokenizer {
-        try await cache.makeGrammarTokenizer(modelID: modelID, tokenizer: tokenizer)
+        try await cache.makeGrammarTokenizer(
+            modelID: modelID, tokenizer: tokenizer, configuration: configuration)
     }
 
     /// Gets the cached per-model tokenizer-derived logit biases (closing +
     /// whitespace), computing them on first use.
     static func makeTokenizerBias(
         modelID: String,
-        tokenizer: any Tokenizer
+        tokenizer: any Tokenizer,
+        configuration: ModelConfiguration
     ) async -> TokenizerBias {
-        await cache.makeTokenizerBias(modelID: modelID, tokenizer: tokenizer)
+        await cache.makeTokenizerBias(
+            modelID: modelID, tokenizer: tokenizer, configuration: configuration)
     }
 
     /// Gets a constraint over a cached compiled grammar (compiling it on first use).
@@ -736,9 +740,13 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
         // per-request schema/tool grammar that prewarm doesn't possess — a
         // pre-built constraint would land under a key no real respond() reads.
         try Task.checkCancellation()
-        let tokenizer = await container.tokenizer
-        _ = try await Self.makeGrammarTokenizer(
-            modelID: modelID, tokenizer: tokenizer)
+        do {
+            _ = try await Self.makeGrammarTokenizer(
+                modelID: modelID, tokenizer: container.tokenizer,
+                configuration: container.configuration)
+        } catch GrammarError.missingStopToken {
+            // The model still answers in plain text. A guided call throws this error itself.
+        }
 
         // The MTP drafter loads here too, once, into the same model cache a
         // later `respond` reads.

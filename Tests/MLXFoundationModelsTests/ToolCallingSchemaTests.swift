@@ -470,7 +470,7 @@ struct ToolCallingSchemaTests {
         return try GrammarTokenizer(
             vocab: vocab,
             vocabType: .byteFallback,
-            eosTokenId: Int32(vocabSize - 1)
+            stopTokenIDs: [vocabSize - 1]
         )
     }
 }

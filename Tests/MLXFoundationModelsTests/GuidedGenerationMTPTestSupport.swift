@@ -117,7 +117,7 @@ struct GuidedFixtureGrammar {
         rules = GuidedDecisionRules(
             constraint: parts.constraint, maxTokens: Self.maxTokens,
             vocabSize: parts.vocabSize, logitDim: Qwen35MTPFixture.vocabularySize,
-            stopTokenIDs: Set([tokenizer.eosTokenId].compactMap { $0 }),
+            stopTokenIDs: parts.stopTokenIDs,
             unknownTokenID: tokenizer.unknownTokenId,
             completionReserve: 0, hardReserve: 0, closingBias: nil, whitespaceBias: nil,
             whitespaceTokenIDs: [], stringTokens: .empty)
@@ -181,19 +181,22 @@ struct GuidedFixtureRun {
         let whitespaceBias: MLXArray
         let whitespaceTokenIDs: Set<Int>
         let stringTokens: JSONStringTokens
+        let stopTokenIDs: Set<Int>
 
-        /// Compiles `schema` over `tokenizer`, with fast-forward on.
-        init(schema: String, tokenizer: any Tokenizer) throws {
-            let vocabulary = TokenizerVocabExtractor.extractForGrammar(from: tokenizer)
+        /// Compiles `schema` for a model of `tokenizer` and `configuration`, with fast-forward on.
+        init(
+            schema: String, tokenizer: any Tokenizer,
+            configuration: ModelConfiguration = ModelConfiguration(id: "fixture")
+        ) throws {
             let grammarTokenizer = try GrammarTokenizer(
-                vocab: vocabulary.vocab, vocabType: vocabulary.vocabType,
-                eosTokenId: Int32(tokenizer.eosTokenId ?? 0))
+                tokenizer: tokenizer, configuration: configuration)
+            stopTokenIDs = configuration.stopTokenIDs(for: tokenizer)
             constraint = try GrammarConstraint(
                 tokenizer: grammarTokenizer, jsonSchema: schema, fastForward: true,
                 hostTokenizer: tokenizer)
             vocabSize = Int(grammarTokenizer.vocabSize)
             closingBias = ClosingTokenBias.compute(
-                tokenizer: tokenizer, eosTokenId: tokenizer.eosTokenId)
+                tokenizer: tokenizer, stopTokenIDs: stopTokenIDs)
             (whitespaceBias, whitespaceTokenIDs) = WhitespaceTokenBias.compute(tokenizer: tokenizer)
             stringTokens = JSONStringTokens.compute(tokenizer: tokenizer)
         }
@@ -215,6 +218,8 @@ struct GuidedFixtureRun {
     ///   - bufferPoolClearing: The cadence that clears the MLX pool as tokens are emitted.
     ///   - prefill: The prompt prefill parameters.
     ///   - image: The image the prompt marks, or `nil`.
+    ///   - tokenizer: The tokenizer of the model.
+    ///   - eosTokenIds: The stop tokens the model configuration states.
     /// - Returns: What the generation wrote.
     /// - Throws: An error of the generation other than running out of budget.
     static func generate(
@@ -224,15 +229,17 @@ struct GuidedFixtureRun {
         sink: GuidedGenerationDiagnosticSink = GuidedGenerationDiagnosticSink(),
         bufferPoolClearing: GenerationBufferPoolClearing = GenerationBufferPoolClearing(),
         prefill: PrefillParameters = .init(),
-        image: LMInput.ProcessedImage? = nil
+        image: LMInput.ProcessedImage? = nil,
+        tokenizer: ToolCallAlphabetTokenizer = ToolCallAlphabetTokenizer(),
+        eosTokenIds: Set<Int> = []
     ) throws -> GuidedFixtureRun {
-        let tokenizer = ToolCallAlphabetTokenizer()
-        var context = fixture.makeModelContext()
+        var context = fixture.makeModelContext(eosTokenIds: eosTokenIds)
         context.tokenizer = tokenizer
         if let target {
             context.model = target
         }
-        let grammar = try Grammar(schema: schema, tokenizer: tokenizer)
+        let grammar = try Grammar(
+            schema: schema, tokenizer: tokenizer, configuration: context.configuration)
         let promptTokens = MLXArray(prompt.map(Int32.init))
         let speculation = blockSize.map {
             MTPSpeculation(

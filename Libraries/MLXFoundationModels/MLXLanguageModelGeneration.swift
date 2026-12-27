@@ -1238,7 +1238,8 @@ extension MLXLanguageModel.Executor {
         defer { RespondStepTimes.current?.recordGrammarSetup(since: setupStart) }
         let grammarTokenizer = try await MLXLanguageModel.makeGrammarTokenizer(
             modelID: modelID,
-            tokenizer: context.tokenizer)
+            tokenizer: context.tokenizer,
+            configuration: context.configuration)
         let constraint = try await MLXLanguageModel.makeConstraint(
             modelID: modelID,
             kind: kind,
@@ -1248,7 +1249,8 @@ extension MLXLanguageModel.Executor {
             fastForward: true)
         let bias = await MLXLanguageModel.makeTokenizerBias(
             modelID: modelID,
-            tokenizer: context.tokenizer)
+            tokenizer: context.tokenizer,
+            configuration: context.configuration)
         let reserves = closingReserves(
             structuralReserve: CompletionReserve.estimate(
                 schemaJSON: reserveSchemaJSON,

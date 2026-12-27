@@ -5,12 +5,9 @@ import Testing
 
 @testable import MLXGuidedGeneration
 
-/// Model-free regression tests pinning the contract that `GuidedGenerationLoop`
-/// sources its stop-token set entirely from the `ModelConfiguration` it is
-/// handed — `extraEOSTokens` (string → id via the tokenizer) and `eosTokenIds`
-/// (inserted directly) — plus the tokenizer's primary EOS. These lock the
-/// behavior preserved when the per-call stop-token threading was removed:
-/// the configuration is the single place stop tokens are carried.
+/// Model-free tests of the one stop set of a model: `ModelConfiguration.stopTokenIDs(for:)`
+/// joins `extraEOSTokens` (string → id via the tokenizer), `eosTokenIds` (inserted directly)
+/// and the tokenizer's primary EOS, and a grammar needs at least one of them.
 @Suite
 struct StopTokenSourceTests {
 
@@ -43,8 +40,7 @@ struct StopTokenSourceTests {
         let tokenizer = ListTokenizer(tokens: ["a", "<end_of_turn>", "b"], eosID: nil)
         let config = ModelConfiguration(id: "test", extraEOSTokens: ["<end_of_turn>"])
 
-        let stop = GuidedGenerationLoop.buildStopTokenIDs(
-            tokenizer: tokenizer, configuration: config)
+        let stop = config.stopTokenIDs(for: tokenizer)
 
         #expect(stop == [1])  // only the configured extra token; ids 0 ("a") and 2 ("b") excluded
     }
@@ -55,8 +51,7 @@ struct StopTokenSourceTests {
         var config = ModelConfiguration(id: "test")
         config.eosTokenIds = [99, 100]
 
-        let stop = GuidedGenerationLoop.buildStopTokenIDs(
-            tokenizer: tokenizer, configuration: config)
+        let stop = config.stopTokenIDs(for: tokenizer)
 
         #expect(stop.contains(99))
         #expect(stop.contains(100))
@@ -67,8 +62,7 @@ struct StopTokenSourceTests {
         let tokenizer = ListTokenizer(tokens: ["a", "</s>"], eosID: 1)
         let config = ModelConfiguration(id: "test")
 
-        let stop = GuidedGenerationLoop.buildStopTokenIDs(
-            tokenizer: tokenizer, configuration: config)
+        let stop = config.stopTokenIDs(for: tokenizer)
 
         #expect(stop == [1])  // empty config ⇒ tokenizer EOS is the only stop id
     }
@@ -80,11 +74,23 @@ struct StopTokenSourceTests {
         var config = ModelConfiguration(id: "test", extraEOSTokens: ["<end_of_turn>"])
         config.eosTokenIds = [99]
 
-        let stop = GuidedGenerationLoop.buildStopTokenIDs(
-            tokenizer: tokenizer, configuration: config)
+        let stop = config.stopTokenIDs(for: tokenizer)
 
         #expect(stop.contains(1))  // extraEOSTokens → "<end_of_turn>"
         #expect(stop.contains(2))  // tokenizer EOS → "</s>"
         #expect(stop.contains(99))  // eosTokenIds direct
+    }
+
+    @Test("a model without a stop token in its vocabulary gets no grammar", arguments: [[], [99]])
+    func missingStopTokenThrows(eosTokenIds: Set<Int>) throws {
+        let tokenizer = ListTokenizer(tokens: ["{", "}"], eosID: nil)
+        let config = ModelConfiguration(id: "org/endless", eosTokenIds: eosTokenIds)
+
+        let error = #expect(throws: GrammarError.self) {
+            try GrammarTokenizer(tokenizer: tokenizer, configuration: config)
+        }
+        let message = try #require(error?.errorDescription)
+        #expect(message.contains("org/endless"))
+        #expect(message.contains("eos_token_id"))
     }
 }

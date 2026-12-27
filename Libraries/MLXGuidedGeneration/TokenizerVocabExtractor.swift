@@ -29,7 +29,6 @@ public enum TokenizerVocabExtractor {
     struct VocabData {
         let tokenBytes: [UInt8]
         let tokenLens: [UInt32]
-        let eosToken: UInt32
         let vocabSize: Int
     }
 
@@ -40,8 +39,6 @@ public enum TokenizerVocabExtractor {
     /// - Replaces `\u{2581}` with ASCII space (0x20)
     /// - Decodes `<0xNN>` byte-fallback tokens to their literal byte value
     static func extract(from tokenizer: any Tokenizer) -> VocabData {
-        let eosToken = UInt32(tokenizer.eosTokenId ?? 0)
-
         // Discover vocab size by scanning token IDs
         var vocabSize = 0
         while tokenizer.convertIdToToken(vocabSize) != nil {
@@ -68,7 +65,6 @@ public enum TokenizerVocabExtractor {
         return VocabData(
             tokenBytes: allBytes,
             tokenLens: lens,
-            eosToken: eosToken,
             vocabSize: vocabSize
         )
     }

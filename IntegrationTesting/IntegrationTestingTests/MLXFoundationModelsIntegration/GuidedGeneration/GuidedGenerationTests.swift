@@ -329,7 +329,8 @@ extension ModelLoadingSuite.GuidedGenerationTests {
         let raw: String = try await container.perform { context in
             let grammarTokenizer = try await MLXLanguageModel.makeGrammarTokenizer(
                 modelID: modelID,
-                tokenizer: context.tokenizer
+                tokenizer: context.tokenizer,
+                configuration: context.configuration
             )
             let constraint = try GrammarConstraint(
                 tokenizer: grammarTokenizer,
@@ -346,7 +347,7 @@ extension ModelLoadingSuite.GuidedGenerationTests {
 
             let closingBias = ClosingTokenBias.compute(
                 tokenizer: context.tokenizer,
-                eosTokenId: context.tokenizer.eosTokenId
+                stopTokenIDs: context.stopTokenIDs
             )
             let (whitespaceBias, whitespaceTokenIDs) = WhitespaceTokenBias.compute(
                 tokenizer: context.tokenizer
@@ -495,7 +496,8 @@ extension ModelLoadingSuite.GuidedGenerationTests {
         let raw: String = try await container.perform { context in
             let grammarTokenizer = try await MLXLanguageModel.makeGrammarTokenizer(
                 modelID: modelID,
-                tokenizer: context.tokenizer
+                tokenizer: context.tokenizer,
+                configuration: context.configuration
             )
             let constraint = try GrammarConstraint(
                 tokenizer: grammarTokenizer,
@@ -515,7 +517,7 @@ extension ModelLoadingSuite.GuidedGenerationTests {
 
             let closingBias = ClosingTokenBias.compute(
                 tokenizer: context.tokenizer,
-                eosTokenId: context.tokenizer.eosTokenId
+                stopTokenIDs: context.stopTokenIDs
             )
             let (whitespaceBias, whitespaceTokenIDs) = WhitespaceTokenBias.compute(
                 tokenizer: context.tokenizer

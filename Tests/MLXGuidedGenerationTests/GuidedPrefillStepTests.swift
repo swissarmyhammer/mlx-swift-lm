@@ -36,7 +36,7 @@ struct GuidedPrefillStepTests {
             }
             let grammarTokenizer = try GrammarTokenizer(
                 vocab: vocabulary, vocabType: .byteFallback,
-                eosTokenId: Int32(GuidedByteTokenizer.eosTokenID))
+                stopTokenIDs: [GuidedByteTokenizer.eosTokenID])
             let constraint = try GrammarConstraint(
                 tokenizer: grammarTokenizer, grammar: grammar, fastForward: false,
                 hostTokenizer: tokenizer)

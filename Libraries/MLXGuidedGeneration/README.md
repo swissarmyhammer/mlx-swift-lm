@@ -62,16 +62,11 @@ let container = try await #huggingFaceLoadModelContainer(
 let output = try await container.perform { context in
     let tokenizer = context.tokenizer
 
-    // 1. Extract the vocab in the shape XGrammar expects.
-    let grammarVocab = TokenizerVocabExtractor.extractForGrammar(from: tokenizer)
-
-    // 2. Build a grammar tokenizer.
+    // 1. Build a grammar tokenizer from the vocabulary and the stop tokens of the model.
     let grammarTokenizer = try GrammarTokenizer(
-        vocab: grammarVocab.vocab,
-        vocabType: grammarVocab.vocabType,
-        eosTokenId: Int32(tokenizer.eosTokenId ?? 0))
+        tokenizer: tokenizer, configuration: context.configuration)
 
-    // 3. Compile a JSON Schema into a constraint.
+    // 2. Compile a JSON Schema into a constraint.
     let schema = #"{"type":"object","properties":{"name":{"type":"string"},"knownFor":{"type":"string"}}}"#
     let constraint = try GrammarConstraint(
         tokenizer: grammarTokenizer,
@@ -79,7 +74,7 @@ let output = try await container.perform { context in
         fastForward: true,
         hostTokenizer: tokenizer)
 
-    // 4. Run the guided loop, collecting the constrained output.
+    // 3. Run the guided loop, collecting the constrained output.
     let input = try await context.processor.prepare(
         input: UserInput(prompt: "Suggest a Chicago neighborhood to explore, as JSON."))
     var output = ""

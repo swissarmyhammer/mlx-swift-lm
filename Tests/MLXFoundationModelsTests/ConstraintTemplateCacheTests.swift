@@ -23,7 +23,7 @@ extension FoundationModelsCacheTests {
 
         private func makeTokenizer() throws -> GrammarTokenizer {
             let vocab: [String] = (0 ..< 256).map { String(format: "<0x%02X>", $0) }
-            return try GrammarTokenizer(vocab: vocab, vocabType: .byteFallback, eosTokenId: 255)
+            return try GrammarTokenizer(vocab: vocab, vocabType: .byteFallback, stopTokenIDs: [255])
         }
 
         @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)

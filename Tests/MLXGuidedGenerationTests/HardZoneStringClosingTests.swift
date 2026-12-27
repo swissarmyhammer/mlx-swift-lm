@@ -80,7 +80,7 @@ private struct HardZoneDriver {
         let host = CharacterTokenizer()
         let vocabulary = (0 ..< Self.vocabularySize).map { String(format: "<0x%02X>", $0) }
         let grammarTokenizer = try GrammarTokenizer(
-            vocab: vocabulary, vocabType: .byteFallback, eosTokenId: Int32(CharacterTokenizer.eos))
+            vocab: vocabulary, vocabType: .byteFallback, stopTokenIDs: [CharacterTokenizer.eos])
         let constraint = try GrammarConstraint(
             tokenizer: grammarTokenizer, jsonSchema: schema, fastForward: fastForward,
             hostTokenizer: host)
@@ -90,7 +90,7 @@ private struct HardZoneDriver {
             logitDim: Self.vocabularySize, stopTokenIDs: [CharacterTokenizer.eos],
             unknownTokenID: nil, completionReserve: Self.maxTokens, hardReserve: Self.maxTokens,
             closingBias: ClosingTokenBias.compute(
-                tokenizer: host, eosTokenId: CharacterTokenizer.eos),
+                tokenizer: host, stopTokenIDs: [CharacterTokenizer.eos]),
             whitespaceBias: whitespaceBias, whitespaceTokenIDs: whitespaceTokenIDs,
             stringTokens: JSONStringTokens.compute(tokenizer: host))
         position = try rules.startPosition()

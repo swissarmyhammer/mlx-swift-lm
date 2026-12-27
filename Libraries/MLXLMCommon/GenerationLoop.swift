@@ -11,40 +11,6 @@ struct SynchronousGenerationLoopResult {
     let info: GenerateCompletionInfo
 }
 
-/// Builds the set of token IDs that end a generation.
-///
-/// Pulls from three sources, all required for chat-tuned models to stop correctly:
-///
-/// 1. `modelConfiguration.eosTokenIds`, loaded from `config.json` and
-///    `generation_config.json` at model-load time. Chat models like Gemma 3 ship
-///    `eos_token_id` as an array (e.g. `[1, 106]` for `<eos>` + `<end_of_turn>`); this source is
-///    the only way to pick up the turn-ender when the tokenizer's primary EOS is the completion
-///    EOS.
-/// 2. `tokenizer.eosTokenId`, the tokenizer's single primary EOS.
-/// 3. `modelConfiguration.extraEOSTokens`, token strings from registry entries (e.g.
-///    `["<end_of_turn>"]` on some Gemma variants). Callers needing extra stop tokens add them
-///    here, not as a per-call argument.
-///
-/// - Parameters:
-///   - modelConfiguration: The configuration of the model.
-///   - tokenizer: The tokenizer of the model.
-/// - Returns: The stop token IDs.
-package func buildStopTokenIds(
-    modelConfiguration: ModelConfiguration,
-    tokenizer: any Tokenizer
-) -> Set<Int> {
-    var stopTokenIds = modelConfiguration.eosTokenIds
-    if let tokenizerEOS = tokenizer.eosTokenId {
-        stopTokenIds.insert(tokenizerEOS)
-    }
-    for token in modelConfiguration.extraEOSTokens {
-        if let id = tokenizer.convertTokenToId(token) {
-            stopTokenIds.insert(id)
-        }
-    }
-    return stopTokenIds
-}
-
 /// Whether `token` ends a generation.
 private func isStopToken(_ token: Int, tokenizer: Tokenizer, stopTokenIds: Set<Int>) -> Bool {
     token == tokenizer.unknownTokenId || stopTokenIds.contains(token)
@@ -425,10 +391,7 @@ private func runTokenLoop<Handler: TokenLoopHandler, Collector: GeneratedTokenCo
     var discardedStopToken: Int?
     let tracksReasoningTokenCount = iterator.reasoningTokenCount != nil
 
-    var stopTokenIds = buildStopTokenIds(
-        modelConfiguration: modelConfiguration,
-        tokenizer: tokenizer
-    )
+    var stopTokenIds = modelConfiguration.stopTokenIDs(for: tokenizer)
     stopTokenIds.formUnion(handler.additionalStopTokenIDs)
 
     // Dispatches a newly generated (non-stop) token through the handler,

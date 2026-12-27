@@ -43,7 +43,7 @@ struct GuidedForwardStateTests {
             let tokenizer = GuidedByteTokenizer()
             let vocabulary = (0 ..< 256).map { String(format: "<0x%02X>", $0) }
             let grammarTokenizer = try GrammarTokenizer(
-                vocab: vocabulary, vocabType: .byteFallback, eosTokenId: 255)
+                vocab: vocabulary, vocabType: .byteFallback, stopTokenIDs: [255])
             let grammar = #"root ::= "{\"key\":\"" ("A" | "B") "\"}""#
             let constraint = try GrammarConstraint(
                 tokenizer: grammarTokenizer, grammar: grammar, fastForward: fastForward,

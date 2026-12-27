@@ -207,8 +207,7 @@ public enum GuidedGenerationLoop {
         let rules = GuidedDecisionRules(
             constraint: constraint, maxTokens: maxTokens, vocabSize: vocabSize,
             logitDim: logitDim,
-            stopTokenIDs: buildStopTokenIDs(
-                tokenizer: context.tokenizer, configuration: context.configuration),
+            stopTokenIDs: context.stopTokenIDs,
             unknownTokenID: context.tokenizer.unknownTokenId,
             completionReserve: completionReserve, hardReserve: hardReserve,
             closingBias: closingBias, whitespaceBias: whitespaceBias,
@@ -342,14 +341,6 @@ public enum GuidedGenerationLoop {
     /// - Returns: The tokens of the next forward, the decided token first.
     static func modelFeed(sampled: Int32, fastForward: [Int32]) -> [Int32] {
         [sampled] + fastForward
-    }
-
-    /// The set of token ids that terminate generation: the stop set of every generation path.
-    static func buildStopTokenIDs(
-        tokenizer: any Tokenizer,
-        configuration: ModelConfiguration
-    ) -> Set<Int> {
-        buildStopTokenIds(modelConfiguration: configuration, tokenizer: tokenizer)
     }
 
     /// Apply an optional processor, then a *prebuilt* grammar mask and optional bias to logits,

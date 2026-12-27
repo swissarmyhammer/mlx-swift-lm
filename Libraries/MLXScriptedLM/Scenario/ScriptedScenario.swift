@@ -62,8 +62,7 @@ public struct ScriptedScenario {
             wrapping: try innerModel(tokenizer.vocabulary.size),
             scripts: try TurnScripts(
                 transcript: transcript, tokenizer: tokenizer,
-                stopTokens: configuration.eosTokenIds.union(
-                    configuration.extraEOSTokens.compactMap(tokenizer.convertTokenToId))),
+                stopTokens: configuration.stopTokenIDs(for: tokenizer)),
             margin: margin)
 
         self.transcript = transcript

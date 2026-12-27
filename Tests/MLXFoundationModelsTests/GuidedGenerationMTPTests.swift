@@ -80,6 +80,27 @@ struct GuidedGenerationMTPTests {
         #expect(speculative.sink.decisions == plain.sink.decisions)
     }
 
+    /// A checkpoint without a `tokenizer_config.json` states its stop tokens in the model
+    /// configuration alone. Its output ends where the JSON ends, and token 0, the ordinary
+    /// character `{` here, is no stop token.
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    @Test(arguments: [nil] + Self.blockSizes)
+    func theStopTokensOfTheConfigurationEndTheOutput(blockSize: Int?) throws {
+        // Two characters that no name or value of the schema needs.
+        let stopTokens = ["K", "M"].compactMap(ToolCallAlphabetTokenizer.alphabet.firstIndex)
+        let run = try GuidedFixtureRun.generate(
+            schema: GuidedFixtureSchema.activity.json, prompt: Self.prompt,
+            fixture: Qwen35MTPFixture(drafter: .independent), blockSize: blockSize,
+            tokenBudget: 256, tokenizer: ToolCallAlphabetTokenizer(eosToken: nil),
+            eosTokenIds: Set(stopTokens))
+
+        #expect(!run.incomplete)
+        #expect(throws: Never.self) {
+            try JSONSerialization.jsonObject(with: Data(run.text.utf8))
+        }
+        #expect((run.sink.draftedTokenCount > 0) == (blockSize != nil))
+    }
+
     // MARK: - Matcher rollback
 
     /// A rollback of drafts that forced no tokens restores the mask of the position before them.

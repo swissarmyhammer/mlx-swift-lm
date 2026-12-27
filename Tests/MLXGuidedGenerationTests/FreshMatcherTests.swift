@@ -12,7 +12,7 @@ struct FreshMatcherTests {
 
     private func makeByteFallbackTokenizer() throws -> GrammarTokenizer {
         let vocab: [String] = (0 ..< 256).map { String(format: "<0x%02X>", $0) }
-        return try GrammarTokenizer(vocab: vocab, vocabType: .byteFallback, eosTokenId: 255)
+        return try GrammarTokenizer(vocab: vocab, vocabType: .byteFallback, stopTokenIDs: [255])
     }
 
     private func allows(_ mask: MaskResult, _ token: Int) -> Bool {

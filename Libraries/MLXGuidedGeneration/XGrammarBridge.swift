@@ -14,6 +14,9 @@ import MLXLMCommon
 // MARK: - Errors
 
 public enum GrammarError: Error {
+    /// The model states no stop token inside its vocabulary, so a grammar has no way to end an
+    /// output. The string is the name of the model.
+    case missingStopToken(model: String)
     /// `xg_tokenizer_info_new` returned a non-OK status. The string is
     /// the thread-local `xg_last_error_message()` captured at the
     /// failure site, or a fallback if no message surfaced.
@@ -51,6 +54,20 @@ public enum GrammarError: Error {
     case forkFailed(String)
 }
 
+extension GrammarError: LocalizedError {
+    public var errorDescription: String? {
+        switch self {
+        case .missingStopToken(let model):
+            "\(model) states no stop token, so guided generation cannot end an output. "
+                + "State eos_token_id in its config.json or generation_config.json."
+        case .tokenizerCreationFailed(let detail), .constraintCompilationFailed(let detail),
+            .invalidJSONSchema(let detail), .maskComputationFailed(let detail),
+            .commitFailed(let detail), .rollbackFailed(let detail), .forkFailed(let detail):
+            detail
+        }
+    }
+}
+
 // MARK: - GrammarTokenizer
 
 /// Swift wrapper around `XGTokenizerInfo*`. Manages C pointer lifetime
@@ -78,13 +95,13 @@ public final class GrammarTokenizer: @unchecked Sendable {
     ///     `.byteFallback` applies SentencePiece `<0xNN>` + `▁`
     ///     decoding; `.byteLevel` applies GPT-2 `bytes_to_unicode`
     ///     decoding.
-    ///   - eosTokenId: End-of-sequence token ID, registered as a stop
-    ///     token on the xgrammar TokenizerInfo.
-    public init(vocab: [String], vocabType: VocabType, eosTokenId: Int32) throws {
+    ///   - stopTokenIDs: The tokens that end an output. The grammar
+    ///     allows them once the output is complete and nowhere else.
+    public init(vocab: [String], vocabType: VocabType, stopTokenIDs: Set<Int>) throws {
         self.vocabSize = vocab.count
 
         var info: OpaquePointer?
-        let stopTokens: [Int32] = [eosTokenId]
+        let stopTokens = stopTokenIDs.sorted().map(Int32.init)
 
         let status: XGStatus = vocab.withCStringPointers { ptrs in
             stopTokens.withUnsafeBufferPointer { stopBuf in
@@ -106,6 +123,27 @@ public final class GrammarTokenizer: @unchecked Sendable {
             throw GrammarError.tokenizerCreationFailed(detail)
         }
         self.pointer = ptr
+    }
+
+    /// Construct a tokenizer from the vocabulary of a model and the stop
+    /// tokens that the model states.
+    ///
+    /// - Parameters:
+    ///   - tokenizer: The tokenizer of the model.
+    ///   - configuration: The configuration of the model.
+    /// - Throws: ``GrammarError/missingStopToken(model:)`` when no stop
+    ///   token of the model is in its vocabulary.
+    public convenience init(
+        tokenizer: any MLXLMCommon.Tokenizer, configuration: ModelConfiguration
+    ) throws {
+        let vocabulary = TokenizerVocabExtractor.extractForGrammar(from: tokenizer)
+        let stopTokenIDs = configuration.stopTokenIDs(for: tokenizer)
+            .filter(vocabulary.vocab.indices.contains)
+        guard !stopTokenIDs.isEmpty else {
+            throw GrammarError.missingStopToken(model: configuration.name)
+        }
+        try self.init(
+            vocab: vocabulary.vocab, vocabType: vocabulary.vocabType, stopTokenIDs: stopTokenIDs)
     }
 
     deinit {

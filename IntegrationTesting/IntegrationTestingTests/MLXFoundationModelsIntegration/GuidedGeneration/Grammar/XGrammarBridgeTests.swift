@@ -79,7 +79,7 @@ extension ModelLoadingSuite.XGrammarBridgeTests {
             let tokenizer = try GrammarTokenizer(
                 vocab: vocab.vocab,
                 vocabType: vocab.vocabType,
-                eosTokenId: Int32(fixture.eosTokenId)
+                stopTokenIDs: [fixture.eosTokenId]
             )
 
             #expect(
@@ -110,7 +110,7 @@ extension ModelLoadingSuite.XGrammarBridgeTests {
             let tokenizer = try GrammarTokenizer(
                 vocab: vocab.vocab,
                 vocabType: vocab.vocabType,
-                eosTokenId: Int32(fixture.eosTokenId)
+                stopTokenIDs: [fixture.eosTokenId]
             )
 
             #expect(
@@ -154,7 +154,7 @@ extension ModelLoadingSuite.XGrammarBridgeTests {
             let tokenizer = try GrammarTokenizer(
                 vocab: vocab.vocab,
                 vocabType: vocab.vocabType,
-                eosTokenId: Int32(fixture.eosTokenId)
+                stopTokenIDs: [fixture.eosTokenId]
             )
             let constraint = try GrammarConstraint(
                 tokenizer: tokenizer,
@@ -251,7 +251,7 @@ extension ModelLoadingSuite.XGrammarBridgeTests {
             let tokenizer = try GrammarTokenizer(
                 vocab: vocab.vocab,
                 vocabType: vocab.vocabType,
-                eosTokenId: Int32(fixture.eosTokenId)
+                stopTokenIDs: [fixture.eosTokenId]
             )
             return try GrammarConstraint(
                 tokenizer: tokenizer,
@@ -345,7 +345,7 @@ extension ModelLoadingSuite.XGrammarBridgeTests {
             return try GrammarTokenizer(
                 vocab: vocab.vocab,
                 vocabType: vocab.vocabType,
-                eosTokenId: Int32(fixture.eosTokenId)
+                stopTokenIDs: [fixture.eosTokenId]
             )
         }
 

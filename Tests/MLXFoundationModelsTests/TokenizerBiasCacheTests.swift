@@ -24,11 +24,13 @@ extension FoundationModelsCacheTests {
             let tok = CountingTokenizer(tokens: ["a", "b", "}", "\n"])
             let id = "org/bias-\(UUID().uuidString)"
 
-            _ = await MLXLanguageModel.makeTokenizerBias(modelID: id, tokenizer: tok)
+            _ = await MLXLanguageModel.makeTokenizerBias(
+                modelID: id, tokenizer: tok, configuration: .init(id: "bias"))
             let afterFirst = tok.idLookupCount
             #expect(afterFirst > 0, "first call must scan the vocab")
 
-            _ = await MLXLanguageModel.makeTokenizerBias(modelID: id, tokenizer: tok)
+            _ = await MLXLanguageModel.makeTokenizerBias(
+                modelID: id, tokenizer: tok, configuration: .init(id: "bias"))
             #expect(
                 tok.idLookupCount == afterFirst,
                 "second call for the same model must hit the cache, not rescan")
@@ -42,9 +44,11 @@ extension FoundationModelsCacheTests {
             let idA = "org/bias-a-\(UUID().uuidString)"
             let idB = "org/bias-b-\(UUID().uuidString)"
 
-            _ = await MLXLanguageModel.makeTokenizerBias(modelID: idA, tokenizer: tok)
+            _ = await MLXLanguageModel.makeTokenizerBias(
+                modelID: idA, tokenizer: tok, configuration: .init(id: "bias"))
             let afterA = tok.idLookupCount
-            _ = await MLXLanguageModel.makeTokenizerBias(modelID: idB, tokenizer: tok)
+            _ = await MLXLanguageModel.makeTokenizerBias(
+                modelID: idB, tokenizer: tok, configuration: .init(id: "bias"))
             #expect(
                 tok.idLookupCount > afterA,
                 "a new modelID must trigger a fresh vocab scan")
@@ -60,12 +64,14 @@ extension FoundationModelsCacheTests {
                 let tok = CountingTokenizer(tokens: ["a", "b", "}", "\n"])
                 let id = "org/bias-evictall-\(UUID().uuidString)"
 
-                _ = await MLXLanguageModel.makeTokenizerBias(modelID: id, tokenizer: tok)
+                _ = await MLXLanguageModel.makeTokenizerBias(
+                    modelID: id, tokenizer: tok, configuration: .init(id: "bias"))
                 let afterFirst = tok.idLookupCount
 
                 await MLXLanguageModel.evictAll()
 
-                _ = await MLXLanguageModel.makeTokenizerBias(modelID: id, tokenizer: tok)
+                _ = await MLXLanguageModel.makeTokenizerBias(
+                    modelID: id, tokenizer: tok, configuration: .init(id: "bias"))
                 #expect(
                     tok.idLookupCount > afterFirst,
                     "evictAll() must drop the cached bias so the next call rescans")
@@ -90,25 +96,29 @@ extension FoundationModelsCacheTests {
                         configuration: configuration, progress: progress)
                 })
 
-            _ = await MLXLanguageModel.makeTokenizerBias(modelID: idA, tokenizer: tokA)
+            _ = await MLXLanguageModel.makeTokenizerBias(
+                modelID: idA, tokenizer: tokA, configuration: .init(id: "bias"))
             let afterFirstA = tokA.idLookupCount
 
             // Model B — a bystander whose bias must survive model A's eviction.
             let tokB = CountingTokenizer(tokens: ["x", "y", "}", "\n"])
             let idB = "org/bias-evict-b-\(UUID().uuidString)"
-            _ = await MLXLanguageModel.makeTokenizerBias(modelID: idB, tokenizer: tokB)
+            _ = await MLXLanguageModel.makeTokenizerBias(
+                modelID: idB, tokenizer: tokB, configuration: .init(id: "bias"))
             let afterFirstB = tokB.idLookupCount
 
             await model.evict()
 
             // A's bias must be gone — next call rescans.
-            _ = await MLXLanguageModel.makeTokenizerBias(modelID: idA, tokenizer: tokA)
+            _ = await MLXLanguageModel.makeTokenizerBias(
+                modelID: idA, tokenizer: tokA, configuration: .init(id: "bias"))
             #expect(
                 tokA.idLookupCount > afterFirstA,
                 "evict() must drop this model's cached bias so the next call rescans")
 
             // B's bias must still be cached — its counter must not rise.
-            _ = await MLXLanguageModel.makeTokenizerBias(modelID: idB, tokenizer: tokB)
+            _ = await MLXLanguageModel.makeTokenizerBias(
+                modelID: idB, tokenizer: tokB, configuration: .init(id: "bias"))
             #expect(
                 tokB.idLookupCount == afterFirstB,
                 "evict() must not disturb a different model's cached bias")
@@ -136,16 +146,16 @@ extension FoundationModelsCacheTests {
             let idSurvivor = "org/bias-survivor-keep-\(UUID().uuidString)"
 
             _ = await MLXLanguageModel.makeTokenizerBias(
-                modelID: idEvicted, tokenizer: tokEvicted)
+                modelID: idEvicted, tokenizer: tokEvicted, configuration: .init(id: "bias"))
             _ = await MLXLanguageModel.makeTokenizerBias(
-                modelID: idSurvivor, tokenizer: tokSurvivor)
+                modelID: idSurvivor, tokenizer: tokSurvivor, configuration: .init(id: "bias"))
             let afterPrime = tokSurvivor.idLookupCount
 
             await model.evict()
 
             // The survivor's cache entry must be intact — no rescan.
             _ = await MLXLanguageModel.makeTokenizerBias(
-                modelID: idSurvivor, tokenizer: tokSurvivor)
+                modelID: idSurvivor, tokenizer: tokSurvivor, configuration: .init(id: "bias"))
             #expect(
                 tokSurvivor.idLookupCount == afterPrime,
                 "evict() of an unrelated model must not invalidate the survivor's cached bias")

@@ -360,8 +360,9 @@ struct ToolCallAlphabetTokenizer: Tokenizer {
     var bosToken: String? { nil }
 
     /// The last character: a grammar takes the end-of-sequence token for the end of its
-    /// output, thus that token is none of the characters a tool call needs.
-    var eosToken: String? { Self.alphabet.last.map(String.init) }
+    /// output, thus that token is none of the characters a tool call needs. `nil` stands for the
+    /// tokenizer of a checkpoint without a `tokenizer_config.json`.
+    var eosToken: String? = alphabet.last.map(String.init)
 
     var unknownToken: String? { nil }
 
