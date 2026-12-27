@@ -12,6 +12,7 @@ import Foundation
 import FoundationModels
 import MLX
 import MLXLMCommon
+import MLXLMTestSupport
 import MLXNN
 import Synchronization
 
@@ -214,6 +215,13 @@ final class ScriptedLanguageModel: Module, MLXLMCommon.LanguageModel,
     /// One token for each byte value.
     static let vocabularySize = ScriptedByteTokenizer.vocabularySize
 
+    /// The character of a script whose forward pass ends in an MLX error. Its token is above those
+    /// of `InklingFrameTokenizer`, which a script can name directly.
+    static let faultCharacter = "\u{7F}"
+
+    /// The token of ``faultCharacter``.
+    private static let faultByte = 0x7F
+
     /// Logit of the scripted token. The value only has to win `argmax`, so any
     /// pair with a clear gap works.
     private static let selectedLogit: Float = 100
@@ -317,8 +325,10 @@ final class ScriptedLanguageModel: Module, MLXLMCommon.LanguageModel,
             repeating: Self.rejectedLogit,
             count: positions * Self.vocabularySize)
         // Only the last row is read as the next-token distribution.
-        logits[(positions - 1) * Self.vocabularySize + nextToken()] = Self.selectedLogit
-        return MLXArray(logits, [1, positions, Self.vocabularySize])
+        let token = nextToken()
+        logits[(positions - 1) * Self.vocabularySize + token] = Self.selectedLogit
+        let output = MLXArray(logits, [1, positions, Self.vocabularySize])
+        return token == Self.faultByte ? MLXFault.failingEvaluation(of: output) : output
     }
 
     /// The token this round emits next, or end-of-text once the script is spent.

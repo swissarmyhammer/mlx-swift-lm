@@ -768,6 +768,13 @@ public final class ChatSession {
         case kvcache(RealizedCache)
         case history([Chat.Message])
 
+        /// The transcript alone, from which the next response builds new caches, or nothing for a
+        /// raw cache that has no transcript.
+        var withoutInferenceState: Cache {
+            guard case .kvcache(let stored) = self else { return self }
+            return stored.conversation.map { .history($0.messages) } ?? .empty
+        }
+
         /// A copy that shares no mutable state with this cache.
         func copy() -> Cache {
             guard case .kvcache(let stored) = self else { return self }
@@ -801,6 +808,26 @@ public final class ChatSession {
             var copied = stored.copy()
             copied.conversation = conversation
             return .kvcache(copied)
+        }
+    }
+
+    /// Updates `cache` with the reply that `body` generates.
+    ///
+    /// An MLX error of the reply leaves the KV cache, the model state and the drafter state half
+    /// written, thus only the transcript stays.
+    ///
+    /// - Throws: The error of `body`, or the MLX error in its place.
+    private static func updateForReply(
+        _ cache: SerialAccessContainer<Cache>,
+        _ body: @Sendable (inout Cache) async throws -> Void
+    ) async throws {
+        try await cache.update { cache in
+            do {
+                try await MLXFailureScope.run { try await body(&cache) }
+            } catch let error as MLXError {
+                cache = cache.withoutInferenceState
+                throw error
+            }
         }
     }
 
@@ -1660,7 +1687,7 @@ public final class ChatSession {
                 let toolValidationSchemas: [ToolSpec]? =
                     toolDispatch == nil ? tools : (tools ?? [])
 
-                try await cache.update { cache in
+                try await Self.updateForReply(cache) { cache in
                     steeringRequests.start(steering)
 
                     // these are all Sendable
@@ -2647,6 +2674,7 @@ public final class ChatSession {
                         // work may continue (briefly) and use the KVCache
                         let generationResult = await generation.task.value
                         needsExecutionFence = false
+                        try MLXFailureScope.check()
                         let completedGeneration = generationResult.consume()
                         let generatedTokens = completedGeneration.generatedTokens
                         lmState = completedGeneration.state
@@ -2819,11 +2847,10 @@ public final class ChatSession {
     /// - Throws: ``ChatSessionError/noHistoryAvailable`` for a raw cache without a transcript.
     public nonisolated(nonsending) func evict() async throws {
         try await cache.update { cache in
-            guard case .kvcache(let stored) = cache else { return }
-            guard let conversation = stored.conversation else {
+            if case .kvcache(let stored) = cache, stored.conversation == nil {
                 throw ChatSessionError.noHistoryAvailable
             }
-            cache = .history(conversation.messages)
+            cache = cache.withoutInferenceState
         }
     }
 

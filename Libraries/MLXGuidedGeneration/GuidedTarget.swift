@@ -166,8 +166,8 @@ struct GuidedTarget {
         return output
     }
 
-    /// Throws the failure a ``ClusterLanguageModel`` target keeps from a forward or a draft round
-    /// that failed.
+    /// Throws the failure that a forward or a draft round kept: an MLX error, or the failure of a
+    /// ``ClusterLanguageModel`` target.
     ///
     /// Such a forward cannot throw: it returns zero logits and keeps its failure, and inside
     /// ``ClusterLanguageModel/withoutCancellingOnFailure(_:)`` it leaves the task uncancelled.
@@ -176,6 +176,7 @@ struct GuidedTarget {
     ///
     /// - Throws: The kept failure, for example ``ClusterModelError/memberLost(_:)``.
     func checkFailure() throws {
+        try MLXFailureScope.check()
         try (model as? ClusterLanguageModel)?.checkFailure()
     }
 

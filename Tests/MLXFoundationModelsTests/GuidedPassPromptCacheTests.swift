@@ -90,6 +90,28 @@ struct GuidedPassPromptCacheTests {
         }
     }
 
+    @Test("a schema pass that an MLX error stops throws it and checks in nothing")
+    func aSchemaPassWithAnMLXErrorChecksInNothing() async throws {
+        if #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) {
+            let session = try await GuidedScriptedSession.make(
+                laterScripts: [
+                    "\"A" + ScriptedLanguageModel.faultCharacter,
+                    ScriptedSessionModel.scriptedResponse,
+                ])
+            defer { session.remove() }
+
+            await #expect(throws: MLXError.self) {
+                try await session.respondWithSchema(turns: GuidedScriptedSession.secondTurnCount)
+            }
+            #expect(await session.store.peek(session.key) == nil)
+
+            let plain = try await session.respond(turns: GuidedScriptedSession.thirdTurnCount)
+            #expect(plain.reusedTokenCount == 0)
+        } else {
+            Issue.record(Self.unsupportedSystem)
+        }
+    }
+
     @Test("a required tool pass after a plain turn reuses the cache of that turn")
     func aRequiredToolPassAfterAPlainTurnReusesItsCache() async throws {
         if #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) {

@@ -126,6 +126,9 @@ public enum GenerateStopReason: Sendable {
 
     /// Generation stopped due to explicit task cancellation or early stream termination.
     case cancelled
+
+    /// An MLX error stopped the generation: see ``GenerateCompletionInfo/failure``.
+    case failed
 }
 
 /// Represents metadata and statistics related to token generation.
@@ -246,6 +249,13 @@ public struct GenerateCompletionInfo: Sendable {
     /// why its tail decoded plainly.
     public internal(set) var speculativeDecodingFallbackReason: SpeculativeDecodingFallbackReason?
 
+    /// The MLX error that stopped the generation, or `nil`.
+    ///
+    /// The output is then incomplete, and the KV cache and the model state of the generation can
+    /// be half written: do not continue from them. ``ChatSession`` and the FoundationModels
+    /// adapter throw this error and drop both.
+    public let failure: MLXError?
+
     /// Number of tool-call-shaped outputs rejected during this generation.
     public internal(set) var rejectedToolCallCount: Int
 
@@ -294,7 +304,8 @@ public struct GenerateCompletionInfo: Sendable {
         speculativeDecodingTelemetry: SpeculativeDecodingTelemetry? = nil,
         rejectedToolCallCount: Int = 0,
         recoveredToolCallCount: Int = 0,
-        speculativeDecodingFallbackReason: SpeculativeDecodingFallbackReason? = nil
+        speculativeDecodingFallbackReason: SpeculativeDecodingFallbackReason? = nil,
+        failure: MLXError? = nil
     ) {
         self.promptTokenCount = promptTokenCount
         self.cachedPromptTokenCount = cachedPromptTokenCount
@@ -314,6 +325,7 @@ public struct GenerateCompletionInfo: Sendable {
         self.rejectedToolCallCount = rejectedToolCallCount
         self.recoveredToolCallCount = recoveredToolCallCount
         self.speculativeDecodingFallbackReason = speculativeDecodingFallbackReason
+        self.failure = failure
     }
 
     /// A human-readable multi-line summary of prompt/generation token counts, throughput,

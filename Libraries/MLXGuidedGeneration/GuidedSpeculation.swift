@@ -333,7 +333,7 @@ struct GuidedSpeculation {
         let drafts = chain.drafts
         let batch = Self.verifyBatch(after: bonus, drafts: drafts, target: target)
         let output = try target.verify(batch.tokens)
-        let accepted = Self.acceptedDraftCount(
+        let accepted = try Self.acceptedDraftCount(
             drafts, verifyLogits: output.logits, rules: decoder.rules)
         diagnosticSink?.recordSpeculativeRound(
             draftedTokenCount: drafts.count, acceptedDraftTokenCount: accepted)
@@ -625,14 +625,17 @@ struct GuidedSpeculation {
     /// The drafts the target accepts: the longest run whose every draft is the target's own
     /// decision at its position, the argmax of the verify row before it under the position's
     /// mask and bias.
+    ///
+    /// - Throws: The MLX error of the evaluation of `verifyLogits`.
     private static func acceptedDraftCount(
         _ drafts: [GuidedDraft], verifyLogits: MLXArray, rules: GuidedDecisionRules
-    ) -> Int {
+    ) throws -> Int {
         guard !drafts.isEmpty else { return 0 }
         let rows = drafts.enumerated().map { index, draft in
             rules.constrainedLogits(verifyLogits[0..., index, 0...], at: draft.position)
         }
         let decisions = argMax(concatenated(rows, axis: 0), axis: -1).asArray(Int.self)
+        try MLXFailureScope.check()
         return zip(decisions, drafts).prefix { $0.0 == $0.1.token }.count
     }
 }

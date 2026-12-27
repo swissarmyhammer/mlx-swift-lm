@@ -90,7 +90,8 @@ enum SynchronousGenerationLoop {
     /// Runs a token iterator on the calling thread, through the loop of ``generateLoopTask``.
     ///
     /// The loop does not read the cancellation of the calling task: `didGenerate` alone stops it
-    /// early.
+    /// early. It opens no ``MLXFailureScope``, because a result without completion information
+    /// cannot state an MLX error: a caller that can throw opens one.
     ///
     /// - Parameters:
     ///   - promptTokenCount: the number of tokens in the prompt.
@@ -139,11 +140,13 @@ extension GeneratedTokenCollector {
     /// The drafter continuation an MTP iterator left at the end of its generation.
     ///
     /// - Parameter iterator: the iterator of the generation.
-    /// - Returns: the continuation, or `nil` when `iterator` is not an MTP iterator or left none.
+    /// - Returns: the continuation, or `nil` when `iterator` is not an MTP iterator or left none, or
+    ///   when an MLX error stopped the generation.
     fileprivate static func drafterContinuation(
         leftBy iterator: any TokenIteratorProtocol
     ) -> MTPDrafterContinuation? {
-        (iterator as? any MTPDrafterContinuationProviding)?.mtpDrafterContinuation
+        guard MLXFailureScope.failure == nil else { return nil }
+        return (iterator as? any MTPDrafterContinuationProviding)?.mtpDrafterContinuation
     }
 }
 
@@ -165,7 +168,7 @@ package struct GenerationHandOff: Sendable {
     /// left none.
     package let drafterContinuation: @Sendable (MTPDrafterContinuation?) -> Void
 
-    /// Receives the caches the generation last wrote into when it ends.
+    /// Receives the caches the generation last wrote into when it ends without an MLX error.
     package let generationCache: GenerationCacheHandOff
 
     /// Creates a hand-off that gives the drafter continuation to `drafterContinuation`, and the
@@ -208,7 +211,9 @@ struct RecordingGeneratedTokenList: GeneratedTokenCollector {
     }
 
     consuming func result(iterator: any TokenIteratorProtocol) -> [Int] {
-        if let provider = iterator as? any GenerationCacheProviding {
+        if MLXFailureScope.failure == nil,
+            let provider = iterator as? any GenerationCacheProviding
+        {
             receiver.generationCache(SendableBox(provider.generationCache))
         }
         return handOff(Self.drafterContinuation(leftBy: iterator))
@@ -257,6 +262,9 @@ struct MTPContinuationCollector: GeneratedTokenCollector {
 ///
 /// The task owns the iterator and handler until generation finishes. Await its
 /// value after cancelling or stopping consumption to wait for MLX cleanup.
+///
+/// An MLX error in the loop ends the stream, not the process. The completion info
+/// then has the stop reason ``GenerateStopReason/failed`` and names the error.
 public func generateLoopTask<Handler: TokenLoopHandler>(
     promptTokenCount: Int,
     modelConfiguration: ModelConfiguration,
@@ -301,20 +309,22 @@ func generateLoopTask<
     let task = Task {
         let worker = GenerationWorker()
         let performIteration = { @Sendable in
-            let (result, _) = runTokenLoop(
-                iterator: iterator.consume(),
-                handler: handler.consume(),
-                tokenCollector: tokenCollector,
-                promptTokenCount: promptTokenCount,
-                modelConfiguration: modelConfiguration,
-                tokenizer: tokenizer,
-                includeStopToken: includeStopToken,
-                steering: steering,
-                isCancelled: { Task.isCancelled },
-                emit: {
-                    if case .terminated = continuation.yield($0) { return false }
-                    return true
-                })
+            let (result, _) = MLXFailureScope.enter {
+                runTokenLoop(
+                    iterator: iterator.consume(),
+                    handler: handler.consume(),
+                    tokenCollector: tokenCollector,
+                    promptTokenCount: promptTokenCount,
+                    modelConfiguration: modelConfiguration,
+                    tokenizer: tokenizer,
+                    includeStopToken: includeStopToken,
+                    steering: steering,
+                    isCancelled: { Task.isCancelled },
+                    emit: {
+                        if case .terminated = continuation.yield($0) { return false }
+                        return true
+                    })
+            }
 
             // Finalize the stream
             continuation.finish()
@@ -347,6 +357,9 @@ func generateLoopTask<
 /// stops on a stop token, a handler disposition, the token limit or a cancellation, records the
 /// reasoning count, measures the phases, finalizes the iterator and synchronizes with the stream.
 /// Guided generation runs loops of its own.
+///
+/// An MLX error of the current ``MLXFailureScope`` also stops it. The token of that step is not
+/// valid, and the iterator is not finalized, because its caches can be half written.
 ///
 /// - Parameters:
 ///   - iterator: the iterator to run.
@@ -419,7 +432,7 @@ private func runTokenLoop<Handler: TokenLoopHandler, Collector: GeneratedTokenCo
             stopReason = steering.isInterrupted ? .interrupted : .steered
             break
         }
-        guard let token = nextPooledToken(&iterator) else { break }
+        guard let token = nextPooledToken(&iterator), MLXFailureScope.failure == nil else { break }
         tokenCollector.record(token)
 
         timing.recordToken()
@@ -482,7 +495,9 @@ private func runTokenLoop<Handler: TokenLoopHandler, Collector: GeneratedTokenCo
     // limit can leave deferred work (verified candidates, uncommitted
     // canvas tokens) that must be reconciled with what the loop
     // actually emitted before ChatSession reconciles its token ledger.
-    if var finalizing = iterator as? any GenerationFinalizingTokenIterator {
+    if MLXFailureScope.failure == nil,
+        var finalizing = iterator as? any GenerationFinalizingTokenIterator
+    {
         finalizing.finalizeGeneration()
         // Write back: the cast copies the iterator, and the trim also
         // updates state held inline by the iterator (not just the
@@ -498,6 +513,9 @@ private func runTokenLoop<Handler: TokenLoopHandler, Collector: GeneratedTokenCo
     case .cancelled:
         finalStopReason = .cancelled
     }
+
+    let failure = MLXFailureScope.failure
+    if failure != nil { finalStopReason = .failed }
 
     let generateTime = timing.generateTime
 
@@ -523,7 +541,8 @@ private func runTokenLoop<Handler: TokenLoopHandler, Collector: GeneratedTokenCo
         passthroughReason: mtpStats?.passthroughReason ?? speculationFallback?.statedReason,
         speculativeDecodingTelemetry: iterator.speculativeDecodingTelemetry,
         speculativeDecodingFallbackReason: speculationFallback?.reason
-            ?? mtpStats?.passthroughFallbackReason
+            ?? mtpStats?.passthroughFallbackReason,
+        failure: failure
     )
     _ = emit(handler.infoEvent(info))
 

@@ -925,6 +925,7 @@ extension MLXLanguageModel.Executor {
         // The generation hands its drafter state and its caches over before
         // the task returns its tokens, thus the hand-off holds them here.
         let generatedTokens = await task.value
+        try MLXFailureScope.check()
         let state: LMOutput.State? =
             switch prefill.outcome {
             // A generation that stopped before its prefill ended left no model state.

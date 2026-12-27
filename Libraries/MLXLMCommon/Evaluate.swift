@@ -26,21 +26,23 @@ public func generate(
     extraEOSTokens: Set<String>? = nil,
     didGenerate: ([Int]) -> GenerateDisposition
 ) throws -> GenerateResult {
-    let tokens = MLXArray(promptTokens)
-    let iterator = try TokenIterator(
-        prompt: tokens, model: model, parameters: parameters)
+    try MLXFailureScope.run {
+        let tokens = MLXArray(promptTokens)
+        let iterator = try TokenIterator(
+            prompt: tokens, model: model, parameters: parameters)
 
-    // this is a compatibility cover -- create the required values
-    // for the iteration
-    let input = LMInput(tokens: tokens)
-    let configuration = ModelConfiguration(id: "stand-in", extraEOSTokens: extraEOSTokens ?? [])
-    let context = ModelContext(
-        configuration: configuration, model: model, processor: StandInUserInputProcessor(),
-        tokenizer: tokenizer)
+        // this is a compatibility cover -- create the required values
+        // for the iteration
+        let input = LMInput(tokens: tokens)
+        let configuration = ModelConfiguration(id: "stand-in", extraEOSTokens: extraEOSTokens ?? [])
+        let context = ModelContext(
+            configuration: configuration, model: model, processor: StandInUserInputProcessor(),
+            tokenizer: tokenizer)
 
-    return generate(
-        input: input, context: context, iterator: iterator,
-        didGenerate: didGenerate)
+        return generate(
+            input: input, context: context, iterator: iterator,
+            didGenerate: didGenerate)
+    }
 }
 
 /// Builds the `TokenIterator` shared by the deprecated `generate(input:parameters:context:didGenerate:)`
@@ -71,11 +73,13 @@ public func generate(
     input: LMInput, parameters: GenerateParameters, context: ModelContext,
     didGenerate: ([Int]) -> GenerateDisposition
 ) throws -> GenerateResult {
-    let iterator = try makeDeprecatedTokenIterator(
-        input: input, parameters: parameters, context: context)
-    return generate(
-        input: input, context: context, iterator: iterator,
-        didGenerate: didGenerate)
+    try MLXFailureScope.run {
+        let iterator = try makeDeprecatedTokenIterator(
+            input: input, parameters: parameters, context: context)
+        return generate(
+            input: input, context: context, iterator: iterator,
+            didGenerate: didGenerate)
+    }
 }
 
 /// Low-level token generation using a ``TokenIterator``.
@@ -130,11 +134,13 @@ public func generate(
     input: LMInput, parameters: GenerateParameters, context: ModelContext,
     didGenerate: (Int) -> GenerateDisposition
 ) throws -> GenerateCompletionInfo {
-    let iterator = try makeDeprecatedTokenIterator(
-        input: input, parameters: parameters, context: context)
-    return generate(
-        input: input, context: context, iterator: iterator,
-        didGenerate: didGenerate)
+    try MLXFailureScope.run {
+        let iterator = try makeDeprecatedTokenIterator(
+            input: input, parameters: parameters, context: context)
+        return generate(
+            input: input, context: context, iterator: iterator,
+            didGenerate: didGenerate)
+    }
 }
 
 /// Low-level token generation using a ``TokenIterator``.
@@ -256,9 +262,11 @@ public func generate(
     let reasoningPrimedInside = promptPrimesReasoning(
         input: input, modelConfiguration: context.configuration, tokenizer: context.tokenizer)
     if let diffusionModel = context.model as? any BlockDiffusionLanguageModel {
-        let iterator = try BlockDiffusionTokenIterator(
-            input: input, model: diffusionModel, cache: cache, parameters: parameters,
-            components: components)
+        let iterator = try MLXFailureScope.run {
+            try BlockDiffusionTokenIterator(
+                input: input, model: diffusionModel, cache: cache, parameters: parameters,
+                components: components)
+        }
         let (stream, _) = generateTask(
             promptTokenCount: input.text.tokens.size,
             modelConfiguration: context.configuration,
@@ -368,17 +376,19 @@ public func generate(
             String(describing: type(of: context.model)))
     }
 
-    let iterator = try SpeculativeTokenIterator(
-        input: input,
-        mainModel: context.model,
-        draftModel: draftModel,
-        mainCache: cache,
-        draftCache: draftCache,
-        mainState: state,
-        parameters: parameters,
-        numDraftTokens: numDraftTokens,
-        components: components
-    )
+    let iterator = try MLXFailureScope.run {
+        try SpeculativeTokenIterator(
+            input: input,
+            mainModel: context.model,
+            draftModel: draftModel,
+            mainCache: cache,
+            draftCache: draftCache,
+            mainState: state,
+            parameters: parameters,
+            numDraftTokens: numDraftTokens,
+            components: components
+        )
+    }
     return generateTextStream(
         iterator: iterator, input: input, parameters: parameters, context: context,
         wiredMemoryTicket: wiredMemoryTicket, tools: tools,

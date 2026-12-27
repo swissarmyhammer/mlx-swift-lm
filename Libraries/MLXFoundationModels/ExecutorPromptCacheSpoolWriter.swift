@@ -74,7 +74,10 @@ final class ExecutorPromptCacheSpoolWriter: Sendable {
         _ job: ExecutorPromptCacheSpillJob, write: ExecutorPromptCacheFileWriter
     ) async {
         let measured = ExecutorPromptCacheTiming.measure {
-            Result<Void, any Error> { try write(job.input, job.url) }
+            Result<Void, any Error> {
+                // The consumer is a detached task, which no scope of a response reaches.
+                try MLXFailureScope.run { try write(job.input, job.url) }
+            }
         }
         await job.didEnd(measured.value, measured.duration)
     }

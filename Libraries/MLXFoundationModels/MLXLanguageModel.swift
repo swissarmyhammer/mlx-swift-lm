@@ -1389,7 +1389,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             // `warmUp` checks for cancellation between its stages.
             Task {
                 do {
-                    try await model.warmUp()
+                    try await MLXFailureScope.run { try await model.warmUp() }
                 } catch is CancellationError {
                     Self.logger.info("MLX prewarm cancelled for \(model.modelID)")
                 } catch {
@@ -1453,8 +1453,10 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                                     try await RespondMetadata.$current.withValue(
                                         RespondMetadata()
                                     ) {
-                                        try await runRespond(
-                                            to: request, model: model, streamingInto: channel)
+                                        try await MLXFailureScope.run {
+                                            try await runRespond(
+                                                to: request, model: model, streamingInto: channel)
+                                        }
                                     }
                                 }
                             }
@@ -1656,6 +1658,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                     }
 
                     Stream.gpu.synchronize()
+                    try MLXFailureScope.check()
                 }
                 outcome = .success(())
             } catch is CancellationError {
@@ -1666,6 +1669,8 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             } catch {
                 // Synchronize GPU before rethrowing to ensure in-flight operations complete
                 Stream.gpu.synchronize()
+                // An MLX error comes first: a later error is a consequence of it.
+                let error: any Error = MLXFailureScope.failure ?? error
                 // Re-map xgrammar errors to typed `LanguageModelError` cases
                 // where the cause is provably user input (see `mapGrammarError`).
                 // Internal-shim failures pass through unchanged.
@@ -1679,9 +1684,11 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             // Return the session's prompt cache whatever the outcome, thus a
             // failed turn leaves nothing stranded outside the store. A turn that
             // could not represent itself checked in nothing, and the next turn
-            // of that session starts cold.
+            // of that session starts cold. So does the turn after an MLX error,
+            // which can leave the caches and the drafter state half written.
             if let promptCacheKey {
-                await ExecutorPromptCacheStore.current.checkIn(promptCacheKey, promptCache.entry)
+                let entry = MLXFailureScope.failure == nil ? promptCache.entry : nil
+                await ExecutorPromptCacheStore.current.checkIn(promptCacheKey, entry)
             }
             // The `do` block opened the response entry with its first metadata, thus the entry
             // reports the MTP outcome and the step times of the call whatever the outcome: a call

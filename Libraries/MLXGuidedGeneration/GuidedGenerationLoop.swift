@@ -90,7 +90,7 @@ public enum GuidedGenerationLoop {
     ///   `GuidedGenerationError.prematureEOS` if the model emits EOS
     ///   before the grammar accepts. The failure a `ClusterLanguageModel`
     ///   keeps, for example `ClusterModelError.memberLost`, at the first
-    ///   forward after it failed.
+    ///   forward after it failed. `MLXError` when an MLX operation or evaluation fails.
     @discardableResult
     public static func run(
         input: LMInput,
@@ -114,15 +114,17 @@ public enum GuidedGenerationLoop {
         prefill: PrefillParameters = .init(),
         emit: (String) -> Bool
     ) throws -> Int {
-        try run(
-            input: input, context: context, constraint: constraint, maxTokens: maxTokens,
-            vocabSize: vocabSize, kvCache: kvCache, kvBits: kvBits, kvGroupSize: kvGroupSize,
-            quantizedKVStart: quantizedKVStart, completionReserve: completionReserve,
-            hardReserve: hardReserve, closingBias: closingBias, whitespaceBias: whitespaceBias,
-            whitespaceTokenIDs: whitespaceTokenIDs, stringTokens: stringTokens,
-            diagnosticLog: diagnosticLog,
-            logitProcessor: logitProcessor, logitSampler: logitSampler,
-            prefill: prefill, speculation: nil, emit: emit)
+        try MLXFailureScope.run {
+            try run(
+                input: input, context: context, constraint: constraint, maxTokens: maxTokens,
+                vocabSize: vocabSize, kvCache: kvCache, kvBits: kvBits, kvGroupSize: kvGroupSize,
+                quantizedKVStart: quantizedKVStart, completionReserve: completionReserve,
+                hardReserve: hardReserve, closingBias: closingBias, whitespaceBias: whitespaceBias,
+                whitespaceTokenIDs: whitespaceTokenIDs, stringTokens: stringTokens,
+                diagnosticLog: diagnosticLog,
+                logitProcessor: logitProcessor, logitSampler: logitSampler,
+                prefill: prefill, speculation: nil, emit: emit)
+        }
     }
 
     /// Runs the guided generation loop, speculating with the MTP drafter of `speculation`

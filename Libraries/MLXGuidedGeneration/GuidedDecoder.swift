@@ -135,7 +135,8 @@ struct GuidedDecoder {
     ///
     /// - Parameter logits: Target logits, shape `[B, positions, vocabulary]`.
     /// - Returns: The tokens to feed the target next, or `nil` when the generation stops.
-    /// - Throws: `CancellationError` when the task is cancelled, or the error of the matcher.
+    /// - Throws: `CancellationError` when the task is cancelled, the MLX error of the evaluation of
+    ///   `logits`, or the error of the matcher.
     mutating func decide(from logits: MLXArray) throws -> [Int32]? {
         try Task.checkCancellation()
         guard !stopsBeforeDeciding() else { return nil }
@@ -145,6 +146,8 @@ struct GuidedDecoder {
                 logits: logits, maskArray: position.maskArray,
                 closingBias: rules.bias(at: position), logitProcessor: logitProcessor,
                 logitSampler: logitSampler))
+        // The sampled token has no meaning when its evaluation failed.
+        try MLXFailureScope.check()
         // A caller's sampler must not pick a token the grammar excludes.
         if position.mask.needsApply
             && !GuidedGenerationLoop.maskAllows(

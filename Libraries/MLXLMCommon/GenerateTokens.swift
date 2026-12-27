@@ -34,9 +34,11 @@ public func generateTokens(
     wiredMemoryTicket: WiredMemoryTicket? = nil
 ) throws -> AsyncStream<TokenGeneration> {
     if let diffusionModel = context.model as? any BlockDiffusionLanguageModel {
-        let iterator = try BlockDiffusionTokenIterator(
-            input: input, model: diffusionModel, cache: cache, parameters: parameters,
-            components: components)
+        let iterator = try MLXFailureScope.run {
+            try BlockDiffusionTokenIterator(
+                input: input, model: diffusionModel, cache: cache, parameters: parameters,
+                components: components)
+        }
         let (stream, _) = generateTokenTask(
             promptTokenCount: input.text.tokens.size,
             modelConfiguration: context.configuration,
@@ -105,17 +107,19 @@ public func generateTokens(
             String(describing: type(of: context.model)))
     }
 
-    let iterator = try SpeculativeTokenIterator(
-        input: input,
-        mainModel: context.model,
-        draftModel: draftModel,
-        mainCache: cache,
-        draftCache: draftCache,
-        mainState: state,
-        parameters: parameters,
-        numDraftTokens: numDraftTokens,
-        components: components
-    )
+    let iterator = try MLXFailureScope.run {
+        try SpeculativeTokenIterator(
+            input: input,
+            mainModel: context.model,
+            draftModel: draftModel,
+            mainCache: cache,
+            draftCache: draftCache,
+            mainState: state,
+            parameters: parameters,
+            numDraftTokens: numDraftTokens,
+            components: components
+        )
+    }
     return generateRawTokenStream(
         iterator: iterator, input: input, context: context, wiredMemoryTicket: wiredMemoryTicket,
         tokenCollector: IgnoringGeneratedTokens()

@@ -97,55 +97,57 @@ package struct MTPSpeculation {
     ///   - model: the target model.
     ///   - components: optional behavioral components, e.g. a custom ``LogitProcessor``.
     /// - Returns: the iterator, after its prefill.
-    /// - Throws: the error of the iterator.
+    /// - Throws: the error of the iterator, or the MLX error of its prefill.
     package static func makeTokenIterator(
         speculation: MTPSpeculation?, input: LMInput, cache: [KVCache]?, state: LMOutput.State?,
         mtpContinuation: MTPDrafterContinuation? = nil,
         parameters: GenerateParameters, model: any LanguageModel,
         components: GenerationComponents
     ) throws -> any TokenIteratorProtocol {
-        if let diffusionModel = model as? any BlockDiffusionLanguageModel {
-            guard speculation == nil else {
-                throw GenerateError.unsupportedSpeculativeDecoding(
-                    String(describing: type(of: model)))
-            }
-            return try BlockDiffusionTokenIterator(
-                input: input, model: diffusionModel, cache: cache, parameters: parameters,
-                components: components)
-        }
-        var fallback = speculation.flatMap {
-            MTPDrafterFallback.incompatibility(of: $0.drafter, with: model)
-        }
-        if let speculation, fallback == nil {
-            do {
-                return try makeMTPIterator(
-                    input: input, mainModel: model, drafter: speculation.drafter,
-                    mainCache: cache, mainState: state, mtpContinuation: mtpContinuation,
-                    parameters: parameters, blockSize: speculation.blockSize,
-                    minimumDraftProbability: speculation.minimumDraftProbability,
+        try MLXFailureScope.run {
+            if let diffusionModel = model as? any BlockDiffusionLanguageModel {
+                guard speculation == nil else {
+                    throw GenerateError.unsupportedSpeculativeDecoding(
+                        String(describing: type(of: model)))
+                }
+                return try BlockDiffusionTokenIterator(
+                    input: input, model: diffusionModel, cache: cache, parameters: parameters,
                     components: components)
-            } catch MTPInitializationError.unsupportedSpeculativeCache {
-                // The probe throws before the prefill, thus the plain iterator below starts
-                // from the same cache, and reports why it does not speculate.
-                fallback = MTPDrafterFallback.unsupportedCache(
-                    of: speculation.drafter, on: model)
             }
-        }
-        if fallback == nil,
-            let iterator = try ClusterDecodeTokenIterator.make(
-                input: input, model: model,
-                cacheStorage: {
-                    KVCacheStorage(
-                        try cache ?? model.newCache(parameters: parameters),
-                        plan: try parameters.kvCachePlan())
-                }, parameters: parameters, components: components)
-        {
+            var fallback = speculation.flatMap {
+                MTPDrafterFallback.incompatibility(of: $0.drafter, with: model)
+            }
+            if let speculation, fallback == nil {
+                do {
+                    return try makeMTPIterator(
+                        input: input, mainModel: model, drafter: speculation.drafter,
+                        mainCache: cache, mainState: state, mtpContinuation: mtpContinuation,
+                        parameters: parameters, blockSize: speculation.blockSize,
+                        minimumDraftProbability: speculation.minimumDraftProbability,
+                        components: components)
+                } catch MTPInitializationError.unsupportedSpeculativeCache {
+                    // The probe throws before the prefill, thus the plain iterator below starts
+                    // from the same cache, and reports why it does not speculate.
+                    fallback = MTPDrafterFallback.unsupportedCache(
+                        of: speculation.drafter, on: model)
+                }
+            }
+            if fallback == nil,
+                let iterator = try ClusterDecodeTokenIterator.make(
+                    input: input, model: model,
+                    cacheStorage: {
+                        KVCacheStorage(
+                            try cache ?? model.newCache(parameters: parameters),
+                            plan: try parameters.kvCachePlan())
+                    }, parameters: parameters, components: components)
+            {
+                return iterator
+            }
+            var iterator = try TokenIterator(
+                input: input, model: model, cache: cache, state: state, parameters: parameters,
+                components: components)
+            iterator.speculationFallback = fallback
             return iterator
         }
-        var iterator = try TokenIterator(
-            input: input, model: model, cache: cache, state: state, parameters: parameters,
-            components: components)
-        iterator.speculationFallback = fallback
-        return iterator
     }
 }

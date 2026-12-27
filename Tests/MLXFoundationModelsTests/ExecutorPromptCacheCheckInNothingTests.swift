@@ -24,32 +24,47 @@ struct ExecutorPromptCacheCheckInNothingTests {
     @Test("a turn whose stream body throws checks in nothing, and the next turn starts cold")
     func aTurnWhoseStreamBodyThrowsChecksInNothing() async throws {
         if #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) {
-            try await expectAFailedStreamBodyChecksInNothing()
+            try await expectAFailedTurnChecksInNothing(
+                script: CheckedInNothingSession.unclosedToolCallScript,
+                error: RejectedToolCallError.self)
         } else {
             Issue.record(Self.unsupportedSystem)
         }
     }
 
-    /// A turn whose stream body throws stops its generation and checks in nothing. The next
-    /// turn of the session then reuses no prompt token.
+    @Test("a turn that an MLX error stops throws it and checks in nothing")
+    func aTurnWithAnMLXErrorChecksInNothing() async throws {
+        if #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) {
+            try await expectAFailedTurnChecksInNothing(
+                script: "AB" + ScriptedLanguageModel.faultCharacter, error: MLXError.self)
+        } else {
+            Issue.record(Self.unsupportedSystem)
+        }
+    }
+
+    /// A turn that fails stops its generation and checks in nothing. The next turn of the
+    /// session then reuses no prompt token.
     ///
-    /// The second turn writes a tool call that never closes. The tool-call processor of the
-    /// plain path rejects it at the end of the stream, thus the body throws after the plan of
-    /// the turn took the cache of the first turn.
+    /// The second turn fails after its plan took the cache of the first turn.
     ///
+    /// - Parameters:
+    ///   - script: the text of the second turn, which makes it fail.
+    ///   - error: the type of the error of the second turn.
     /// - Throws: the error of a turn that must succeed.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    private func expectAFailedStreamBodyChecksInNothing() async throws {
+    private func expectAFailedTurnChecksInNothing<Failure: Error>(
+        script: String, error: Failure.Type
+    ) async throws {
         let session = try await CheckedInNothingSession.make(
             laterScripts: [
-                CheckedInNothingSession.unclosedToolCallScript,
+                script,
                 ScriptedSessionModel.scriptedResponse,
             ],
             budget: CheckedInNothingSession.memoryBudgetBytes)
         defer { session.remove() }
         await session.expectFirstTurnCheckedIn()
 
-        await #expect(throws: RejectedToolCallError.self) {
+        await #expect(throws: error) {
             try await session.respond(turns: CheckedInNothingSession.laterTurnCount)
         }
         #expect(await session.store.peek(session.key) == nil)
