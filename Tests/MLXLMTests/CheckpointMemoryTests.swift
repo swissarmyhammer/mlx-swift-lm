@@ -68,24 +68,38 @@ struct CheckpointMemoryTests {
             .reduce(0) { $0 + $1.parameters().flattened().reduce(0) { $0 + $1.1.nbytes } }
         let memory = try model.memory()
         if castsTensors {
-            // The buffers, because modules can share a tensor.
-            #expect(memory.held < estimate.held)
-            #expect(Double(memory.held) > 0.9 * Double(estimate.held))
+            let distinct = Self.distinctBytes(of: tensors) - tables
+            #expect(distinct < estimate.held)
+            #expect(Double(distinct) > 0.9 * Double(estimate.held))
+            #expect(memory.held >= distinct)
         } else {
             #expect(loaded - tables == estimate.held)
             #expect(memory.held >= loaded - tables)
         }
 
-        // The buffers that hold them. Each can end on a page of its own, and a mapped region has
-        // a page to spare.
+        // The buffers that hold them. The allocator can give a tensor a used buffer that is up to
+        // two pages larger, and a mapped region has a page to spare.
         func roundingBytes(_ residence: CheckpointMemory.Residence, pages: Int) -> Int {
             estimate.tensors.count { $0.residence == residence } * pages * Int(getpagesize())
         }
-        #expect(memory.held <= estimate.held + roundingBytes(.held, pages: 1))
+        #expect(memory.held <= estimate.held + roundingBytes(.held, pages: 2))
         #expect(memory.backed >= estimate.backed)
         #expect(memory.backed <= estimate.backed + roundingBytes(.backed, pages: 2))
         #expect(backed.isEmpty == (estimate.backed == 0))
         #expect(memory.held + memory.backed == memory.total)
+    }
+
+    /// The bytes of `tensors`, where those at one address count once, because modules can share a
+    /// tensor. The size of their buffers would not do: it depends on the used buffers that earlier
+    /// work left in the pool of the allocator.
+    private static func distinctBytes(of tensors: [MLXArray]) -> Int {
+        let sizes = tensors.map { tensor in
+            (
+                tensor.asData(access: .noCopy).data.withUnsafeBytes { $0.baseAddress },
+                tensor.nbytes
+            )
+        }
+        return Dictionary(sizes, uniquingKeysWith: max).values.reduce(0, +)
     }
 
     /// Writes a checkpoint of `model`, with every part it has, and calls `body` with its
