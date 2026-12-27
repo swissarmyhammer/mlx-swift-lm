@@ -9,6 +9,9 @@ package enum ReasoningGeneration: Sendable {
     /// the token that closed it (``ReasoningTokenCollector/reasoningTokenIDs``).
     case closed(tokenIDs: [Int])
 
+    /// The generation ended before the reasoning closed. The tokens are what the model wrote.
+    case cut(tokenIDs: [Int])
+
     /// The completion information, last.
     case info(GenerateCompletionInfo)
 }
@@ -53,11 +56,14 @@ package struct ReasoningTokenLoopHandler: TokenLoopHandler {
         emit _: (sending ReasoningGeneration) -> Bool
     ) -> TokenLoopDisposition { .more }
 
-    /// Sends the text the collector still holds.
+    /// Sends the text the collector still holds, and the tokens of a reasoning that did not close.
     package mutating func onGenerationEnd(
         emit: (sending ReasoningGeneration) -> Bool
     ) -> TokenLoopDisposition {
-        Self.send(collector.finalize(), emit: emit)
+        let hasClosed = collector.shouldStopAfterReasoning
+        let sent = Self.send(collector.finalize(), emit: emit)
+        guard sent.shouldContinue, !hasClosed else { return sent }
+        return emit(.cut(tokenIDs: collector.reasoningTokenIDs)) ? .more : .cancelled
     }
 
     package func infoEvent(_ info: GenerateCompletionInfo) -> ReasoningGeneration { .info(info) }

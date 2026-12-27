@@ -409,8 +409,8 @@ struct GenerationPromptBytesInputProcessor: UserInputProcessor {
 /// unless `weights` gives an array.
 ///
 /// `forwardSteps`, `forwardDelay`, `cacheLayerCount`, `recurrentLayerCount`,
-/// `weights` and `headDimension` pass through to
-/// ``ScriptedLanguageModel/init(rounds:forwardSteps:forwardDelay:cacheLayerCount:recurrentLayerCount:weights:headDimension:)``.
+/// `weights`, `headDimension` and `promptRecorder` pass through to
+/// ``ScriptedLanguageModel/init(rounds:forwardSteps:forwardDelay:cacheLayerCount:recurrentLayerCount:weights:promptRecorder:headDimension:)``.
 /// `processor` renders the prompt of each pass. The default renders the same
 /// tokens for every prompt. `reasoningConfig` goes into the configuration of
 /// the context. The default of `nil` gives a model that does not reason.
@@ -421,7 +421,8 @@ func makeScriptedContainer(
     weights: MLXArray? = nil,
     processor: any UserInputProcessor = FixedPromptInputProcessor(),
     reasoningConfig: ReasoningConfig? = nil,
-    headDimension: Int = ScriptedCacheShape.headDimension
+    headDimension: Int = ScriptedCacheShape.headDimension,
+    promptRecorder: ScriptedPromptRecorder? = nil
 ) -> ModelContainer {
     let context = ModelContext(
         configuration: ModelConfiguration(id: modelID, reasoningConfig: reasoningConfig),
@@ -432,6 +433,7 @@ func makeScriptedContainer(
             cacheLayerCount: cacheLayerCount,
             recurrentLayerCount: recurrentLayerCount,
             weights: weights,
+            promptRecorder: promptRecorder,
             headDimension: headDimension),
         processor: processor,
         tokenizer: ScriptedByteTokenizer())
@@ -508,16 +510,20 @@ enum ScriptedSessionModel {
     ///   - recurrentLayerCount: the recurrent layers of the model beside its
     ///     KV cache layer. The default of zero gives a model that is not
     ///     hybrid.
+    ///   - promptRecorder: records the prompt tokens each pass feeds, or `nil`
+    ///     to record nothing.
     /// - Returns: the model.
     static func make(
         weights: URL, scripts: [String],
         processor: any UserInputProcessor = PromptBytesInputProcessor(),
-        reasoningConfig: ReasoningConfig? = nil, recurrentLayerCount: Int = 0
+        reasoningConfig: ReasoningConfig? = nil, recurrentLayerCount: Int = 0,
+        promptRecorder: ScriptedPromptRecorder? = nil
     ) -> MLXLanguageModel {
         make(
             modelID: "probe/scripted-session-\(UUID().uuidString)", weights: weights,
             scripts: scripts, cacheLayerCount: cacheLayerCount, processor: processor,
-            reasoningConfig: reasoningConfig, recurrentLayerCount: recurrentLayerCount)
+            reasoningConfig: reasoningConfig, recurrentLayerCount: recurrentLayerCount,
+            promptRecorder: promptRecorder)
     }
 
     /// Makes the model under `modelID`, with one script for each pass.
@@ -533,12 +539,14 @@ enum ScriptedSessionModel {
     ///   - recurrentLayerCount: the recurrent layers of the model beside its KV cache layers.
     ///   - kvCache: the KV-cache configuration of the model, or `nil` for full precision.
     ///   - headDimension: the width of each key and value the model writes.
+    ///   - promptRecorder: records the prompt tokens each pass feeds, or `nil` to record nothing.
     /// - Returns: the model.
     static func make(
         modelID: String, weights: URL, scripts: [String], cacheLayerCount: Int,
         processor: any UserInputProcessor, reasoningConfig: ReasoningConfig? = nil,
         recurrentLayerCount: Int = 0, kvCache: KVCacheConfiguration? = nil,
-        headDimension: Int = ScriptedCacheShape.headDimension
+        headDimension: Int = ScriptedCacheShape.headDimension,
+        promptRecorder: ScriptedPromptRecorder? = nil
     ) -> MLXLanguageModel {
         let capabilities: [LanguageModelCapabilities.Capability] =
             reasoningConfig == nil ? [] : [.reasoning]
@@ -551,7 +559,8 @@ enum ScriptedSessionModel {
                 makeScriptedContainer(
                     modelID: modelID, rounds: scripts, cacheLayerCount: cacheLayerCount,
                     recurrentLayerCount: recurrentLayerCount, processor: processor,
-                    reasoningConfig: reasoningConfig, headDimension: headDimension)
+                    reasoningConfig: reasoningConfig, headDimension: headDimension,
+                    promptRecorder: promptRecorder)
             })
     }
 

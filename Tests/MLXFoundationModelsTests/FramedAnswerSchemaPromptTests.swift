@@ -108,7 +108,8 @@ struct FramedAnswerSchemaPromptTests {
         #expect(pass.response == Self.answerScript)
     }
 
-    /// Runs one schema pass of a new session on a scripted model.
+    /// Runs one schema pass of a new session on a scripted model, with thinking turned off, thus
+    /// a model that can think before the answer (Muse Glimmer) starts it at once.
     ///
     /// - Parameters:
     ///   - generationPrompt: what the chat template writes after the last message.
@@ -129,7 +130,8 @@ struct FramedAnswerSchemaPromptTests {
         let store = PromptCacheTestStore.withoutWrites(folderNamed: "FramedAnswerSchemaPromptTests")
         let request = makeExecutorRequest(
             transcript: ScriptedSessionModel.transcript(firstEntryID: sessionID),
-            schema: String.generationSchema)
+            schema: String.generationSchema,
+            contextOptions: ContextOptions(reasoningLevel: .custom("no_think")))
 
         let result = try await ScriptedExecutorPass.respond(
             to: request, model: model, inside: store)

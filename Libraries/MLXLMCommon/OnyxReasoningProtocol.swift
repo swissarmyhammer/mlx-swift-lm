@@ -34,5 +34,13 @@ public enum OnyxReasoningProtocol {
     /// answer. Measured on `Muse-Glimmer-1.5-30B-MLX-4bit` with
     /// `reasoning_effort` high: over 20 forced cuts (4 prompts, after 4 to 96
     /// reasoning tokens) the model always opened `assistant to=user` next.
-    public static let glimmer = frames.declaringBudgetTransition(.immediate)
+    ///
+    /// It thinks before an answer that a grammar constrains. Without thinking it loses its place
+    /// in a long document and repeats lines.
+    public static let glimmer: ReasoningConfig = {
+        var config = frames.declaringBudgetTransition(.immediate)
+        config.reasoningBeforeAnswer = ReasoningBeforeAnswer(
+            opening: " to=self<|message|>", answerOpening: "<|start|>assistant" + answerOpening)
+        return config
+    }()
 }

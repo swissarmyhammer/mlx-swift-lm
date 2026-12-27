@@ -1654,7 +1654,9 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                     // none); the thinking-off gate of that render throws here, before any
                     // generation.
                     if schemaJSON != nil {
-                        try Self.checkSchemaInput(resolved: resolved)
+                        try Self.checkSchemaInput(
+                            resolved: resolved,
+                            reasoningLevel: request.contextOptions.reasoningLevel)
                     }
                     let schemaMessages = promptMessages.withSchema
 
@@ -1664,6 +1666,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                             schemaInput: {
                                 try await Self.schemaInput(
                                     messages: schemaMessages, input: input, resolved: resolved,
+                                    reasoningLevel: request.contextOptions.reasoningLevel,
                                     context: context)
                             },
                             reasoningPlan: reasoningPlan, resolved: resolved,
@@ -1764,7 +1767,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
         ///   - messages: The chat messages the prompt renders from.
         ///   - input: The prompt rendered with no thinking state.
         ///   - schemaInput: Makes the prompt of a schema pass
-        ///     (``schemaInput(messages:input:resolved:context:)``). Only a path that runs a
+        ///     (``schemaInput(messages:input:resolved:reasoningLevel:context:)``). Only a path that runs a
         ///     schema pass calls it.
         ///   - reasoningPlan: The reasoning inputs of the text path.
         ///   - resolved: The resolver-patched configuration of the call.
@@ -1815,6 +1818,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                     requestedTemperature: turn.request.generationOptions.temperature,
                     samplingConfiguration: turn.samplingConfiguration,
                     entryID: turn.entryID,
+                    reasoningEntryID: turn.reasoningEntryID,
                     promptCache: turn.promptCache,
                     speculation: speculation,
                     context: context,

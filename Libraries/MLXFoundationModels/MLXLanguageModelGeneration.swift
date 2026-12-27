@@ -426,6 +426,7 @@ extension MLXLanguageModel.Executor {
                 requestedTemperature: request.generationOptions.temperature,
                 samplingConfiguration: samplingConfiguration,
                 entryID: entryID,
+                reasoningEntryID: reasoningEntryID,
                 promptCache: promptCache,
                 speculation: speculation,
                 context: context,
@@ -455,7 +456,7 @@ extension MLXLanguageModel.Executor {
     /// its own ledger in (see ``runGuidedLoop(input:checkpointBoundaries:grammar:maxTokens:promptCache:speculation:sampling:context:onText:)``).
     /// The think-then-call phase before it plans from the cache of the
     /// session and checks its own ledger in, as a plain pass does (see
-    /// ``runToolCallReasoningPhase(input:checkpointBoundaries:config:primedInside:maxTokens:requestedTemperature:samplingConfiguration:reasoningEntryID:responseEntryID:promptCache:speculation:components:context:channel:)``).
+    /// ``runReasoningPhase(input:checkpointBoundaries:config:primedInside:maxTokens:requestedTemperature:samplingConfiguration:reasoningEntryID:responseEntryID:promptCache:speculation:components:context:channel:)``).
     /// The prompt of the grammar phase is the prompt of the reasoning phase
     /// and its reasoning -- the tokens the model wrote in the place of the
     /// render when the plan of the reasoning phase spliced past a committed
@@ -541,88 +542,43 @@ extension MLXLanguageModel.Executor {
             context: context)
 
         // PHASE 1 (think-then-call): reason unconstrained until
-        // `</think>`, retaining the token IDs to prefill into the
-        // constrained phase below. Empty on the single-phase path.
-        // A frame that opens the thinking for the model (Inkling 2) appends
-        // its opener to the prompt of the phase, so the phase reasons inside
-        // that frame; phase 2 continues from the opener and the reasoning.
-        var reasoningTokenIDs: [Int] = []
-        var openerTokenIDs: [Int] = []
-        var splicedPrompt: ExecutorSplicedPrompt?
-        var reasoningPromptUsage: LanguageModelExecutorGenerationChannel.Usage.Input?
-        if let thinkThenCallConfig {
-            openerTokenIDs = frame.reasoningOpenerMarkers.flatMap {
-                context.tokenizer.encode(text: $0, addSpecialTokens: false)
-            }
-            let phase1Input =
-                openerTokenIDs.isEmpty
-                ? toolAwareInput
-                : Self.continuationInput(from: toolAwareInput, appending: openerTokenIDs)
-            let primedInside = Self.reasoningPrimedInside(
-                input: phase1Input, config: thinkThenCallConfig,
-                tokenizer: context.tokenizer)
-            let phase1 = try await runToolCallReasoningPhase(
-                input: phase1Input, checkpointBoundaries: checkpointBoundaries,
-                config: thinkThenCallConfig,
-                primedInside: primedInside, maxTokens: maxTokens,
-                requestedTemperature: request.generationOptions
-                    .temperature,
-                samplingConfiguration: samplingConfiguration,
-                reasoningEntryID: reasoningEntryID,
-                responseEntryID: entryID,
-                promptCache: promptCache,
-                speculation: speculation,
-                components: try toolAwareRender.limitingThinking(tokenizer: context.tokenizer),
-                context: context, channel: channel)
-            splicedPrompt = phase1.splicedPrompt
-            guard let closedTokenIDs = phase1.tokenIDs else {
-                // Cut off mid-thought (budget exhausted before
-                // `</think>`). Don't prefill a truncated thought
-                // into the grammar — signal and finish. Phase 1
-                // already synchronized the GPU on its way out.
-                await Self.emitIncompleteOutput(entryID: entryID, into: channel)
-                return
-            }
-            reasoningTokenIDs = closedTokenIDs
-            // The slot still names the plan of this phase. Its prompt is the
-            // prompt of the turn and the opener, which is no prompt token.
-            reasoningPromptUsage = Self.usageInput(
-                fedTokenCount: phase1.fedTokenCount, appendedTokenCount: openerTokenIDs.count,
-                promptCache: promptCache)
+        // `</think>`, then continue with the grammar from the exact tokens of
+        // the reasoning. A frame that opens the thinking for the model
+        // (Inkling 2) appends its opener to the prompt of the phase, so the
+        // phase reasons inside that frame. The two phases share the budget
+        // (match the unconstrained path).
+        let prompt = GuidedPrompt(
+            input: toolAwareInput, checkpointBoundaries: checkpointBoundaries,
+            reasoning: thinkThenCallConfig.map { config in
+                ReasoningBeforeGrammar(
+                    config: config,
+                    openerTokenIDs: frame.reasoningOpenerMarkers.flatMap {
+                        context.tokenizer.encode(text: $0, addSpecialTokens: false)
+                    })
+            })
+        let phase = try await runReasoningBeforeGrammar(
+            of: prompt, grammar: grammar, maxTokens: maxTokens, reasoningMaxTokens: maxTokens,
+            requestedTemperature: request.generationOptions.temperature,
+            samplingConfiguration: samplingConfiguration,
+            reasoningEntryID: reasoningEntryID, responseEntryID: entryID,
+            promptCache: promptCache, speculation: speculation,
+            components: try toolAwareRender.limitingThinking(tokenizer: context.tokenizer),
+            context: context, channel: channel)
+        guard let phase else {
+            // Cut off mid-thought (budget exhausted before `</think>`). Don't
+            // prefill a truncated thought into the grammar — signal and
+            // finish. Phase 1 already synchronized the GPU on its way out.
+            await Self.emitIncompleteOutput(entryID: entryID, into: channel)
+            return
         }
-
-        // Phase 2 continues from the model's completed reasoning;
-        // carry the raw IDs (no decode/re-encode) so the grammar
-        // starts from the exact post-`</think>` state.
-        let phase2Prompt =
-            reasoningTokenIDs.isEmpty
-            ? (input: toolAwareInput, checkpointBoundaries: checkpointBoundaries)
-            : Self.grammarPhasePrompt(
-                continuing: toolAwareInput, opener: openerTokenIDs, reasoning: reasoningTokenIDs,
-                splicedPrompt: splicedPrompt, checkpointBoundaries: checkpointBoundaries)
-        let phase2Input = phase2Prompt.input
-        if !reasoningTokenIDs.isEmpty {
-            promptCache.continueTurn(
-                rendering: toolAwareInput.text.tokens.asArray(Int.self),
-                withPrompt: phase2Input.text.tokens.asArray(Int.self))
-        }
-        // Shared budget (match the unconstrained path): the
-        // envelope continues under the remaining budget, floored
-        // at the completion reserve so it always has room to close
-        // the tool call.
-        let phase2MaxTokens =
-            reasoningTokenIDs.isEmpty
-            ? maxTokens
-            : Swift.max(
-                maxTokens - reasoningTokenIDs.count, grammar.completionReserve)
 
         var outputBuffer = ""
         let pass = try Self.runGuidedLoop(
-            input: phase2Input, checkpointBoundaries: phase2Prompt.checkpointBoundaries,
+            input: phase.input, checkpointBoundaries: phase.checkpointBoundaries,
             grammar: grammar,
-            maxTokens: phase2MaxTokens, promptCache: promptCache, speculation: speculation,
+            maxTokens: phase.maxTokens, promptCache: promptCache, speculation: speculation,
             sampling: Self.guidedSampling(
-                maxTokens: phase2MaxTokens,
+                maxTokens: phase.maxTokens,
                 requestedTemperature: request.generationOptions.temperature,
                 samplingConfiguration: samplingConfiguration),
             context: context
@@ -640,20 +596,10 @@ extension MLXLanguageModel.Executor {
         )
 
         if let generatedTokenCount = pass.generatedTokenCount {
-            // Output total spans both phases (reasoning + envelope);
-            // the reasoning subset is the Phase-1 token count,
-            // clamped ≤ total.
-            let reasoningCount = reasoningTokenIDs.count
-            let totalOutput = generatedTokenCount + reasoningCount
-            // After a reasoning phase, the grammar phase continues it: the
-            // opener and the reasoning it reads are no prompt tokens, thus the
-            // prompt is the one the reasoning phase read.
             await Self.emitUsage(
-                input: reasoningPromptUsage
+                input: phase.promptUsage
                     ?? Self.usageInput(fedTokenCount: pass.fedTokenCount, promptCache: promptCache),
-                output: .init(
-                    totalTokenCount: totalOutput,
-                    reasoningTokenCount: Swift.min(reasoningCount, totalOutput)),
+                output: phase.outputUsage(generatedTokenCount: generatedTokenCount),
                 entryID: entryID, into: channel)
         }
 
@@ -1202,10 +1148,44 @@ extension MLXLanguageModel.Executor {
         let constraint: GrammarConstraint
         /// The closing and whitespace biases of the model.
         let bias: TokenizerBias
+        /// The tokens of the shortest valid output (``CompletionReserve``).
+        let structuralReserve: Int
         /// The reserve the closing zone of the pass starts at.
         let completionReserve: Int
         /// The reserve the hard closing zone of the pass starts at.
         let hardReserve: Int
+
+        /// Creates the grammar of a pass, with the closing reserves of its budget.
+        ///
+        /// - Parameters:
+        ///   - grammarTokenizer: The grammar tokenizer of the model
+        ///   - constraint: The constraint the pass generates under
+        ///   - bias: The closing and whitespace biases of the model
+        ///   - structuralReserve: The tokens of the shortest valid output
+        ///   - maxTokens: The token budget of the pass
+        init(
+            grammarTokenizer: GrammarTokenizer, constraint: GrammarConstraint,
+            bias: TokenizerBias, structuralReserve: Int, maxTokens: Int
+        ) {
+            let reserves = closingReserves(
+                structuralReserve: structuralReserve, maxTokens: maxTokens)
+            self.grammarTokenizer = grammarTokenizer
+            self.constraint = constraint
+            self.bias = bias
+            self.structuralReserve = structuralReserve
+            completionReserve = reserves.completion
+            hardReserve = reserves.hard
+        }
+
+        /// This grammar with the closing reserves of another budget.
+        ///
+        /// - Parameter maxTokens: The token budget of the pass
+        /// - Returns: The grammar for a pass of that budget.
+        func sized(for maxTokens: Int) -> GuidedGrammar {
+            GuidedGrammar(
+                grammarTokenizer: grammarTokenizer, constraint: constraint, bias: bias,
+                structuralReserve: structuralReserve, maxTokens: maxTokens)
+        }
     }
 
     /// The closing reserves of one guided pass, in tokens before the end of its budget.
@@ -1262,17 +1242,14 @@ extension MLXLanguageModel.Executor {
             modelID: modelID,
             tokenizer: context.tokenizer,
             configuration: context.configuration)
-        let reserves = closingReserves(
-            structuralReserve: CompletionReserve.estimate(
-                schemaJSON: reserveSchemaJSON,
-                tokenizer: context.tokenizer),
-            maxTokens: maxTokens)
         return GuidedGrammar(
             grammarTokenizer: grammarTokenizer,
             constraint: constraint,
             bias: bias,
-            completionReserve: reserves.completion,
-            hardReserve: reserves.hard)
+            structuralReserve: CompletionReserve.estimate(
+                schemaJSON: reserveSchemaJSON,
+                tokenizer: context.tokenizer),
+            maxTokens: maxTokens)
     }
 
     /// The closing reserves of a guided pass: the soft zone, which favors the closing tokens
@@ -1492,14 +1469,19 @@ extension MLXLanguageModel.Executor {
     static let answerOpeningNeedsThinkingOffMessage =
         "This model always reasons; a guided answer after its answer opening needs thinking off."
 
-    /// Throws the error ``schemaInput(messages:input:resolved:context:)`` throws when thinking
-    /// cannot go off, without rendering the prompt, thus a call fails before any generation.
+    /// Throws the error ``schemaInput(messages:input:resolved:reasoningLevel:context:)`` throws
+    /// when thinking cannot go off, without rendering the prompt, thus a call fails before any
+    /// generation.
     ///
-    /// - Parameter resolved: The resolver-patched configuration of the call
+    /// - Parameters:
+    ///   - resolved: The resolver-patched configuration of the call
+    ///   - reasoningLevel: The reasoning level of the request
     /// - Throws: `unsupportedCapability(.reasoning)` when the reasoning protocol declares an
     ///   ``ReasoningConfig/answerOpening`` but cannot turn thinking off.
-    static func checkSchemaInput(resolved: ModelConfiguration) throws {
-        _ = try schemaRender(resolved: resolved)
+    static func checkSchemaInput(
+        resolved: ModelConfiguration, reasoningLevel: ContextOptions.ReasoningLevel?
+    ) throws {
+        _ = try schemaRender(resolved: resolved, reasoningLevel: reasoningLevel)
     }
 
     /// The render of a schema pass, and the reasoning protocol it renders, or nil
@@ -1507,23 +1489,33 @@ extension MLXLanguageModel.Executor {
     /// whose protocol neither declares an ``ReasoningConfig/answerOpening`` nor toggles thinking
     /// through its template.
     ///
-    /// The render turns thinking off, unless the template has no thinking control (Muse Glimmer):
-    /// the model then thinks in a frame that it opens itself, and the header of the answer frame
-    /// takes the place of that frame.
+    /// A protocol that declares a ``ReasoningConfig/reasoningBeforeAnswer`` thinks first, unless
+    /// the reasoning level of the request turns thinking off. Every other render turns thinking
+    /// off, unless the template has no thinking control (Muse Glimmer): the model then thinks in a
+    /// frame that it opens itself, and the header of the answer frame takes the place of that
+    /// frame.
     ///
-    /// - Parameter resolved: The resolver-patched configuration of the call
-    /// - Returns: The render and its protocol, or nil.
+    /// - Parameters:
+    ///   - resolved: The resolver-patched configuration of the call
+    ///   - reasoningLevel: The reasoning level of the request
+    /// - Returns: The render, its protocol, and how the model thinks before its answer, which is
+    ///   nil when the answer comes first. Nil for a model that keeps the prompt of its template.
     /// - Throws: `unsupportedCapability(.reasoning)` when thinking cannot go off.
-    private static func schemaRender(resolved: ModelConfiguration) throws -> (
-        render: ThinkingRender, config: ReasoningConfig
+    private static func schemaRender(
+        resolved: ModelConfiguration, reasoningLevel: ContextOptions.ReasoningLevel?
+    ) throws -> (
+        render: ThinkingRender, config: ReasoningConfig, reasoning: ReasoningBeforeAnswer?
     )? {
         guard let config = resolved.reasoningConfig, rendersSchemaPrompt(config) else {
             return nil
         }
+        let reasoning =
+            thinkingEnabled(for: reasoningLevel) == false ? nil : config.reasoningBeforeAnswer
+        let keepsDefault = reasoning != nil || config.promptStrategy == .none
         let render = try thinkingRender(
-            config: config, thinkingEnabled: config.promptStrategy == .none ? nil : false,
+            config: config, thinkingEnabled: keepsDefault ? nil : false,
             cannotDisableMessage: answerOpeningNeedsThinkingOffMessage)
-        return (render, config)
+        return (render, config, reasoning)
     }
 
     /// Whether a schema pass of a model under `config` renders a prompt of its own.
@@ -1572,6 +1564,10 @@ extension MLXLanguageModel.Executor {
         /// instructions, and where a next render of the same messages plus one new message parts
         /// from it (see ``ThinkingRender/checkpointBoundaries(of:messages:tools:context:)``).
         let checkpointBoundaries: ExecutorCheckpointBoundaries
+
+        /// The reasoning phase that comes before the grammar, or nil when the grammar starts at
+        /// the end of ``input``.
+        var reasoning: ReasoningBeforeGrammar?
     }
 
     /// The prompt of a schema pass, and the indexes of it where the pass takes its checkpoints.
@@ -1588,6 +1584,12 @@ extension MLXLanguageModel.Executor {
     /// declares no reasoning, thus the prompt ends after a closed, empty think block. Every other
     /// model keeps `input`.
     ///
+    /// A model whose protocol declares a ``ReasoningConfig/reasoningBeforeAnswer`` (Muse Glimmer)
+    /// thinks first. The prompt then ends where the template ends it, and names the reasoning
+    /// phase that comes before the grammar. A reasoning that the budget cuts is closed with the
+    /// ``ReasoningConfig/budgetTransition`` of the model, thus the pass still gives its answer.
+    /// The reasoning level of the request turns the reasoning off.
+    ///
     /// The checkpoints go at the end of the instructions and at the end of the last message of
     /// the render the pass feeds, before the header or the generation prompt, as the checkpoints
     /// of a plain pass do.
@@ -1596,15 +1598,19 @@ extension MLXLanguageModel.Executor {
     ///   - messages: The chat messages of the schema prompt, the schema included
     ///   - input: The prompt rendered with no thinking state
     ///   - resolved: The resolver-patched configuration of the call
+    ///   - reasoningLevel: The reasoning level of the request
     ///   - context: The loaded model context
-    /// - Returns: The prompt the schema pass feeds, and its checkpoint indexes.
+    /// - Returns: The prompt the schema pass feeds, its checkpoint indexes, and its reasoning
+    ///   phase.
     /// - Throws: `unsupportedCapability` when thinking cannot go off, or the error of the
     ///   processor.
     static func schemaInput(
         messages: [Chat.Message], input: LMInput, resolved: ModelConfiguration,
-        context: ModelContext
+        reasoningLevel: ContextOptions.ReasoningLevel?, context: ModelContext
     ) async throws -> GuidedPrompt {
-        guard let schema = try schemaRender(resolved: resolved) else {
+        guard
+            let schema = try schemaRender(resolved: resolved, reasoningLevel: reasoningLevel)
+        else {
             return GuidedPrompt(
                 input: input,
                 checkpointBoundaries: await ThinkingRender().checkpointBoundaries(
@@ -1612,14 +1618,25 @@ extension MLXLanguageModel.Executor {
         }
         let prompt = try await schema.render.prepare(
             messages: messages, tools: nil, context: context)
+        let boundaries = await schema.render.checkpointBoundaries(
+            of: prompt, messages: messages, tools: nil, context: context)
+        guard let reasoning = schema.reasoning else {
+            return GuidedPrompt(
+                input: ThinkingRender.openingAnswer(
+                    of: prompt, config: schema.config, tokenizer: context.tokenizer),
+                checkpointBoundaries: boundaries)
+        }
         return GuidedPrompt(
-            input: ThinkingRender.openingAnswer(
-                of: prompt, config: schema.config, tokenizer: context.tokenizer),
-            checkpointBoundaries: await schema.render.checkpointBoundaries(
-                of: prompt, messages: messages, tools: nil, context: context))
+            input: prompt, checkpointBoundaries: boundaries,
+            reasoning: ReasoningBeforeGrammar(
+                reasoning, config: schema.config, tokenizer: context.tokenizer))
     }
 
-    /// Runs schema output: guided generation constrained to the JSON schema of the request.
+    /// Runs schema output: guided generation constrained to the JSON schema of the request, after
+    /// a reasoning phase when the prompt names one.
+    ///
+    /// The reasoning streams as reasoning, and takes at most what the completion reserve of the
+    /// grammar leaves of the budget.
     ///
     /// The pass takes the prompt cache of the session for the prefix its prompt shares with the
     /// ledger of that cache, and checks its own ledger in (see
@@ -1627,14 +1644,16 @@ extension MLXLanguageModel.Executor {
     ///
     /// - Parameters:
     ///   - schemaJSON: The JSON schema the grammar constrains to
-    ///   - prompt: The rendered prompt, and the index of it where the pass takes its checkpoint
+    ///   - prompt: The rendered prompt, the indexes of it where the pass takes its checkpoints,
+    ///     and its reasoning phase
     ///   - modelID: The model identifier the constraint caches key on
     ///   - requestedMaxTokens: The caller's token budget, when set
     ///   - requestedTemperature: The caller's temperature, when set
     ///   - samplingConfiguration: The translated sampling mode
     ///   - entryID: The transcript entry id for response events
+    ///   - reasoningEntryID: The transcript entry id for reasoning events
     ///   - promptCache: The session's prompt-cache slot
-    ///   - speculation: The MTP drafter the grammar pass speculates with, or nil
+    ///   - speculation: The MTP drafter the pass speculates with, or nil
     ///   - context: The loaded model context
     ///   - channel: The channel to send response events into
     func runSchemaGeneration(
@@ -1645,6 +1664,7 @@ extension MLXLanguageModel.Executor {
         requestedTemperature: Double?,
         samplingConfiguration: MLXSamplingConfiguration?,
         entryID: ResponseEntryID,
+        reasoningEntryID: ReasoningEntryID,
         promptCache: ExecutorPromptCacheSlot,
         speculation: MTPSpeculation?,
         context: ModelContext,
@@ -1659,6 +1679,18 @@ extension MLXLanguageModel.Executor {
             modelID: modelID,
             context: context)
 
+        let phase = try await runReasoningBeforeGrammar(
+            of: prompt, grammar: grammar, maxTokens: maxTokens,
+            reasoningMaxTokens: Swift.max(maxTokens - grammar.completionReserve, 1),
+            requestedTemperature: requestedTemperature,
+            samplingConfiguration: samplingConfiguration, reasoningEntryID: reasoningEntryID,
+            responseEntryID: entryID, promptCache: promptCache, speculation: speculation,
+            components: GenerationComponents(), context: context, channel: channel)
+        guard let phase else {
+            await Self.emitIncompleteOutput(entryID: entryID, into: channel)
+            return
+        }
+
         let (textStream, textContinuation) = AsyncStream<String>.makeStream()
         async let forwarder: Void = {
             for await text in textStream {
@@ -1668,11 +1700,11 @@ extension MLXLanguageModel.Executor {
         }()
 
         let pass = try Self.runGuidedLoop(
-            input: prompt.input, checkpointBoundaries: prompt.checkpointBoundaries,
-            grammar: grammar,
-            maxTokens: maxTokens, promptCache: promptCache, speculation: speculation,
+            input: phase.input, checkpointBoundaries: phase.checkpointBoundaries,
+            grammar: grammar.sized(for: phase.maxTokens),
+            maxTokens: phase.maxTokens, promptCache: promptCache, speculation: speculation,
             sampling: Self.guidedSampling(
-                maxTokens: maxTokens, requestedTemperature: requestedTemperature,
+                maxTokens: phase.maxTokens, requestedTemperature: requestedTemperature,
                 samplingConfiguration: samplingConfiguration),
             context: context
         ) { textContinuation.yield($0) }
@@ -1692,11 +1724,9 @@ extension MLXLanguageModel.Executor {
 
         if let generatedTokenCount = pass.generatedTokenCount {
             await Self.emitUsage(
-                input: Self.usageInput(
-                    fedTokenCount: pass.fedTokenCount, promptCache: promptCache),
-                output: .init(
-                    totalTokenCount: generatedTokenCount,
-                    reasoningTokenCount: 0),
+                input: phase.promptUsage
+                    ?? Self.usageInput(fedTokenCount: pass.fedTokenCount, promptCache: promptCache),
+                output: phase.outputUsage(generatedTokenCount: generatedTokenCount),
                 entryID: entryID,
                 into: channel)
         }
@@ -2188,7 +2218,168 @@ extension MLXLanguageModel.Executor {
         return promptTokens.ndim == LMInput.Text.batchedTokenRank ? tokens[.newAxis, 0...] : tokens
     }
 
-    /// The prompt of the grammar phase of a required tool turn after its reasoning phase, and
+    /// A reasoning phase that comes before the grammar phase of a pass.
+    struct ReasoningBeforeGrammar {
+        /// The reasoning protocol whose close ends the phase.
+        let config: ReasoningConfig
+
+        /// The tokens the phase appends to the prompt to open the reasoning; empty when the
+        /// template or the model opens it.
+        let openerTokenIDs: [Int]
+
+        /// The tokens between the end of the reasoning and the start of the grammar; empty when
+        /// the output starts at the end of the reasoning.
+        var answerOpeningTokenIDs: [Int] = []
+
+        /// The tokens that close a reasoning that ended before its close, or nil when the pass
+        /// must not go on from a cut thought.
+        var cutTransitionTokenIDs: [Int]?
+
+        /// Creates the reasoning phase before a tool call, which ends the turn when its reasoning
+        /// is cut.
+        ///
+        /// - Parameters:
+        ///   - config: The reasoning protocol
+        ///   - openerTokenIDs: The tokens that open the reasoning
+        init(config: ReasoningConfig, openerTokenIDs: [Int]) {
+            self.config = config
+            self.openerTokenIDs = openerTokenIDs
+        }
+
+        /// Creates the reasoning phase before a constrained answer, which goes on to the answer
+        /// when its reasoning is cut.
+        ///
+        /// - Parameters:
+        ///   - reasoning: How the model thinks before the answer
+        ///   - config: The reasoning protocol that declares it
+        ///   - tokenizer: The tokenizer of the model
+        init(_ reasoning: ReasoningBeforeAnswer, config: ReasoningConfig, tokenizer: any Tokenizer)
+        {
+            let transition = config.budgetTransition ?? .immediate
+            func tokens(_ text: String) -> [Int] {
+                tokenizer.encode(text: text, addSpecialTokens: false)
+            }
+            self.init(config: config, openerTokenIDs: tokens(reasoning.opening))
+            answerOpeningTokenIDs = tokens(reasoning.answerOpening)
+            cutTransitionTokenIDs = tokens(
+                transition.beforeEndDelimiter + config.endDelimiter
+                    + transition.afterEndDelimiter)
+        }
+    }
+
+    /// Where the grammar phase of a pass starts, after its reasoning phase or without one.
+    struct GrammarPhase {
+        /// The prompt the grammar goes on from.
+        let input: LMInput
+
+        /// The indexes of ``input`` where the phase takes its checkpoints.
+        let checkpointBoundaries: ExecutorCheckpointBoundaries
+
+        /// The token budget of the phase.
+        let maxTokens: Int
+
+        /// The tokens of the reasoning, none without a reasoning phase.
+        var reasoningTokenCount = 0
+
+        /// The prompt usage of the pass, or nil when the grammar phase is the whole pass. The
+        /// opener and the reasoning the grammar phase reads are no prompt tokens, thus the
+        /// prompt is the one the reasoning phase read.
+        var promptUsage: LanguageModelExecutorGenerationChannel.Usage.Input?
+
+        /// The output usage of the pass: the reasoning and the output of the grammar phase.
+        ///
+        /// - Parameter generatedTokenCount: The tokens the grammar phase generated.
+        /// - Returns: The output usage.
+        func outputUsage(
+            generatedTokenCount: Int
+        ) -> LanguageModelExecutorGenerationChannel.Usage.Output {
+            .init(
+                totalTokenCount: generatedTokenCount + reasoningTokenCount,
+                reasoningTokenCount: reasoningTokenCount)
+        }
+    }
+
+    /// Runs the reasoning phase of `prompt`, when it names one, and gives where the grammar phase
+    /// starts.
+    ///
+    /// The grammar phase continues from the raw tokens of the reasoning (no decode and
+    /// re-encode), thus the grammar starts from the exact state after the close. It gets what the
+    /// reasoning left of `maxTokens`, and at least the completion reserve of `grammar`, thus it
+    /// always has room to close its output.
+    ///
+    /// - Parameters:
+    ///   - prompt: The prompt of the turn, and its reasoning phase
+    ///   - grammar: The grammar and reserves of the grammar phase
+    ///   - maxTokens: The token budget of the two phases together
+    ///   - reasoningMaxTokens: The most of `maxTokens` the reasoning takes
+    ///   - requestedTemperature: The caller's temperature, when set
+    ///   - samplingConfiguration: The translated sampling mode
+    ///   - reasoningEntryID: The transcript entry id for reasoning events
+    ///   - responseEntryID: The transcript entry id for response events
+    ///   - promptCache: The session's prompt-cache slot
+    ///   - speculation: The MTP drafter the phase speculates with, or nil
+    ///   - components: The logit processors that limit the reasoning
+    ///   - context: The loaded model context
+    ///   - channel: The channel to send reasoning events into
+    /// - Returns: The start of the grammar phase, or nil when the reasoning ended before its close
+    ///   and ``ReasoningBeforeGrammar/cutTransitionTokenIDs`` names no tokens to close it.
+    /// - Throws: The errors of ``runReasoningPhase(input:checkpointBoundaries:config:primedInside:maxTokens:requestedTemperature:samplingConfiguration:reasoningEntryID:responseEntryID:promptCache:speculation:components:context:channel:)``.
+    func runReasoningBeforeGrammar(
+        of prompt: GuidedPrompt,
+        grammar: GuidedGrammar,
+        maxTokens: Int,
+        reasoningMaxTokens: Int,
+        requestedTemperature: Double?,
+        samplingConfiguration: MLXSamplingConfiguration?,
+        reasoningEntryID: ReasoningEntryID,
+        responseEntryID: ResponseEntryID,
+        promptCache: ExecutorPromptCacheSlot,
+        speculation: MTPSpeculation?,
+        components: GenerationComponents,
+        context: ModelContext,
+        channel: LanguageModelExecutorGenerationChannel
+    ) async throws -> GrammarPhase? {
+        guard let reasoning = prompt.reasoning else {
+            return GrammarPhase(
+                input: prompt.input, checkpointBoundaries: prompt.checkpointBoundaries,
+                maxTokens: maxTokens)
+        }
+        let opener = reasoning.openerTokenIDs
+        let reasoningInput =
+            opener.isEmpty
+            ? prompt.input : Self.continuationInput(from: prompt.input, appending: opener)
+        let outcome = try await runReasoningPhase(
+            input: reasoningInput, checkpointBoundaries: prompt.checkpointBoundaries,
+            config: reasoning.config,
+            primedInside: Self.reasoningPrimedInside(
+                input: reasoningInput, config: reasoning.config, tokenizer: context.tokenizer),
+            maxTokens: reasoningMaxTokens, requestedTemperature: requestedTemperature,
+            samplingConfiguration: samplingConfiguration, reasoningEntryID: reasoningEntryID,
+            responseEntryID: responseEntryID, promptCache: promptCache, speculation: speculation,
+            components: components, context: context, channel: channel)
+        guard let closing = outcome.hasClosed ? [] : reasoning.cutTransitionTokenIDs else {
+            return nil
+        }
+        // The slot still names the plan of the reasoning phase. The prompt of that phase is the
+        // prompt of the turn and the opener, which is no prompt token.
+        let promptUsage = Self.usageInput(
+            fedTokenCount: outcome.fedTokenCount, appendedTokenCount: opener.count,
+            promptCache: promptCache)
+        let grammarPrompt = Self.grammarPhasePrompt(
+            continuing: prompt.input, opener: opener,
+            reasoning: outcome.tokenIDs + closing + reasoning.answerOpeningTokenIDs,
+            splicedPrompt: outcome.splicedPrompt,
+            checkpointBoundaries: prompt.checkpointBoundaries)
+        promptCache.continueTurn(
+            rendering: prompt.input.text.tokens.asArray(Int.self),
+            withPrompt: grammarPrompt.input.text.tokens.asArray(Int.self))
+        return GrammarPhase(
+            input: grammarPrompt.input, checkpointBoundaries: grammarPrompt.checkpointBoundaries,
+            maxTokens: Swift.max(maxTokens - outcome.tokenIDs.count, grammar.completionReserve),
+            reasoningTokenCount: outcome.tokenIDs.count, promptUsage: promptUsage)
+    }
+
+    /// The prompt of the grammar phase of a pass after its reasoning phase, and
     /// the checkpoint boundaries of that prompt.
     ///
     /// The grammar phase continues the caches the reasoning phase left: its prompt is the
@@ -2200,10 +2391,11 @@ extension MLXLanguageModel.Executor {
     /// with media never has, thus such a prompt keeps the render.
     ///
     /// - Parameters:
-    ///   - input: The tool-aware prompt of the turn.
-    ///   - openerTokenIDs: The opener of the frame, which the prompt of the reasoning phase
+    ///   - input: The prompt of the turn.
+    ///   - openerTokenIDs: The opener of the reasoning, which the prompt of the reasoning phase
     ///     appends to `input`. The tokens a splice represents hold it already.
-    ///   - reasoningTokenIDs: The reasoning the reasoning phase wrote.
+    ///   - reasoningTokenIDs: The reasoning the reasoning phase wrote, and the tokens between it
+    ///     and the start of the grammar.
     ///   - splicedPrompt: The splice of the plan of the reasoning phase, or nil.
     ///   - checkpointBoundaries: The checkpoint boundaries of `input`.
     /// - Returns: The prompt of the grammar phase, and its checkpoint boundaries.
@@ -2233,11 +2425,14 @@ extension MLXLanguageModel.Executor {
             tokenizer: tokenizer)
     }
 
-    /// What the think-then-call phase of a required tool turn gave.
-    struct ToolCallReasoningPhaseOutcome {
-        /// The tokens the phase generated, up to the token that closed the reasoning, or nil
-        /// when the phase ended inside its reasoning, out of budget.
-        let tokenIDs: [Int]?
+    /// What the reasoning phase before a grammar phase gave.
+    struct ReasoningPhaseOutcome {
+        /// The tokens the phase generated, up to the token that closed the reasoning.
+        let tokenIDs: [Int]
+
+        /// Whether the reasoning closed. It did not when the phase ran out of budget, or the
+        /// model stopped, inside of it.
+        let hasClosed: Bool
 
         /// The prompt tokens the generation of the phase fed: the prompt after the prefix the
         /// prompt cache served, and after the tokens the phase fed before its generation to take
@@ -2249,7 +2444,7 @@ extension MLXLanguageModel.Executor {
         let splicedPrompt: ExecutorSplicedPrompt?
     }
 
-    /// Think-then-call Phase 1: generate reasoning unconstrained until
+    /// The phase before a grammar: generate reasoning unconstrained until
     /// the model closes its thinking block, routing reasoning text to
     /// `.reasoning` events and retaining the raw token IDs to prefill into the
     /// constrained Phase 2.
@@ -2274,11 +2469,11 @@ extension MLXLanguageModel.Executor {
     /// Metal command-buffer state during teardown.
     ///
     /// If the reasoning did not close (budget exhausted mid-thought), the
-    /// caller must skip Phase 2 rather than prefill a truncated thought into
-    /// the grammar.
+    /// caller must close it or skip Phase 2 rather than start the grammar
+    /// inside the thought.
     ///
     /// - Parameters:
-    ///   - input: The prompt of the phase: the tool-aware prompt and the opener of the frame
+    ///   - input: The prompt of the phase: the prompt of the turn and the opener of the reasoning
     ///   - checkpointBoundaries: The indexes of the prompt where the phase takes its checkpoints
     ///   - config: The reasoning protocol whose close ends the phase
     ///   - primedInside: Whether the prompt ends inside the reasoning
@@ -2295,7 +2490,7 @@ extension MLXLanguageModel.Executor {
     /// - Returns: The reasoning tokens, whether the reasoning closed, and the prompt tokens the
     ///   generation fed.
     /// - Throws: The errors of the plan and of the generation, and `CancellationError`.
-    func runToolCallReasoningPhase(
+    func runReasoningPhase(
         input: LMInput,
         checkpointBoundaries: ExecutorCheckpointBoundaries,
         config: ReasoningConfig,
@@ -2310,7 +2505,7 @@ extension MLXLanguageModel.Executor {
         components: GenerationComponents,
         context: ModelContext,
         channel: LanguageModelExecutorGenerationChannel
-    ) async throws -> ToolCallReasoningPhaseOutcome {
+    ) async throws -> ReasoningPhaseOutcome {
         let parameters = Self.makeParameters(
             maxTokens: maxTokens,
             requestedTemperature: requestedTemperature,
@@ -2319,7 +2514,8 @@ extension MLXLanguageModel.Executor {
         let handler = ReasoningTokenLoopHandler(
             collector: ReasoningTokenCollector(
                 config: config, primedInside: primedInside, tokenizer: context.tokenizer))
-        var tokenIDs: [Int]?
+        var tokenIDs: [Int] = []
+        var hasClosed = false
         var completionInfo: GenerateCompletionInfo?
         let plan = try await runProtocolPass(
             input: input, parameters: parameters, handler: handler, withholdsLastToken: true,
@@ -2335,7 +2531,10 @@ extension MLXLanguageModel.Executor {
                         reasoningEntryID: reasoningEntryID, channel: channel)
                 case .closed(let closedTokenIDs):
                     tokenIDs = closedTokenIDs
+                    hasClosed = true
                     GuidedGenerationDiagnosticSink.current?.recordToolReasoningClose()
+                case .cut(let cutTokenIDs):
+                    tokenIDs = cutTokenIDs
                 case .info(let info):
                     Self.observeCompletion(info)
                     completionInfo = info
@@ -2345,8 +2544,9 @@ extension MLXLanguageModel.Executor {
         // The commit awaited the generation task; Phase 2 reuses the Stream.
         Stream.gpu.synchronize()
 
-        return ToolCallReasoningPhaseOutcome(
+        return ReasoningPhaseOutcome(
             tokenIDs: tokenIDs,
+            hasClosed: hasClosed,
             fedTokenCount: completionInfo?.promptTokenCount
                 ?? (plan?.input ?? input).text.tokens.size,
             splicedPrompt: plan?.splicedPrompt)

@@ -196,6 +196,32 @@ public struct ReasoningChannel: Sendable, Equatable {
     public static let gemma4 = ReasoningChannel(responseLabels: ["content"])
 }
 
+// MARK: - ReasoningBeforeAnswer
+
+/// How a model thinks before an answer that a grammar constrains: the text that opens its
+/// reasoning, and the text between the end of its reasoning and its answer.
+///
+/// The pass writes both texts for the model. The model writes the reasoning between them with no
+/// grammar, and the grammar starts after the second text.
+public struct ReasoningBeforeAnswer: Sendable, Equatable {
+
+    /// The text the model writes right after the prompt of its template to open its reasoning.
+    public var opening: String
+
+    /// The text the model writes after ``ReasoningConfig/endDelimiter`` to open its answer.
+    public var answerOpening: String
+
+    /// Creates the declaration.
+    ///
+    /// - Parameters:
+    ///   - opening: the text that opens the reasoning after the prompt.
+    ///   - answerOpening: the text that opens the answer after the reasoning.
+    public init(opening: String, answerOpening: String) {
+        self.opening = opening
+        self.answerOpening = answerOpening
+    }
+}
+
 // MARK: - ReasoningConfig
 
 /// Describes a model's reasoning (chain-of-thought) protocol: the delimiters
@@ -315,6 +341,15 @@ public struct ReasoningConfig: Sendable, Equatable {
     /// schema with the JSON punctuation it can still choose, or repeats itself. The default
     /// `nil` leaves the prompt of every other protocol unchanged.
     public var answerOpening: String?
+
+    /// How the model thinks before an answer that a grammar constrains, or `nil` when the grammar
+    /// starts right after the prompt.
+    ///
+    /// Set it only for a model that was measured to answer better so: the reasoning takes time
+    /// before the first character of the answer. A request turns the reasoning off with its
+    /// reasoning level, and the pass then starts at ``answerOpening``. The default `nil` leaves
+    /// such a pass of every other protocol unchanged.
+    public var reasoningBeforeAnswer: ReasoningBeforeAnswer?
 
     /// The template variable that takes a named reasoning effort level, or `nil` when the
     /// template of the model reads no such level.

@@ -189,6 +189,7 @@ struct ChatConventionsTests {
 
         var glimmerWithoutTransition = OnyxReasoningProtocol.glimmer
         glimmerWithoutTransition.budgetTransition = nil
+        glimmerWithoutTransition.reasoningBeforeAnswer = nil
         #expect(glimmerWithoutTransition == OnyxReasoningProtocol.frames)
         #expect(OnyxReasoningProtocol.glimmer.budgetTransition == .immediate)
         #expect(OnyxReasoningProtocol.frames.budgetTransition == nil)
