@@ -114,11 +114,11 @@ public struct RemoteCacheStatus: Codable, Sendable, Hashable {
     /// converts. False for a cache of no quantization, and once every layer converted.
     public let awaitsQuantization: Bool
 
-    /// How many positions one ``RemoteModelOp/decode(_:)`` may append and still rewind all but
-    /// its first step. A recurrent or speculative convolution layer, whose state cannot rewind
-    /// the steps of a decode, rewinds them through the checkpoint the worker keeps before each
-    /// step after the first, thus such a cache allows one position more than its checkpoints,
-    /// within the limit of its other layers. On a cache of no such layer it is ``rewindLimit``.
+    /// How many positions one ``RemoteModelOp/decode(_:)`` may append and still rewind them.
+    /// A recurrent or speculative convolution layer, whose state cannot rewind the steps of a
+    /// decode, rewinds them through the checkpoint the worker keeps before each step, thus such
+    /// a cache allows as many positions as it keeps checkpoints, within the limit of its other
+    /// layers. On a cache of no such layer it is ``rewindLimit``.
     ///
     /// A worker older than ``RemoteModelProtocol/decodeRewindVersion`` does not send it; its
     /// status decodes with ``rewindLimit`` in its place.
@@ -136,8 +136,8 @@ public struct RemoteCacheStatus: Codable, Sendable, Hashable {
     ///   - canLoseRewind: Whether some layer cannot rewind or can stop being able to.
     ///   - residentByteCount: The bytes the caches hold on the worker.
     ///   - awaitsQuantization: Whether the quantization of the caches has a layer to convert.
-    ///   - decodeRewindLimit: How many positions one decode op may append and still rewind all
-    ///     but its first step, or nil for `rewindLimit`.
+    ///   - decodeRewindLimit: How many positions one decode op may append and still rewind
+    ///     them, or nil for `rewindLimit`.
     public init(
         offset: Int, maxSize: Int?, evictedTokenCount: Int, isTrimmable: Bool, maxTrimCount: Int,
         rewindLimit: RemoteRewindLimit, canLoseRewind: Bool, residentByteCount: Int,
@@ -197,10 +197,10 @@ public struct RemoteCacheStatus: Codable, Sendable, Hashable {
             decodeRewindLimit: Self.decodeRewindLimit(of: caches, rewindLimit: rewindLimit))
     }
 
-    /// How many positions one decode op on `caches` may append and still rewind all but its
-    /// first step: a cache that keeps decode-step checkpoints
-    /// (``ArraysCache/keepingStepCheckpoints(_:)``) keeps one before each step after the first,
-    /// up to ``MambaCache/mostStepCheckpoints``, and every other cache rewinds as it rewinds any
+    /// How many positions one decode op on `caches` may append and still rewind them:
+    /// a cache that keeps decode-step checkpoints
+    /// (``ArraysCache/keepingStepCheckpoints(_:)``) keeps one before each step, up to
+    /// ``MambaCache/mostStepCheckpoints``, and every other cache rewinds as it rewinds any
     /// positions.
     ///
     /// - Parameters:
@@ -237,7 +237,7 @@ public struct RemoteCacheStatus: Codable, Sendable, Hashable {
             if let checkpointing = ArraysCache.keepingStepCheckpoints(entry),
                 isLayerList || checkpointing.rewindsStepsByTrim
             {
-                return .within(MambaCache.mostStepCheckpoints + 1)
+                return .within(MambaCache.mostStepCheckpoints)
             }
             if let list = entry as? CacheList {
                 return stepRewindLimit(of: list.children, isLayerList: false)

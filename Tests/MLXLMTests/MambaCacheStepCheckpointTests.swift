@@ -6,8 +6,8 @@ import Testing
 
 @testable import MLXLMCommon
 
-/// A ``MambaCache`` that keeps a checkpoint before each decode step of an op after the first, so
-/// that a rewind of the steps the consumer did not take restores the states after the last step
+/// A ``MambaCache`` that keeps a checkpoint before each decode step of an op, so that a
+/// rewind of the steps the consumer did not take restores the states after the last step
 /// it took, exactly.
 ///
 /// Each test steps a cache as a model does: every step replaces the arrays of every slot and
@@ -25,7 +25,7 @@ struct MambaCacheStepCheckpointTests {
     /// The width of each state.
     private static let width = 4
 
-    /// The checkpoints an op of the deepest rewind keeps: one before each step but the first.
+    /// The checkpoints an op of the deepest rewind keeps: one before each step.
     private static let depth = MambaCache.mostStepCheckpoints
 
     /// The steps of the verify pass of a snapshot test.
@@ -70,8 +70,8 @@ struct MambaCacheStepCheckpointTests {
         return cache
     }
 
-    /// A cache after the prompt and one op of `checkpoints + 1` steps, which keeps a checkpoint
-    /// before each step but the first.
+    /// A cache after the prompt, one step with no checkpoint, and an op of `checkpoints` steps,
+    /// which keeps a checkpoint before each.
     private static func checkpointedCache(checkpoints: Int) -> MambaCache {
         let cache = promptCache()
         step(cache)

@@ -271,6 +271,14 @@ public struct RawTokenLoopHandler: TokenLoopHandler {
         self.receivesStopTokens = receivesStopTokens
     }
 
+    /// Creates the handler that honors the stop tokens of `decoder`, or the model's own alone
+    /// without a decoder.
+    package init(decoder: (any TokenStreamDecoder)?) {
+        self.init(
+            additionalStopTokenIDs: decoder?.additionalStopTokenIDs ?? [],
+            receivesStopTokens: decoder?.receivesStopTokens ?? false)
+    }
+
     public mutating func onToken(
         _ token: Int,
         logProbabilities: DeferredTokenLogProbabilities?,

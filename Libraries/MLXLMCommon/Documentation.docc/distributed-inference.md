@@ -184,11 +184,11 @@ the app would draw with, from the same keys for a seeded sampler, so the tokens 
 logits path. The guided loop, log probabilities and logit processors of the app keep reading
 the logits.
 
-An op runs only as many steps as the cache can rewind all but the first of, so that the app can
-drop the steps the consumer did not take when the generation ends. A recurrent layer cannot
+An op runs only as many steps as the cache can rewind, so that the app can drop
+the steps the consumer did not take when the generation ends. A recurrent layer cannot
 trim, and the convolution states of Inkling 2 rewind a verify pass but not the steps of a
 decode. A worker of ``RemoteModelProtocol/decodeRewindVersion`` or later keeps a checkpoint of
-each such layer before each step of an op after the first, and reports how far it rewinds in
+each such layer before each step of an op, and reports how far it rewinds in
 ``RemoteCacheStatus/decodeRewindLimit``, so an op on such a cache runs several steps. The op
 that gives the first token runs one step, so the first token waits on one step only. On an
 older worker a cache of a recurrent layer runs one step per op. An older worker reports the

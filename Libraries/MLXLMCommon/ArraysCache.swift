@@ -265,8 +265,9 @@ private struct ArraysCachePosition {
     }
 }
 
-/// The checkpoints a cache keeps before the decode steps of one cluster decode op: every slot of
-/// the cache and its position before each step after the first, oldest first.
+/// The checkpoints a cache keeps before the steps of a decode, those of one cluster decode op or
+/// the last step of a local stream: every slot of the cache and its position before each step,
+/// oldest first.
 ///
 /// Each step of a decode gives each slot a new array, thus the arrays a checkpoint holds are the
 /// states before that step, unchanged, and no copy is needed. Like the data a verify pass keeps,
@@ -326,8 +327,8 @@ private struct DecodeStepCheckpoints {
     }
 }
 
-/// A cache that keeps a checkpoint before each decode step of a cluster decode op after the
-/// first, so that a rewind of the steps the app did not take restores it exactly.
+/// A cache that keeps a checkpoint before the steps of a decode, so that a rewind of the steps
+/// the consumer did not take, or gives back, restores it exactly.
 package protocol DecodeStepCheckpointing: KVCache {
 
     /// Keeps every slot of the cache as the checkpoint before the next decode step of an op.
@@ -407,9 +408,9 @@ public class MambaCache: ArraysCache, DecodeStepCheckpointing {
     /// restores. The slots of a verify and the checkpoints exclude each other.
     private var stepCheckpoints = DecodeStepCheckpoints()
 
-    /// The most decode-step checkpoints a cache keeps: an op of one step more rewinds all but
-    /// its first step, as deep as a verify rewinds its drafts.
-    package static let mostStepCheckpoints = GatedDeltaDecodeKernel.mostRewoundTokens
+    /// The most decode-step checkpoints a cache keeps: an op runs as many steps as a verify feeds
+    /// tokens, the bonus token and its drafts, and rewinds each of them.
+    package static let mostStepCheckpoints = GatedDeltaDecodeKernel.mostRewoundTokens + 1
 
     /// The slots of a Mamba layer: the convolution state and the recurrent state.
     private static let stateSlotCount = 2
@@ -468,8 +469,7 @@ public class MambaCache: ArraysCache, DecodeStepCheckpointing {
 
     /// Keeps every slot of the cache as the checkpoint before the next decode step of an op, so
     /// that a rewind of that step and the steps after it restores them
-    /// (``selectSpeculativeSlot(rollingBack:)``). Call it before each step of the op but the
-    /// first, which no rewind of the op rejects.
+    /// (``selectSpeculativeSlot(rollingBack:)``). Call it before each step of the op.
     ///
     /// The checkpoint replaces the slots of a verify pass. The cache keeps at most
     /// ``mostStepCheckpoints``, and drops the oldest past that. When the cache moved other than
@@ -839,8 +839,7 @@ public final class SpeculativeConvolutionCache: ArraysCache, VerifyInputRewindab
 
     /// Keeps every slot of the cache as the checkpoint before the next decode step of an op, so
     /// that a trim of that step and the steps after it restores them. Call it before each step of
-    /// the op but the first, which no trim of the op rejects. The checkpoint replaces the
-    /// windows of a verify pass.
+    /// the op. The checkpoint replaces the windows of a verify pass.
     package func pushStepCheckpoint() {
         verify = nil
         stepCheckpoints.push(slots: cache, at: position)

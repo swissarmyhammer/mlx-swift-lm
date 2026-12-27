@@ -84,7 +84,7 @@ struct MTPSpeculationTests {
         let (stream, _) = try generateProtocolTokensTask(
             input: LMInput(tokens: MLXArray(Self.prompt.map(Int32.init))),
             parameters: GenerateParameters(maxTokens: Self.generatedTokenCount, temperature: 0),
-            context: context, decoder: nil, speculation: speculation)
+            context: context, handler: RawTokenLoopHandler(), speculation: speculation)
         return try await Qwen35MTPFixture.collect(stream)
     }
 

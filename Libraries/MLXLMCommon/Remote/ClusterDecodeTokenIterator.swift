@@ -14,10 +14,10 @@ private let clusterDecodeLogger = MLXLogger(label: "cluster-decode-iterator")
 /// the sampler the app would draw with, from the same keys for a seeded sampler (see
 /// ``RemoteSampling``), so the stream writes the tokens a ``TokenIterator`` writes.
 ///
-/// An op runs only as many steps as the cache can rewind all but the first of. A worker of
+/// An op runs only as many steps as the cache can rewind. A worker of
 /// ``RemoteModelProtocol/decodeRewindVersion`` or later keeps checkpoints of the steps of an op
-/// on a recurrent layer, so an op on a hybrid cache runs up to one step more than those
-/// checkpoints (``RemoteCacheStatus/decodeRewindLimit``). On an older worker such a cache runs
+/// on a recurrent layer, so an op on a hybrid cache runs as many steps as it keeps checkpoints
+/// (``RemoteCacheStatus/decodeRewindLimit``). On an older worker such a cache runs
 /// one step per op, which still saves the logits and the sampling in the app but keeps one round
 /// trip per token.
 ///
@@ -51,6 +51,9 @@ package struct ClusterDecodeTokenIterator: TokenIteratorProcessing {
 
     /// The draws the stream took: one per sampled token.
     private var drawCount: UInt64 = 0
+
+    /// Whether the end of the generation takes the last token back out of the caches.
+    var withholdsLastToken = false
 
     /// The maximum number of tokens to generate, or `nil` for no limit.
     package let maxTokens: Int?
@@ -210,9 +213,9 @@ package struct ClusterDecodeTokenIterator: TokenIteratorProcessing {
     /// op that feeds the first token, which the consumer waits on: the op returns its tokens
     /// together, thus each step after its first would delay the first token. One while
     /// a layer of the cache waits to convert, so the caches convert after the same step a local
-    /// generation converts them after; and no more than the cache can rewind all but the first
-    /// of, so that ``finalizeGeneration()`` can rewind the steps the consumer does not take and
-    /// no op leaves a token the ledger would not name.
+    /// generation converts them after; and no more than the cache can rewind, so that
+    /// ``finalizeGeneration()`` can rewind the steps the consumer does not take and no op leaves
+    /// a token the ledger would not name.
     private var nextStepCount: Int {
         guard tokenCount > 0, !remote.status.awaitsQuantization else { return 1 }
         let steps =
@@ -222,9 +225,8 @@ package struct ClusterDecodeTokenIterator: TokenIteratorProcessing {
         return (2 ... steps).last { canRewindOp(appending: nextFeed.count + $0 - 1) } ?? 1
     }
 
-    /// Whether the cache can rewind all but the first step of an op that appends `positions`
-    /// positions: through the checkpoints of a worker that keeps them on a recurrent layer, else
-    /// by a trim.
+    /// Whether the cache can rewind the steps of an op that appends `positions` positions: through
+    /// the checkpoints of a worker that keeps them on a recurrent layer, else by a trim.
     ///
     /// - Parameter positions: The positions the op would append.
     /// - Returns: The answer the worker reported.
@@ -258,17 +260,18 @@ package struct ClusterDecodeTokenIterator: TokenIteratorProcessing {
     }
 }
 
-extension ClusterDecodeTokenIterator: GenerationFinalizingTokenIterator {
+extension ClusterDecodeTokenIterator: LastTokenWithholdingIterator {
 
-    /// Trims the fed tokens the consumer did not take from the caches of every rank.
+    /// Trims the fed tokens the consumer did not take from the caches of every rank, and the last
+    /// token it took when the stream withholds it: each token was fed before it was returned.
     mutating func finalizeGeneration() {
         defer { processor?.finalizeGeneration() }
         let discarded = pendingTokens.count - pendingIndex
         pendingTokens.removeLast(discarded)
-        guard discarded > 0, !failed else { return }
-        let trimmed = remote.trim(discarded)
-        cacheStorage.commitDroppedTokens(trimmed)
-        if trimmed != discarded {
+        guard !failed else { return }
+        let trimmed = cacheStorage.trimTail(
+            of: remote, discarded: discarded, andLastToken: withholdsLastToken && tokenCount > 0)
+        if trimmed < discarded {
             assertionFailure("The worker trimmed \(trimmed) of \(discarded) decoded tokens")
             clusterDecodeLogger.error(
                 "The worker trimmed \(trimmed) of \(discarded) decoded tokens; the cache holds "

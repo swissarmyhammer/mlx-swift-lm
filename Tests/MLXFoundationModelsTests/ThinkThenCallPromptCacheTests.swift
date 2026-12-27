@@ -19,7 +19,8 @@ import Testing
 /// Each test runs a plain turn, then a required tool turn over the plain turn's response whose
 /// prompt ends with the opening of the reasoning, thus the reasoning phase starts inside its
 /// reasoning. The target is a hybrid model, the tiny Inkling 2 target whose sliding-window and
-/// convolution caches cannot rewind, or a Qwen 3.5 target whose layers are all full attention,
+/// convolution caches cannot rewind or a Qwen 3.5 target with a recurrent layer, which decodes
+/// plainly or with its MTP drafter, or a Qwen 3.5 target whose layers are all full attention,
 /// in this process or behind a `ClusterLanguageModel` over an in-process worker. The tokenizer
 /// is ``ToolCallAlphabetTokenizer``, thus the grammar phase can write a tool call, and its
 /// render has no generation prompt.
@@ -46,20 +47,31 @@ struct ThinkThenCallPromptCacheTests {
         /// The tiny Inkling 2 target, whose caches cannot rewind.
         case hybrid
 
+        /// The Qwen 3.5 target of the fixture, whose first layer is recurrent.
+        case recurrent
+
+        /// ``recurrent``, which decodes with the MTP drafter of the fixture.
+        case drafted
+
         /// A Qwen 3.5 target whose layers are all full attention, whose caches all rewind.
         case attentionOnly
 
+        /// Whether the target decodes with the drafter of the fixture.
+        var speculates: Bool { self == .drafted }
+
         /// Makes the target.
         ///
+        /// - Parameter fixture: The fixture whose target ``recurrent`` and ``drafted`` run.
         /// - Returns: The target.
         /// - Throws: The error of the target.
-        func make() throws -> any MLXLMCommon.LanguageModel {
+        func make(_ fixture: Qwen35MTPFixture) throws -> any MLXLMCommon.LanguageModel {
             switch self {
             case .hybrid:
                 try Inkling2TinyModels.target(
                     json: Inkling2TinyModels.draftJSON(
                         vocabularySize: Qwen35MTPFixture.vocabularySize,
                         unpaddedVocabularySize: Qwen35MTPFixture.vocabularySize))
+            case .recurrent, .drafted: fixture.target
             case .attentionOnly:
                 try Qwen35AttentionOnlyTarget.make()
             }
@@ -189,19 +201,23 @@ struct ThinkThenCallPromptCacheTests {
             let weights = try makeScriptedWeightsDirectory()
             let folder = PromptCacheTestStore.folder(named: "ThinkThenCallPromptCacheTests")
             folders = [weights, folder]
-            let local = try target.make()
+            let fixture = try Qwen35MTPFixture()
+            let local = try target.make(fixture)
             let served: any MLXLMCommon.LanguageModel =
                 switch placement {
                 case .local: local
                 case .clustered:
                     try ClusterLanguageModel.connect(
                         over: InProcessRemoteModelWorker(
-                            model: local, vocabularySize: Qwen35MTPFixture.vocabularySize))
+                            model: local, vocabularySize: Qwen35MTPFixture.vocabularySize,
+                            drafter: target.speculates ? fixture.drafter : nil))
                 }
-            model = try Qwen35MTPFixture().makeLanguageModel(
+            model = fixture.makeLanguageModel(
                 weights: weights, target: served,
                 capabilities: [.reasoning, .toolCalling, .guidedGeneration],
-                resolver: resolver, tokenizer: tokenizer, toolCallFormat: history.toolCallFormat)
+                resolver: resolver, tokenizer: tokenizer, toolCallFormat: history.toolCallFormat,
+                speculativeDecoding: target.speculates
+                    ? try Qwen35MTPFixture.makeSpeculativeDecoding() : nil)
             store = ExecutorPromptCacheStore(
                 directory: folder,
                 capacityReader: PromptCacheSpoolFixtureVolume.capacity(ofVolumeOf:))
@@ -394,14 +410,15 @@ struct ThinkThenCallPromptCacheTests {
         #expect(Self.cached(turns.warm.turn) == Self.prompt(turns.warm.turn) - fed)
     }
 
-    /// Expects that the grammar phase of the warm tool turn fed no more prompt tokens than its
-    /// reasoning phase wrote.
+    /// Expects that the grammar phase of each tool turn, warm and cold, fed one token: the one
+    /// that closed the reasoning. The reasoning phase left every token before it in the caches.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    private static func expectGrammarPhaseFedNoMoreThanTheReasoning(_ turns: Turns) throws {
-        let reasoningTokenCount = try #require(turns.warm.turn.usage.first).reasoningTokenCount
-        let fed = try #require(turns.warm.sink.fedPromptTokenCounts.last)
-
-        #expect(fed <= reasoningTokenCount)
+    private static func expectGrammarPhasesFedTheClosingTokenAlone(_ turns: Turns) throws {
+        for tool in [turns.warm, turns.cold] {
+            let usage = try #require(tool.turn.usage.first)
+            try #require(usage.reasoningTokenCount > minimumReasoningTokenCount)
+            #expect(tool.sink.fedPromptTokenCounts == [1])
+        }
     }
 
     /// Expects that the warm tool turn wrote the reasoning, the sampled tokens and the tool
@@ -416,10 +433,10 @@ struct ThinkThenCallPromptCacheTests {
 
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     @Test(arguments: Placement.allCases, Target.allCases)
-    func theGrammarPhaseFeedsNoMoreThanTheReasoning(placement: Placement, target: Target)
+    func theGrammarPhaseFeedsTheClosingTokenAlone(placement: Placement, target: Target)
         async throws
     {
-        try Self.expectGrammarPhaseFedNoMoreThanTheReasoning(
+        try Self.expectGrammarPhasesFedTheClosingTokenAlone(
             try await Self.turns(placement, target))
     }
 
@@ -433,10 +450,10 @@ struct ThinkThenCallPromptCacheTests {
 
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     @Test(arguments: Placement.allCases, Target.allCases)
-    func theGrammarPhaseAfterASpliceFeedsNoMoreThanTheReasoning(
+    func theGrammarPhaseAfterASpliceFeedsTheClosingTokenAlone(
         placement: Placement, target: Target
     ) async throws {
-        try Self.expectGrammarPhaseFedNoMoreThanTheReasoning(
+        try Self.expectGrammarPhasesFedTheClosingTokenAlone(
             try await Self.turns(placement, target, .spliced))
     }
 

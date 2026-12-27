@@ -232,6 +232,25 @@ package final class KVCacheStorage {
         return rewound
     }
 
+    /// Keeps the state of each recurrent cache before the next step of a decode, and drops the
+    /// state before the step it kept last, so that ``rewindStep()`` can step back over one token.
+    ///
+    /// Each step gives a recurrent cache new arrays, thus the kept state costs no copy.
+    package func keepStepCheckpoint() {
+        discardSpeculativePromptCacheCheckpoints(cache)
+        pushDecodeStepCheckpoints(on: cache)
+    }
+
+    /// Steps back over the one token fed after ``keepStepCheckpoint()``, and drops what that kept.
+    ///
+    /// - Returns: 1, or 0 when a cache cannot step back; the caches then keep the token.
+    @discardableResult
+    package func rewindStep() -> Int {
+        defer { discardSpeculativePromptCacheCheckpoints(cache) }
+        let trimmed = trim(1)
+        return trimmed > 0 ? trimmed : rewindSpeculative(1)
+    }
+
     /// Open a staged round over these entries, or `nil` when one of them cannot take part.
     ///
     /// Every leaf is classified before anything is constructed, so a refusal leaves the entries

@@ -340,7 +340,7 @@ struct ClusterDecodeTests {
 
         #expect(
             Self.decodeStepCounts(stream.worker).dropFirst(Self.promptAndFirstTokenStepCounts.count)
-                .first == MambaCache.mostStepCheckpoints + 1)
+                .first == MambaCache.mostStepCheckpoints)
     }
 
     @Test("a decode on a hybrid cache of a worker of the decode version runs one step an op")

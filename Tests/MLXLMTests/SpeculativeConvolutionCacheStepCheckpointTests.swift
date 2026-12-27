@@ -6,8 +6,8 @@ import Testing
 
 @testable import MLXLMCommon
 
-/// A ``SpeculativeConvolutionCache`` that keeps a checkpoint before each decode step of an op
-/// after the first, so that a trim of the steps the consumer did not take restores the states
+/// A ``SpeculativeConvolutionCache`` that keeps a checkpoint before each decode step of an op,
+/// so that a trim of the steps the consumer did not take restores the states
 /// after the last step it took, exactly.
 ///
 /// Each test steps a cache as an Inkling 2 layer does: every step replaces the array of every
@@ -31,7 +31,7 @@ struct SpeculativeConvolutionCacheStepCheckpointTests {
     /// The most tokens of a verify pass whose windows the cache keeps.
     private static let maximumVerifyPositions = 16
 
-    /// The checkpoints an op of the deepest rewind keeps: one before each step but the first.
+    /// The checkpoints an op of the deepest rewind keeps: one before each step.
     private static let depth = MambaCache.mostStepCheckpoints
 
     /// The tokens of the verify pass of a window test.
@@ -73,8 +73,8 @@ struct SpeculativeConvolutionCacheStepCheckpointTests {
         return cache
     }
 
-    /// A cache after the prompt and one op of `checkpoints + 1` steps, which keeps a checkpoint
-    /// before each step but the first.
+    /// A cache after the prompt, one step with no checkpoint, and an op of `checkpoints` steps,
+    /// which keeps a checkpoint before each.
     private static func checkpointedCache(checkpoints: Int) -> SpeculativeConvolutionCache {
         let cache = promptCache()
         step(cache)

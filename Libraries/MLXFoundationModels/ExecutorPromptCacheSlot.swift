@@ -264,12 +264,13 @@ final class ExecutorPromptCacheSlot: @unchecked Sendable {
     /// tokens that pass wrote. Two streams of tokens then part, and the slot
     /// keeps them apart:
     ///
-    /// - The ledger names the tokens the caches hold. It holds the whole of
-    ///   `promptTokens`: the generation fed that prompt, and the tokens it wrote
-    ///   before its stop reached it. No reuse rule serves such a prompt, as a
-    ///   pass feeds one token at least. Caches that can rewind thus go back to
-    ///   the token before the last token of `promptTokens`, and the pass extends
-    ///   the ledger by that token. Caches that cannot rewind stay as they are,
+    /// - The ledger names the tokens the caches hold. It ends before the last
+    ///   token of `promptTokens`, which the pass then feeds alone, when the
+    ///   generation withheld that token. Otherwise it holds the whole of
+    ///   `promptTokens`, and no reuse rule serves such a prompt, as a pass feeds
+    ///   one token at least. Caches that can rewind then go back to the token
+    ///   before the last token of `promptTokens`, and the pass extends the
+    ///   ledger by that token. Caches that cannot rewind stay as they are,
     ///   and the plan of the pass goes back to a checkpoint of the entry. A
     ///   rewind that fails leaves the caches where no ledger names them, thus
     ///   the slot then holds no cache.

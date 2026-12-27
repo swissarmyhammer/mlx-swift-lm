@@ -405,18 +405,26 @@ struct InklingExecutorToolLoopTests {
         #expect(pass.toolCallNames == [InklingWeatherToolLoop.toolName])
     }
 
-    @Test("with thinking off a required pass closes a thought that does not end, then calls")
+    @Test(
+        "a required pass whose thought the limit cuts goes on as after a thought the model closed")
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    func withThinkingOffARequiredPassClosesAThoughtWithoutEnd() async throws {
-        let limit = Self.thinkingOffTokenLimit
+    func aRequiredPassGoesOnAfterAThoughtTheLimitCut() async throws {
+        let thought = Self.thought(Self.thinkingOffTokenLimit)
         let call = Self.loop.callFrame("Rome") + Self.loop.tokens(.endSampling)
+        // The first thought does not end, thus the limit writes the frame end of the second.
+        for thinking in [thought + thought, thought + Self.loop.tokens(.endMessage)] {
+            let recorder = ScriptedPromptRecorder()
+            let pass = try await Self.respondOnce(
+                rounds: [thinking, call], reasoningLevel: .custom("no_think"),
+                toolCallingMode: .required, recorder: recorder)
 
-        let pass = try await Self.respondOnce(
-            rounds: [Self.thought(limit * 2), call], reasoningLevel: .custom("no_think"),
-            toolCallingMode: .required)
-
-        #expect(pass.reasoningText == String(repeating: Self.loop.reasoning, count: limit))
-        #expect(pass.toolCallNames == [InklingWeatherToolLoop.toolName])
+            #expect(
+                pass.reasoningText
+                    == String(repeating: Self.loop.reasoning, count: thought.count))
+            #expect(recorder.prompts.dropFirst() == [Self.loop.tokens(.endMessage)])
+            #expect(pass.toolCallNames == [InklingWeatherToolLoop.toolName])
+            #expect(pass.toolCallArguments == [Self.romeArguments])
+        }
     }
 
     // MARK: - Required tool mode
@@ -432,6 +440,7 @@ struct InklingExecutorToolLoopTests {
     ///   - reasoningLevel: the reasoning level of the request.
     ///   - toolCallFormat: the tool-call format of the model.
     ///   - toolCallingMode: the tool mode of the request.
+    ///   - recorder: the recorder of the prompt of each generation, or `nil` for none.
     /// - Returns: what the pass streamed.
     /// - Throws: the error of the executor.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
@@ -439,13 +448,14 @@ struct InklingExecutorToolLoopTests {
         rounds: [[Int]],
         capabilities: [LanguageModelCapabilities.Capability] = [.reasoning, .toolCalling],
         reasoningLevel: ContextOptions.ReasoningLevel?, toolCallFormat: ToolCallFormat = .inkling,
-        toolCallingMode: GenerationOptions.ToolCallingMode = .allowed
+        toolCallingMode: GenerationOptions.ToolCallingMode = .allowed,
+        recorder: ScriptedPromptRecorder? = nil
     ) async throws -> ScriptedPassResult {
         let weights = try makeScriptedWeightsDirectory()
         defer { try? FileManager.default.removeItem(at: weights) }
         let model = makeModel(
             rounds: rounds, capabilities: capabilities, weights: weights,
-            toolCallFormat: toolCallFormat)
+            toolCallFormat: toolCallFormat, recorder: recorder)
         let store = PromptCacheTestStore.withoutWrites(folderNamed: "InklingExecutorToolLoop")
         return try await ScriptedExecutorPass.respond(
             to: request(

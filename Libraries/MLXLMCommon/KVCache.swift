@@ -733,12 +733,12 @@ package func canRewindSpeculativeVerify(_ cache: [KVCache], positions: Int) -> B
 
 /// Rewind the rejected tail of a speculative verify, or the untaken steps of a decode op, in a
 /// hybrid attention/recurrent cache by `numTokens` tokens. Attention entries trim
-/// exactly, as far as ``KVCache/maxTrimCount`` allows; Mamba entries select the snapshot slot
-/// the verify kept after its last accepted token, or the decode-step checkpoint the op kept
-/// before its oldest untaken step (``MambaCache/pushStepCheckpoint()``). A verify of `T` tokens
+/// exactly, as far as ``KVCache/maxTrimCount`` allows, and one token whatever a ring evicted;
+/// Mamba entries select the snapshot slot the verify kept after its last accepted token, or the
+/// decode-step checkpoint the op kept before its oldest untaken step
+/// (``MambaCache/pushStepCheckpoint()``). A verify of `T` tokens
 /// keeps `T` slots and rewinds one to `T - 1` tokens: the bonus token at its head is always
-/// committed. A decode op of `K` steps keeps `K - 1` checkpoints and rewinds one to `K - 1`
-/// steps: its first step is always committed.
+/// committed. A decode op of `K` steps keeps `K` checkpoints and rewinds one to `K` steps.
 /// A rewind keeps the slots of the tokens it keeps, thus a later rewind of the
 /// same verify, short of its bonus token, rewinds further: a stream that stops
 /// before it returns its accepted drafts rewinds them. The restored recurrent
@@ -762,6 +762,18 @@ package func rewindSpeculativePromptCache(
     return rewound
 }
 
+/// Whether `entry` can step back over its newest token by a trim, so that a token fed in its
+/// place reads what it would have read there. A ring that evicted rows can, beyond its
+/// ``KVCache/maxTrimCount`` (``RotatingKVCache/canStepBack``), also as a child of a
+/// ``CacheList``.
+private func canStepBack(_ entry: any KVCache) -> Bool {
+    switch entry {
+    case let list as CacheList: list.children.allSatisfy(canStepBack)
+    case let ring as RotatingKVCache: ring.canStepBack
+    default: entry.maxTrimCount > 0
+    }
+}
+
 /// The rewind of ``rewindSpeculativePromptCache(_:numTokens:)``, before the
 /// restored states are evaluated.
 private func rewindSpeculativeEntries(
@@ -774,7 +786,7 @@ private func rewindSpeculativeEntries(
             if let recurrent = MambaCache.rewindingBySlots(entry) {
                 return recurrent.speculativeSlotCount > numTokens
             }
-            return entry.maxTrimCount >= numTokens
+            return entry.maxTrimCount >= numTokens || (numTokens == 1 && canStepBack(entry))
         })
     else { return 0 }
 
@@ -790,6 +802,16 @@ private func rewindSpeculativeEntries(
         }
     }
     return numTokens
+}
+
+/// Keeps a checkpoint of each cache of `cache` that keeps decode-step checkpoints
+/// (``ArraysCache/keepingStepCheckpoints(_:)``), before the next step of a decode.
+///
+/// - Parameter cache: The cache of each layer.
+package func pushDecodeStepCheckpoints(on cache: [KVCache]) {
+    for leaf in KVCacheTree.leaves(in: cache) {
+        ArraysCache.keepingStepCheckpoints(leaf.cache)?.pushStepCheckpoint()
+    }
 }
 
 package func discardSpeculativePromptCacheCheckpoints(_ cache: [KVCache]) {

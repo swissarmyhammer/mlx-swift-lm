@@ -299,16 +299,21 @@ package func generateTokensTask(
     )
 }
 
-/// Package-only raw generation for framed response protocols.
-///
-/// The decoder remains owned by the caller; this function only applies its
-/// semantic stop-token policy to the generic generation loop.
+/// Package-only generation for a caller that keeps a token ledger of `cache`,
+/// whose `handler` turns the raw tokens into the events of the stream.
 ///
 /// The task answers every token the iterator generated, in order, which is
 /// more than the stream yields: a suppressed stop token stays out of the
-/// stream and its forward pass has already advanced the cache. A caller that
-/// keeps a token ledger of that cache needs the whole list.
+/// stream and its forward pass has already advanced the cache. The ledger
+/// needs the whole list.
 ///
+///   - handler: makes the events, and can end the generation at a token. A
+///     ``RawTokenLoopHandler`` streams the tokens to a caller that owns the
+///     decoder of a framed response protocol, and stops at its stop tokens.
+///   - withholdsLastToken: whether `cache` ends before the last token the
+///     generation returned, so that a generation that continues the cache
+///     feeds that token and nothing again. A cache that cannot step back
+///     holds the token.
 ///   - speculation: the MTP drafter the generation speculates with, or `nil`
 ///     for plain decode, as
 ///     ``generateTaskRecordingTokens(input:cache:state:parameters:context:speculation:mtpContinuation:components:wiredMemoryTicket:tools:preparedState:handOff:)``
@@ -320,26 +325,31 @@ package func generateTokensTask(
 ///   - handOff: receives, when the generation ends, the drafter continuation
 ///     aligned with what `cache` then holds, or `nil`, and the caches the
 ///     generation last wrote into, as that function hands them over.
-/// - Returns: the stream of raw tokens, and the task that generates them. The
-///   value of the task is every generated token.
-package func generateProtocolTokensTask(
+/// - Returns: the stream of the events of `handler`, and the task that generates
+///   them. The value of the task is every generated token.
+package func generateProtocolTokensTask<Handler: TokenLoopHandler>(
     input: LMInput,
     cache: [KVCache]? = nil,
     state: LMOutput.State? = nil,
     parameters: GenerateParameters,
     context: ModelContext,
-    decoder: (any TokenStreamDecoder)?,
+    handler: consuming Handler,
+    withholdsLastToken: Bool = false,
     speculation: MTPSpeculation? = nil,
     mtpContinuation: MTPDrafterContinuation? = nil,
     components: GenerationComponents = .init(),
     wiredMemoryTicket: WiredMemoryTicket? = nil,
     preparedState: PreparedGenerationState = { _, _ in },
     handOff: GenerationHandOff = GenerationHandOff()
-) throws -> (AsyncStream<TokenGeneration>, Task<[Int], Never>) {
-    let iterator = try makePreparedIterator(
+) throws -> (AsyncStream<Handler.Output>, Task<[Int], Never>) {
+    var iterator = try makePreparedIterator(
         input: input, cache: cache, state: state, parameters: parameters, context: context,
         speculation: speculation, mtpContinuation: mtpContinuation, components: components,
         preparedState: preparedState)
+    if withholdsLastToken, var withholding = iterator as? any LastTokenWithholdingIterator {
+        withholding.withholdsLastToken = true
+        iterator = withholding
+    }
     return generateLoopTask(
         promptTokenCount: input.text.tokens.size,
         modelConfiguration: context.configuration,
@@ -347,9 +357,7 @@ package func generateProtocolTokensTask(
         iterator: iterator,
         wiredMemoryTicket: wiredMemoryTicket,
         tokenCollector: RecordingGeneratedTokenList(handOff: handOff),
-        handler: RawTokenLoopHandler(
-            additionalStopTokenIDs: decoder?.additionalStopTokenIDs ?? [],
-            receivesStopTokens: decoder?.receivesStopTokens ?? false)
+        handler: handler
     )
 }
 

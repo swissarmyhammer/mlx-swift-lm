@@ -160,7 +160,7 @@ struct IgnoringGeneratedTokens: GeneratedTokenCollector {
 /// into (see ``GenerationCacheProviding``).
 ///
 /// ``generateTaskRecordingTokens(input:cache:state:parameters:context:speculation:mtpContinuation:components:wiredMemoryTicket:tools:preparedState:handOff:)``
-/// and ``generateProtocolTokensTask(input:cache:state:parameters:context:decoder:speculation:mtpContinuation:components:wiredMemoryTicket:preparedState:handOff:)``
+/// and ``generateProtocolTokensTask(input:cache:state:parameters:context:handler:withholdsLastToken:speculation:mtpContinuation:components:wiredMemoryTicket:preparedState:handOff:)``
 /// both take one, and the collector they build hands over through it.
 package struct GenerationHandOff: Sendable {
 

@@ -578,6 +578,17 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
         return live == offset ? offset : Swift.max(0, live - maxCacheSize)
     }
 
+    /// Whether the ring can step back over its newest token, so that a token fed in its place
+    /// reads the rows it would have read there.
+    ///
+    /// A full window steps back too, although ``maxTrimCount`` is then zero: the row the newest
+    /// token evicted lies outside the window of its place. A window that stepped back is a row
+    /// short, thus it steps back again only after the next token.
+    var canStepBack: Bool {
+        let live = liveRows
+        return live == offset ? live > 0 : live >= maxCacheSize && live > keep
+    }
+
     public override func isTrimmable(after positions: Int) -> Bool {
         // This conservative predicate requires the whole prefix. Counted rewinds
         // can also use the limited history described by `maxTrimCount`.

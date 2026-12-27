@@ -7,23 +7,36 @@ import MLXLMTestSupport
 import Testing
 import os
 
-/// Holds the caches a generation hands over when it ends.
+/// Holds the caches and the drafter continuation a generation hands over when it ends.
 ///
 /// The generation calls back on its own thread before its task returns, and the test reads after
-/// it awaited that task, thus a lock holds the caches.
-private final class GenerationCacheRecorder: Sendable {
+/// it awaited that task, thus locks hold them.
+final class GenerationHandOffRecorder: Sendable {
 
     /// The caches the generation handed over, or nil.
     private let received = OSAllocatedUnfairLock<SendableBox<[KVCache]>?>(initialState: nil)
 
-    /// The hand-off the generation gives its caches to.
+    /// The drafter continuation the generation handed over, or nil.
+    private let receivedContinuation = OSAllocatedUnfairLock<MTPDrafterContinuation?>(
+        initialState: nil)
+
+    /// The hand-off the generation gives its caches and its drafter continuation to.
     var handOff: GenerationHandOff {
-        GenerationHandOff(generationCache: { caches in self.received.withLock { $0 = caches } })
+        GenerationHandOff(
+            drafterContinuation: { continuation in
+                self.receivedContinuation.withLock { $0 = continuation }
+            },
+            generationCache: { caches in self.received.withLock { $0 = caches } })
     }
 
     /// The caches the generation handed over, or nil when it handed none.
     func takeCaches() -> [KVCache]? {
         received.withLock { $0.take() }?.consume()
+    }
+
+    /// The drafter continuation the generation handed over, or nil when it handed none.
+    func takeContinuation() -> MTPDrafterContinuation? {
+        receivedContinuation.withLock { $0.take() }
     }
 }
 
@@ -69,7 +82,7 @@ struct GenerationCacheHandOffTests {
     private func recordingRunHandOff(speculates: Bool) async throws -> [KVCache]? {
         let fixture = try Qwen35MTPFixture(headDimension: Self.quantizableHeadDimension)
         let context = fixture.makeModelContext()
-        let recorder = GenerationCacheRecorder()
+        let recorder = GenerationHandOffRecorder()
         let (stream, task) = try generateTaskRecordingTokens(
             input: Self.input, cache: try context.model.newCache(parameters: nil),
             parameters: Self.eightBitParameters, context: context,
@@ -98,10 +111,10 @@ struct GenerationCacheHandOffTests {
     func aProtocolGenerationHandsOverTheCachesItCompressed() async throws {
         let fixture = try Qwen35MTPFixture(headDimension: Self.quantizableHeadDimension)
         let context = fixture.makeModelContext()
-        let recorder = GenerationCacheRecorder()
+        let recorder = GenerationHandOffRecorder()
         let (stream, task) = try generateProtocolTokensTask(
             input: Self.input, cache: try context.model.newCache(parameters: nil),
-            parameters: Self.eightBitParameters, context: context, decoder: nil,
+            parameters: Self.eightBitParameters, context: context, handler: RawTokenLoopHandler(),
             handOff: recorder.handOff)
         for await _ in stream {}
         _ = await task.value

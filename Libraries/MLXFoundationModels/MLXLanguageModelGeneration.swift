@@ -574,9 +574,8 @@ extension MLXLanguageModel.Executor {
                 speculation: speculation,
                 components: try toolAwareRender.limitingThinking(tokenizer: context.tokenizer),
                 context: context, channel: channel)
-            reasoningTokenIDs = phase1.tokenIDs
             splicedPrompt = phase1.splicedPrompt
-            if !phase1.closed {
+            guard let closedTokenIDs = phase1.tokenIDs else {
                 // Cut off mid-thought (budget exhausted before
                 // `</think>`). Don't prefill a truncated thought
                 // into the grammar — signal and finish. Phase 1
@@ -584,6 +583,7 @@ extension MLXLanguageModel.Executor {
                 await Self.emitIncompleteOutput(entryID: entryID, into: channel)
                 return
             }
+            reasoningTokenIDs = closedTokenIDs
             // The slot still names the plan of this phase. Its prompt is the
             // prompt of the turn and the opener, which is no prompt token.
             reasoningPromptUsage = Self.usageInput(
@@ -977,8 +977,10 @@ extension MLXLanguageModel.Executor {
     /// - Parameters:
     ///   - input: the prepared input of the pass.
     ///   - parameters: the generation parameters of the pass.
-    ///   - decoder: the protocol decoder whose stop tokens the generation
-    ///     honors, or nil for the raw token stream of a plain generation.
+    ///   - handler: turns the raw tokens of the generation into the events of
+    ///     its stream, and can end the generation at a token.
+    ///   - withholdsLastToken: whether the cache the pass leaves ends before
+    ///     its last token, for a pass that continues it.
     ///   - checkpointBoundaries: the indexes of the prompt where the pass
     ///     takes its checkpoints.
     ///   - promptCache: the slot of the session.
@@ -992,13 +994,13 @@ extension MLXLanguageModel.Executor {
     /// - Returns: the plan the pass ran, or nil when the pass carried no cache.
     /// - Throws: the error of the plan, of the generation, or of `consume`.
     @discardableResult
-    func runProtocolPass(
-        input: LMInput, parameters: GenerateParameters, decoder: (any TokenStreamDecoder)?,
-        checkpointBoundaries: ExecutorCheckpointBoundaries,
+    func runProtocolPass<Handler: TokenLoopHandler>(
+        input: LMInput, parameters: GenerateParameters, handler: Handler,
+        withholdsLastToken: Bool = false, checkpointBoundaries: ExecutorCheckpointBoundaries,
         promptCache: ExecutorPromptCacheSlot, speculation: MTPSpeculation?,
         components: GenerationComponents = .init(), context: ModelContext,
         consume: (
-            _ stream: AsyncStream<TokenGeneration>, _ task: Task<[Int], Never>
+            _ stream: AsyncStream<Handler.Output>, _ task: Task<[Int], Never>
         ) async throws -> Void
     ) async throws -> ExecutorPromptCachePlan? {
         let plan = try Self.planPromptCache(
@@ -1013,7 +1015,8 @@ extension MLXLanguageModel.Executor {
                 state: plan?.state,
                 parameters: parameters,
                 context: context,
-                decoder: decoder,
+                handler: handler,
+                withholdsLastToken: withholdsLastToken,
                 speculation: speculation,
                 mtpContinuation: plan?.drafterState,
                 components: components,
@@ -1056,7 +1059,8 @@ extension MLXLanguageModel.Executor {
         var detokenizer = context.tokenizer.makeStreamingDetokenizer()
         var result = AllowedToolGenerationResult()
         try await runProtocolPass(
-            input: input, parameters: parameters, decoder: protocolDecoder,
+            input: input, parameters: parameters,
+            handler: RawTokenLoopHandler(decoder: protocolDecoder),
             checkpointBoundaries: checkpointBoundaries, promptCache: promptCache,
             speculation: speculation, components: components, context: context
         ) { stream, task in
@@ -1868,7 +1872,8 @@ extension MLXLanguageModel.Executor {
         // never executable.
         var decodedEvents = ReasoningDecodedEvents()
         try await runProtocolPass(
-            input: input, parameters: parameters, decoder: protocolDecoder,
+            input: input, parameters: parameters,
+            handler: RawTokenLoopHandler(decoder: protocolDecoder),
             checkpointBoundaries: checkpointBoundaries, promptCache: promptCache,
             speculation: speculation, context: context
         ) { stream, task in
@@ -2224,12 +2229,9 @@ extension MLXLanguageModel.Executor {
 
     /// What the think-then-call phase of a required tool turn gave.
     struct ToolCallReasoningPhaseOutcome {
-        /// The tokens the phase generated, up to the token that closed the reasoning.
-        let tokenIDs: [Int]
-
-        /// Whether the reasoning closed. A phase that ran out of budget inside its reasoning
-        /// did not close it.
-        let closed: Bool
+        /// The tokens the phase generated, up to the token that closed the reasoning, or nil
+        /// when the phase ended inside its reasoning, out of budget.
+        let tokenIDs: [Int]?
 
         /// The prompt tokens the generation of the phase fed: the prompt after the prefix the
         /// prompt cache served, and after the tokens the phase fed before its generation to take
@@ -2251,9 +2253,11 @@ extension MLXLanguageModel.Executor {
     /// (``withCommittedGeneration(plan:promptCache:generate:consume:)``): it
     /// feeds only the prompt past the prefix the cache serves, takes the
     /// checkpoints of `checkpointBoundaries`, resumes the MTP drafter state
-    /// the cache keeps, and checks its ledger in -- the prompt, the reasoning,
-    /// and the tokens the generation fed after the reasoning closed before
-    /// the stop reached it. Phase 2 plans from that ledger.
+    /// the cache keeps, and checks its ledger in: the prompt and the reasoning
+    /// up to the token before the one that closed it. Phase 2 plans from that
+    /// ledger, thus it feeds the closing token and nothing again. Caches that
+    /// cannot step back over that token keep it, and Phase 2 then feeds what
+    /// ``ExecutorPromptCacheSlot/continueTurn(rendering:withPrompt:)`` finds.
     ///
     /// The generation task is drained before the phase returns, and the GPU
     /// stream is synchronized, thus Phase 2's prefill never overlaps Phase 1's
@@ -2306,36 +2310,26 @@ extension MLXLanguageModel.Executor {
             requestedTemperature: requestedTemperature,
             samplingConfiguration: samplingConfiguration
         )
-        var collector = ReasoningTokenCollector(
-            config: config, primedInside: primedInside, tokenizer: context.tokenizer
-        )
-        var passStop = ProtocolPassStop()
+        let handler = ReasoningTokenLoopHandler(
+            collector: ReasoningTokenCollector(
+                config: config, primedInside: primedInside, tokenizer: context.tokenizer))
+        var tokenIDs: [Int]?
         var completionInfo: GenerateCompletionInfo?
-        // The raw token stream with no protocol decoder is the stream of a plain
-        // generation: no stop token beyond the model's own, and none received.
         let plan = try await runProtocolPass(
-            input: input, parameters: parameters, decoder: nil,
+            input: input, parameters: parameters, handler: handler, withholdsLastToken: true,
             checkpointBoundaries: checkpointBoundaries, promptCache: promptCache,
             speculation: speculation, components: components, context: context
-        ) { stream, task in
+        ) { stream, _ in
             for await generation in stream {
                 try Task.checkCancellation()
                 switch generation {
-                case .token where passStop.hasStopped:
-                    continue
-                case .token(let token):
-                    for segment in collector.ingest(token) {
-                        // The start of a call that closed the reasoning is no answer:
-                        // Phase 2 writes the whole call.
-                        if case .response = segment, collector.shouldStopAfterReasoning { continue }
-                        await Self.send(
-                            segment, responseEntryID: responseEntryID,
-                            reasoningEntryID: reasoningEntryID, channel: channel)
-                    }
-                    if collector.shouldStopAfterReasoning {
-                        GuidedGenerationDiagnosticSink.current?.recordToolReasoningClose()
-                        passStop.end(task)
-                    }
+                case .segment(let segment):
+                    await Self.send(
+                        segment, responseEntryID: responseEntryID,
+                        reasoningEntryID: reasoningEntryID, channel: channel)
+                case .closed(let closedTokenIDs):
+                    tokenIDs = closedTokenIDs
+                    GuidedGenerationDiagnosticSink.current?.recordToolReasoningClose()
                 case .info(let info):
                     Self.observeCompletion(info)
                     completionInfo = info
@@ -2345,13 +2339,8 @@ extension MLXLanguageModel.Executor {
         // The commit awaited the generation task; Phase 2 reuses the Stream.
         Stream.gpu.synchronize()
 
-        for segment in collector.finalize() {
-            await Self.send(
-                segment, responseEntryID: responseEntryID,
-                reasoningEntryID: reasoningEntryID, channel: channel)
-        }
         return ToolCallReasoningPhaseOutcome(
-            tokenIDs: collector.reasoningTokenIDs, closed: passStop.hasStopped,
+            tokenIDs: tokenIDs,
             fedTokenCount: completionInfo?.promptTokenCount
                 ?? (plan?.input ?? input).text.tokens.size,
             splicedPrompt: plan?.splicedPrompt)

@@ -43,6 +43,20 @@ protocol GenerationFinalizingTokenIterator: TokenIteratorProtocol {
     mutating func finalizeGeneration()
 }
 
+/// An iterator that can end its generation one token early: the caches then hold every token
+/// before the last one ``IteratorProtocol/next()`` returned, and not that one.
+///
+/// A generation that continues the caches needs a token to feed, thus it feeds the last token
+/// and nothing again. Recurrent caches cannot step back over a token by themselves, thus the
+/// iterator readies the step back while it decodes.
+protocol LastTokenWithholdingIterator: GenerationFinalizingTokenIterator {
+    /// Whether ``GenerationFinalizingTokenIterator/finalizeGeneration()`` takes the last token
+    /// back out of the caches. Set it before the first token.
+    ///
+    /// Caches that cannot step back keep the token.
+    var withholdsLastToken: Bool { get set }
+}
+
 /// An iterator that names the caches of the model its generation last wrote into.
 ///
 /// A KV-cache configuration replaces each cache it compresses with a new cache
@@ -352,6 +366,10 @@ public struct TokenIterator: TokenIteratorProcessing {
     /// Wall-clock time spent priming the cache with the prompt before the first generated token.
     public var promptPrefillTime: TimeInterval = 0.0
 
+    /// Whether the end of the generation takes the last token back out of the caches. Each step
+    /// then keeps the recurrent states before it, until the next step.
+    var withholdsLastToken = false
+
     /// The cache and model state at the position prefill was asked to stop at.
     package private(set) var prefillCheckpoint: PrefillCheckpoint?
 
@@ -632,6 +650,8 @@ public struct TokenIterator: TokenIteratorProcessing {
             let previousInput = pendingInput
             let previousLogProbabilities = deferredLogProbabilities
 
+            if withholdsLastToken { cacheStorage.keepStepCheckpoint() }
+
             // compute the next state and async eval the next token
             let token = step(previous: previousInput)
             pendingInput = .init(tokens: token)
@@ -653,9 +673,13 @@ public struct TokenIterator: TokenIteratorProcessing {
     }
 }
 
-extension TokenIterator: GenerationFinalizingTokenIterator {
+extension TokenIterator: LastTokenWithholdingIterator {
     mutating func finalizeGeneration() {
         processor?.finalizeGeneration()
+        guard withholdsLastToken, tokenCount > 0 else { return }
+        cacheStorage.rewindStep()
+        // The step back leaves the caches lazy, and the next generation runs on another thread.
+        eval(cache.flatMap(\.evaluationState))
     }
 }
 

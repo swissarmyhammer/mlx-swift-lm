@@ -271,6 +271,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProcessing {
     /// verifier sample is not committed until a later forward pass.
     private var committedPendingTokenCount = 0
 
+    /// Whether the end of the generation takes the last token back out of the caches.
+    var withholdsLastToken = false
+
     /// How the stream decodes. Leaves ``MTPSpeculationMode/speculating`` when the iterator detects
     /// that the target can no longer emit drafter state (typically due to KV cache quantization
     /// converting `Gemma4SharedKVState.regular` to `.quantized`), and `next()` then runs
@@ -1718,7 +1721,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProcessing {
 
 }
 
-extension MTPSpeculativeTokenIterator: GenerationFinalizingTokenIterator {
+extension MTPSpeculativeTokenIterator: LastTokenWithholdingIterator {
     mutating func finalizeGeneration() {
         defer { processor?.finalizeGeneration() }
         // A round retains the recurrent snapshot slots of the tokens it accepted, the
@@ -1732,7 +1735,10 @@ extension MTPSpeculativeTokenIterator: GenerationFinalizingTokenIterator {
             // extends them would chain onto that.
             evaluateCacheState()
         }
-        let consumed = Swift.min(pendingIndex, committedPendingTokenCount)
+        // Only an accepted draft is in the caches when the stream returns it. The verify of its
+        // round kept what it takes to step back over it, which the pass of a prefill bonus did not.
+        let withheld = withholdsLastToken && hasCachedLastToken && lastVerifyHidden != nil ? 1 : 0
+        let consumed = Swift.min(pendingIndex, committedPendingTokenCount) - withheld
         let lookahead = committedPendingTokenCount - consumed
         guard lookahead > 0 else { return }
 

@@ -79,9 +79,9 @@ public final class RemoteKVCache: KVCache {
         status.rewindLimit.allows(positions)
     }
 
-    /// Whether every layer could still rewind all but the first step of a decode op that
-    /// appends `positions` positions: a recurrent layer through the checkpoints the worker
-    /// keeps of its steps, any other layer by a trim.
+    /// Whether every layer could still rewind the steps of a decode op that appends `positions`
+    /// positions: a recurrent layer through the checkpoints the worker keeps of its steps, any
+    /// other layer by a trim.
     ///
     /// - Parameter positions: The positions the op would append.
     /// - Returns: The answer the worker reported.
@@ -367,5 +367,24 @@ extension RemoteModelReply {
             throw ClusterModelError.unexpectedReply(op: op, reply: String(describing: self))
         }
         return status
+    }
+}
+
+extension KVCacheStorage {
+
+    /// Drops the newest `discarded` positions of `remote`, the one cache of this storage, on the
+    /// worker, and one more, the last token the stream returned, when `andLastToken` says so and
+    /// the worker can.
+    ///
+    /// - Parameters:
+    ///   - remote: The cache.
+    ///   - discarded: The positions no returned token names.
+    ///   - andLastToken: Whether to drop the last returned token too.
+    /// - Returns: The positions the worker dropped: less than `discarded` when the trim failed.
+    func trimTail(of remote: RemoteKVCache, discarded: Int, andLastToken: Bool) -> Int {
+        var trimmed = andLastToken ? remote.trim(discarded + 1) : 0
+        if trimmed == 0 { trimmed = remote.trim(discarded) }
+        commitDroppedTokens(trimmed)
+        return trimmed
     }
 }

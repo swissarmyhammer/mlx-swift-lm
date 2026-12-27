@@ -8,7 +8,7 @@ import Testing
 @testable import MLXLMCommon
 
 /// ``RemoteCacheStatus/decodeRewindLimit``: how many positions one decode op may append and
-/// still rewind all but its first, which a recurrent layer allows through its decode-step
+/// still rewind each of them, which a recurrent layer allows through its decode-step
 /// checkpoints, and which a reply of a worker older than
 /// ``RemoteModelProtocol/decodeRewindVersion`` leaves out.
 @Suite("The decode rewind limit of a remote cache status")
@@ -30,7 +30,7 @@ struct RemoteCacheStatusDecodeRewindTests {
     private static let status = RemoteCacheStatus(
         offset: 9, maxSize: nil, evictedTokenCount: 0, isTrimmable: false, maxTrimCount: 0,
         rewindLimit: .never, canLoseRewind: true, residentByteCount: 4096,
-        decodeRewindLimit: .within(MambaCache.mostStepCheckpoints + 1))
+        decodeRewindLimit: .within(MambaCache.mostStepCheckpoints))
 
     /// The JSON of `status` without ``decodeRewindLimitKey``, as a worker of protocol version 6
     /// encodes it.
@@ -59,7 +59,7 @@ struct RemoteCacheStatusDecodeRewindTests {
         let status = RemoteCacheStatus(
             describing: try Qwen35MTPFixture().target.newCache(parameters: nil))
 
-        #expect(status.decodeRewindLimit == .within(MambaCache.mostStepCheckpoints + 1))
+        #expect(status.decodeRewindLimit == .within(MambaCache.mostStepCheckpoints))
     }
 
     /// The most tokens of a verify pass whose windows a speculative convolution cache keeps:
@@ -79,7 +79,7 @@ struct RemoteCacheStatusDecodeRewindTests {
                     maximumVerifyPositions: Self.maximumVerifyPositions))
         ])
 
-        #expect(status.decodeRewindLimit == .within(MambaCache.mostStepCheckpoints + 1))
+        #expect(status.decodeRewindLimit == .within(MambaCache.mostStepCheckpoints))
     }
 
     @Test("a recurrent layer inside a cache list does not rewind the steps of an op")

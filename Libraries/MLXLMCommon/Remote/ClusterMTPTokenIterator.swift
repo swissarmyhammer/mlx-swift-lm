@@ -89,6 +89,9 @@ package struct ClusterMTPTokenIterator: TokenIteratorProcessing {
     /// any forward feeds it.
     package private(set) var hasCachedLastToken = false
 
+    /// Whether the end of the generation takes the last token back out of the caches.
+    var withholdsLastToken = false
+
     /// The cadence that returns the freed buffers of the MLX pool to the system.
     private var bufferPoolClearing = GenerationBufferPoolClearing()
 
@@ -349,20 +352,22 @@ package struct ClusterMTPTokenIterator: TokenIteratorProcessing {
     }
 }
 
-extension ClusterMTPTokenIterator: GenerationFinalizingTokenIterator {
+extension ClusterMTPTokenIterator: LastTokenWithholdingIterator {
 
     /// Trims the drafts the last round rejected, and the accepted drafts the consumer did not
-    /// take, from the caches of every rank.
+    /// take, from the caches of every rank, and the last token it took when the stream withholds
+    /// it and a round fed it.
     mutating func finalizeGeneration() {
         defer { processor?.finalizeGeneration() }
         let consumed = Swift.min(pendingIndex, committedPendingTokenCount)
         let discarded = rejectedCount + committedPendingTokenCount - consumed
         rejectedCount = 0
         committedPendingTokenCount = consumed
-        guard discarded > 0, !failed else { return }
-        let trimmed = remote.trim(discarded)
-        cacheStorage.commitDroppedTokens(trimmed)
-        if trimmed != discarded {
+        guard !failed else { return }
+        let trimmed = cacheStorage.trimTail(
+            of: remote, discarded: discarded,
+            andLastToken: withholdsLastToken && hasCachedLastToken)
+        if trimmed < discarded {
             assertionFailure("The worker trimmed \(trimmed) of \(discarded) speculated tokens")
             clusterMTPLogger.error(
                 "The worker trimmed \(trimmed) of \(discarded) speculated tokens; the cache "

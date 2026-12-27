@@ -318,8 +318,8 @@ public final class RemoteModelExecutor {
     ///   - allPositions: Whether the output holds the logits of every position, else of the
     ///     last.
     ///   - discardsCheckpoints: Whether the forward first releases the snapshot slots of a
-    ///     verify and the decode-step checkpoints, as the first forward of an op does. A later
-    ///     step of a decode keeps the checkpoints of the steps before it.
+    ///     verify and the decode-step checkpoints. A step of a decode keeps the checkpoints of
+    ///     the steps before it, and the decode releases those of the op before.
     /// - Returns: The output of the model, which ``settle(_:after:evaluating:)`` keeps.
     private func feed(
         _ tokens: [Int32], into id: RemoteCacheID, allPositions: Bool,
@@ -349,10 +349,10 @@ public final class RemoteModelExecutor {
     /// Rank 0 samples the token of each step with the sampling stream it keeps beside the
     /// caches, and every other rank takes it from the draft exchange, before it feeds it.
     ///
-    /// Before each step after the first, every rank keeps a checkpoint of each recurrent layer
-    /// (``MambaCache/pushStepCheckpoint()``), so a ``RemoteModelOp/trim(_:count:)`` after the op
-    /// rewinds the steps the app did not take on a layer that cannot trim. The checkpoints go
-    /// with the next op.
+    /// Before each step that feeds one token, every rank keeps a checkpoint of each recurrent
+    /// layer (``pushDecodeStepCheckpoints(on:)``), so a ``RemoteModelOp/trim(_:count:)`` after
+    /// the op rewinds the steps the app did not take, or did not keep, on a layer that cannot
+    /// trim. The checkpoints go with the next op.
     private func decode(_ step: RemoteDecodeStep, rank: RemoteRank) throws -> RemoteModelReply {
         try step.validate()
         let id = step.cache
@@ -360,14 +360,15 @@ public final class RemoteModelExecutor {
         var fed = step.tokens
         // The tokens rank 0 sampled; empty on every other rank.
         var sampled: [Int32] = []
+        discardSpeculativePromptCacheCheckpoints(try handle(of: id).layers)
         for index in 0 ..< step.stepCount {
-            let isFirstStep = index == 0
-            if !isFirstStep {
+            if index > 0 {
                 fed = [try draftExchange.sampledToken(sampled.last)]
-                Self.pushStepCheckpoints(on: try handle(of: id).layers)
             }
-            let output = try feed(
-                fed, into: id, allPositions: false, discardsCheckpoints: isFirstStep)
+            if fed.count == 1 {
+                pushDecodeStepCheckpoints(on: try handle(of: id).layers)
+            }
+            let output = try feed(fed, into: id, allPositions: false, discardsCheckpoints: false)
             let token = stream?.draw(from: output.logits[0..., -1, 0...])
             _ = try settle(id, after: output, evaluating: token.map { [$0] } ?? [])
             if let token {
@@ -376,16 +377,6 @@ public final class RemoteModelExecutor {
         }
         handles[id]?.sampling = stream
         return .decoded(try status(of: id), tokens: sampled)
-    }
-
-    /// Keeps a checkpoint of each cache of `layers` that keeps decode-step checkpoints
-    /// (``ArraysCache/keepingStepCheckpoints(_:)``), before the next step of a decode.
-    ///
-    /// - Parameter layers: The cache of each layer.
-    private static func pushStepCheckpoints(on layers: [KVCache]) {
-        for leaf in KVCacheTree.leaves(in: layers) {
-            ArraysCache.keepingStepCheckpoints(leaf.cache)?.pushStepCheckpoint()
-        }
     }
 
     /// The sampling stream rank 0 keeps beside the caches of `id`, when its next draw is the
