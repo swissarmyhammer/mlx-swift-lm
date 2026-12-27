@@ -22,6 +22,9 @@ import MLXLMCommon
 /// model writes the same call with spaces, thus the render of a past tool call differs from the
 /// tokens the model wrote, as it does on the real checkpoint.
 ///
+/// With ``opensTextFrameWhenThinkingIsOff`` it stands for a template that also ends the prompt
+/// inside a text frame of the model.
+///
 /// The `ChatSession` tests of `MLXLMTests` and the executor tests of
 /// `MLXFoundationModelsTests` share it.
 public struct InklingFrameTokenizer: Tokenizer {
@@ -68,6 +71,11 @@ public struct InklingFrameTokenizer: Tokenizer {
 
     /// The level the published template writes when no `reasoning_effort` is set.
     public static let defaultEffort = "0.9"
+
+    /// Whether the template ends a prompt at the effort
+    /// ``InklingReasoningProtocol/thinkingOffEffort`` with the header of a text frame, as some
+    /// templates of the family do. The published template of Inkling 2 does not.
+    public var opensTextFrameWhenThinkingIsOff = false
 
     /// The texts of the vocabulary after the markers, in the order of their tokens.
     private let pieces: [String]
@@ -210,7 +218,8 @@ public struct InklingFrameTokenizer: Tokenizer {
     }
 
     /// The tool declaration, then each message, with the thinking effort before the first
-    /// message that is not a system message.
+    /// message that is not a system message, and the header of a text frame at the end when
+    /// ``opensTextFrameWhenThinkingIsOff`` asks for it.
     public func applyChatTemplate(
         messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
         additionalContext: [String: any Sendable]?
@@ -231,7 +240,15 @@ public struct InklingFrameTokenizer: Tokenizer {
             }
             tokens += try render(message, role: role, in: messages)
         }
-        return wroteEffort ? tokens : tokens + effort
+        if !wroteEffort {
+            tokens += effort
+        }
+        if opensTextFrameWhenThinkingIsOff, level == InklingReasoningProtocol.thinkingOffEffort,
+            messages.last?["role"] as? String != "assistant"
+        {
+            tokens += [token(.messageModel), token(.contentText)]
+        }
+        return tokens
     }
 
     /// The frames of one message.

@@ -66,25 +66,32 @@ struct InklingExecutorToolLoopTests {
     ///   - weights: the directory that makes the model available.
     ///   - toolCallFormat: the tool-call format of the model.
     ///   - stopStrings: the stop strings of the model, or `nil` for none.
+    ///   - opensTextFrame: whether the template ends a prompt with thinking off inside a text
+    ///     frame of the model.
+    ///   - recorder: the recorder of the prompt of each pass, or `nil` for none.
     /// - Returns: the model.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     private static func makeModel(
         rounds: [[Int]], capabilities: [LanguageModelCapabilities.Capability], weights: URL,
         toolCallFormat: ToolCallFormat = .inkling,
-        stopStrings: Set<String>? = nil
+        stopStrings: Set<String>? = nil, opensTextFrame: Bool = false,
+        recorder: ScriptedPromptRecorder? = nil
     ) -> MLXLanguageModel {
+        var tokenizer = tokenizer
+        tokenizer.opensTextFrameWhenThinkingIsOff = opensTextFrame
         let configuration = ModelConfiguration(
             id: "probe/inkling-tool-loop-\(UUID().uuidString)", stopStrings: stopStrings,
             toolCallFormat: toolCallFormat, reasoningConfig: InklingReasoningProtocol.inkling2)
         return MLXLanguageModel(
             configuration: configuration, capabilities: capabilities,
             weightsLocation: { _ in weights },
-            load: { _, _ in
+            load: { [tokenizer] _, _ in
                 ModelContainer(
                     context: ModelContext(
                         configuration: configuration,
                         model: ScriptedLanguageModel(
-                            rounds: rounds, cacheLayerCount: 1, recurrentLayerCount: 1),
+                            rounds: rounds, cacheLayerCount: 1, recurrentLayerCount: 1,
+                            promptRecorder: recorder),
                         processor: ScalarTokenizerInputProcessor(
                             tokenizer: tokenizer, configuration: configuration),
                         tokenizer: tokenizer))
@@ -282,6 +289,75 @@ struct InklingExecutorToolLoopTests {
         let effortNone = Self.tokenizer.effortToken(InklingReasoningProtocol.thinkingOffEffort)
         #expect(render.contains(effortNone))
         #expect(pass.responseText == Self.loop.answer)
+    }
+
+    // MARK: - Thinking off
+
+    /// What the first pass of a session with thinking off leaves in the transcript.
+    enum FirstTurn: CaseIterable {
+        /// The model calls the tool at once.
+        case call
+        /// The model thinks although thinking is off, then calls the tool.
+        case thinkingThenCall
+        /// The model answers in text and calls no tool.
+        case text
+    }
+
+    /// The tokens the model writes in `turn`.
+    private static func written(_ turn: FirstTurn) -> [Int] {
+        switch turn {
+        case .call: loop.callFrame("Rome") + loop.tokens(.endSampling)
+        case .thinkingThenCall: loop.callingTurn(["Rome"])
+        case .text: loop.answeringTurn
+        }
+    }
+
+    /// The entries after `turn`: what the model wrote, then the tool result or a next question.
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    private static func entries(after turn: FirstTurn) throws -> [Transcript.Entry] {
+        switch turn {
+        case .call: Array(try toolRoundEntries(["Rome"]).dropFirst())
+        case .thinkingThenCall: try toolRoundEntries(["Rome"])
+        case .text:
+            [
+                .response(
+                    Transcript.Response(
+                        assetIDs: [], segments: [.text(.init(content: loop.answer))])),
+                .prompt(Transcript.Prompt(segments: [.text(.init(content: question))])),
+            ]
+        }
+    }
+
+    @Test(
+        "with thinking off the model opens its own frame, and the next pass reuses what it wrote",
+        arguments: FirstTurn.allCases, [false, true])
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    func withThinkingOffTheModelOpensItsOwnFrame(turn: FirstTurn, opensTextFrame: Bool)
+        async throws
+    {
+        let weights = try makeScriptedWeightsDirectory()
+        defer { try? FileManager.default.removeItem(at: weights) }
+        let recorder = ScriptedPromptRecorder()
+        let model = Self.makeModel(
+            rounds: [Self.written(turn), Self.loop.answeringTurn],
+            capabilities: [.reasoning, .toolCalling], weights: weights,
+            opensTextFrame: opensTextFrame, recorder: recorder)
+        let store = PromptCacheTestStore.withoutWrites(folderNamed: "InklingExecutorToolLoop")
+        let level = ContextOptions.ReasoningLevel.custom("no_think")
+        let entries = Self.firstEntries(sessionID: "inkling-open-frame-\(UUID().uuidString)")
+
+        let first = try await ScriptedExecutorPass.respond(
+            to: Self.request(entries, reasoningLevel: level), model: model, inside: store)
+        let second = try await ScriptedExecutorPass.respond(
+            to: Self.request(entries + Self.entries(after: turn), reasoningLevel: level),
+            model: model, inside: store)
+
+        #expect(recorder.prompts.first?.last == Self.tokenizer.token(.endMessage))
+        #expect(first.toolCallNames == (turn == .text ? [] : [InklingWeatherToolLoop.toolName]))
+        #expect(first.reasoningText == (turn == .thinkingThenCall ? Self.loop.reasoning : ""))
+        #expect(first.responseText == (turn == .text ? Self.loop.answer : ""))
+        #expect(
+            second.reusedTokenCount == first.promptTokenCount + Self.written(turn).count)
     }
 
     // MARK: - Required tool mode

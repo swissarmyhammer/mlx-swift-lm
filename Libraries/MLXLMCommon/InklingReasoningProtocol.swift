@@ -13,7 +13,10 @@
 /// template writes the reasoning of every past assistant message in its own
 /// thinking frame, thus the history replays it. The template writes no
 /// generation prompt: the model opens its answer frame itself, and a guided
-/// pass appends that header (``answerOpening``) before its grammar starts.
+/// pass appends that header (``answerOpening``) before its grammar starts. The
+/// template of another model of the family can write that header itself when
+/// thinking is off: a pass with no tools then keeps it, and a turn with tools
+/// drops it, because a tool call cannot start inside a text frame.
 public enum InklingReasoningProtocol {
     /// The template variable that sets the thinking effort.
     public static let effortKey = "reasoning_effort"

@@ -53,13 +53,17 @@ struct InklingExecutorThinkingOffPromptTests {
     /// - Parameters:
     ///   - capabilities: the capabilities the model declares.
     ///   - reasoningLevel: the reasoning level of the call.
+    ///   - opensTextFrame: whether the template writes the header of the answer frame itself.
     ///   - written: the tokens the scripted model writes.
     /// - Returns: the prompt tokens of the pass and the response text.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     private static func textPass(
         capabilities: [LanguageModelCapabilities.Capability],
-        reasoningLevel: ContextOptions.ReasoningLevel?, written: [Int]
+        reasoningLevel: ContextOptions.ReasoningLevel?, opensTextFrame: Bool = false,
+        written: [Int]
     ) async throws -> (prompt: [Int], response: String) {
+        var tokenizer = tokenizer
+        tokenizer.opensTextFrameWhenThinkingIsOff = opensTextFrame
         let weights = try makeScriptedWeightsDirectory()
         defer { try? FileManager.default.removeItem(at: weights) }
         let recorder = ScriptedPromptRecorder()
@@ -69,7 +73,7 @@ struct InklingExecutorThinkingOffPromptTests {
         let model = MLXLanguageModel(
             configuration: configuration, capabilities: capabilities,
             weightsLocation: { _ in weights },
-            load: { _, _ in
+            load: { [tokenizer] _, _ in
                 ModelContainer(
                     context: ModelContext(
                         configuration: configuration,
@@ -92,12 +96,14 @@ struct InklingExecutorThinkingOffPromptTests {
         return (try #require(recorder.prompts.last), result.responseText)
     }
 
-    @Test("no_think with reasoning declared starts after the header of the answer frame")
+    @Test(
+        "no_think with reasoning declared starts after one header of the answer frame",
+        arguments: [false, true])
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    func noThinkStartsAfterTheAnswerHeader() async throws {
+    func noThinkStartsAfterTheAnswerHeader(opensTextFrame: Bool) async throws {
         let pass = try await Self.textPass(
             capabilities: [.reasoning], reasoningLevel: .custom("no_think"),
-            written: Self.answerBody)
+            opensTextFrame: opensTextFrame, written: Self.answerBody)
 
         #expect(
             pass.prompt.suffix(Self.questionFrame.count + Self.answerHeader.count)

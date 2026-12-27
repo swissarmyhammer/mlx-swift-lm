@@ -408,7 +408,8 @@ public struct ReasoningConfig: Sendable, Equatable {
 
 extension ReasoningConfig {
 
-    /// The tokens of a rendered prompt, with the tokens of ``answerOpening`` after them.
+    /// The tokens of a rendered prompt that ends with ``answerOpening``, one time, whether the
+    /// template already wrote it or not.
     ///
     /// - Parameters:
     ///   - promptTokens: the tokens of a render with thinking off.
@@ -416,8 +417,30 @@ extension ReasoningConfig {
     /// - Returns: the tokens of the prompt that ends where the answer starts: `promptTokens`
     ///   unchanged when the protocol declares no ``answerOpening``.
     public func openingAnswer(after promptTokens: [Int], tokenizer: any Tokenizer) -> [Int] {
-        guard let answerOpening else { return promptTokens }
-        return promptTokens + tokenizer.encode(text: answerOpening, addSpecialTokens: false)
+        endingBeforeAnswer(promptTokens, tokenizer: tokenizer) + openingTokens(tokenizer)
+    }
+
+    /// The tokens of a rendered prompt without the ``answerOpening`` the template ended it with.
+    ///
+    /// The opening is the header of a text frame. A model that calls a tool writes a frame of
+    /// another kind, which cannot start inside that one: a call written there is text. Thus the
+    /// prompt of a turn with tools ends before the header, and the model opens the frame it
+    /// wants.
+    ///
+    /// - Parameters:
+    ///   - promptTokens: the tokens of a render.
+    ///   - tokenizer: the tokenizer of the model.
+    /// - Returns: the tokens of the prompt before the opening: `promptTokens` unchanged when they
+    ///   do not end with it, or when the protocol declares no ``answerOpening``.
+    func endingBeforeAnswer(_ promptTokens: [Int], tokenizer: any Tokenizer) -> [Int] {
+        let opening = openingTokens(tokenizer)
+        guard promptTokens.suffix(opening.count).elementsEqual(opening) else { return promptTokens }
+        return promptTokens.dropLast(opening.count)
+    }
+
+    /// The tokens of ``answerOpening``, none when the protocol declares none.
+    private func openingTokens(_ tokenizer: any Tokenizer) -> [Int] {
+        answerOpening.map { tokenizer.encode(text: $0, addSpecialTokens: false) } ?? []
     }
 }
 

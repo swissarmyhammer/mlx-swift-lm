@@ -115,4 +115,80 @@ struct InklingReasoningProtocolTests {
         #expect(opened.text.tokens.asArray(Int.self) == prompt + Self.answerHeader)
         #expect(opened.text.mask?.size == prompt.count + Self.answerHeader.count)
     }
+
+    // MARK: - A template that opens the text frame itself
+
+    /// The prompt of ``question`` with thinking off, as a turn renders it.
+    ///
+    /// - Parameters:
+    ///   - render: the render of the turn.
+    ///   - opensTextFrame: whether the template ends the prompt inside a text frame.
+    ///   - tools: the tools of the turn, or nil.
+    ///   - additionalContext: the template variables of the caller, or nil.
+    /// - Returns: the tokens of the prompt.
+    private static func prompt(
+        _ render: ThinkingRender, opensTextFrame: Bool, tools: [ToolSpec]?,
+        additionalContext: [String: any Sendable]? = nil
+    ) async throws -> [Int] {
+        var tokenizer = tokenizer
+        tokenizer.opensTextFrameWhenThinkingIsOff = opensTextFrame
+        let input = try await render.prepare(
+            UserInput(
+                chat: [.user(question)], tools: tools, additionalContext: additionalContext),
+            processor: ScalarTokenizerInputProcessor(
+                tokenizer: tokenizer, configuration: ModelConfiguration(id: "probe/inkling")),
+            tokenizer: tokenizer)
+        return input.text.tokens.asArray(Int.self)
+    }
+
+    @Test(arguments: [false, true])
+    func `a turn with tools ends its prompt before the text frame`(opensTextFrame: Bool)
+        async throws
+    {
+        let render = try ThinkingRender(
+            config: InklingReasoningProtocol.inkling2, thinkingEnabled: false)
+
+        let prompt = try await Self.prompt(
+            render, opensTextFrame: opensTextFrame, tools: [InklingWeatherToolLoop.toolSpec])
+
+        #expect(prompt.last == Self.tokenizer.token(.endMessage))
+        #expect(
+            prompt.contains(
+                Self.tokenizer.effortToken(InklingReasoningProtocol.thinkingOffEffort)))
+    }
+
+    @Test func `a turn with tools drops the frame when the caller sets the effort itself`()
+        async throws
+    {
+        let render = try ThinkingRender(
+            thinkingSwitch: nil, config: InklingReasoningProtocol.inkling2)
+
+        let prompt = try await Self.prompt(
+            render, opensTextFrame: true, tools: [InklingWeatherToolLoop.toolSpec],
+            additionalContext: [Self.effortKey: InklingReasoningProtocol.thinkingOffEffort])
+
+        #expect(prompt.last == Self.tokenizer.token(.endMessage))
+    }
+
+    @Test(arguments: [false, true])
+    func `a turn without tools keeps the prompt of the template`(opensTextFrame: Bool)
+        async throws
+    {
+        let render = try ThinkingRender(
+            config: InklingReasoningProtocol.inkling2, thinkingEnabled: false)
+
+        let prompt = try await Self.prompt(render, opensTextFrame: opensTextFrame, tools: nil)
+
+        #expect(
+            prompt == (try Self.thinkingOffPrompt()) + (opensTextFrame ? Self.answerHeader : []))
+    }
+
+    @Test func `opening the answer keeps the header the template wrote`() throws {
+        let prompt = try Self.thinkingOffPrompt() + Self.answerHeader
+
+        let opened = InklingReasoningProtocol.inkling2.openingAnswer(
+            after: prompt, tokenizer: Self.tokenizer)
+
+        #expect(opened == prompt)
+    }
 }

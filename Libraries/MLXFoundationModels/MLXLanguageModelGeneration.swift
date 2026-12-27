@@ -2015,8 +2015,9 @@ extension MLXLanguageModel.Executor {
     /// next frame itself, and its template reads thinking off only as a hint: with
     /// `reasoning_effort: none` the model still opens a thinking frame, which can spend the
     /// whole token budget and leave the answer empty. The header after the prompt starts the
-    /// answer frame, thus thinking off is a hard off. Tool turns keep the prompt of the
-    /// template, as the header would leave the model no tool frame.
+    /// answer frame, thus thinking off is a hard off. The prompt of a tool turn ends before
+    /// that header, also when the template wrote it, as the header would leave the model no
+    /// tool frame (``ThinkingRender/prepare(_:processor:tokenizer:)``).
     ///
     /// - Parameters:
     ///   - prepared: The render and the prompt it made

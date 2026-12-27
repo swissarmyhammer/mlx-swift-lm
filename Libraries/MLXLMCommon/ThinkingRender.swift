@@ -15,6 +15,11 @@ import MLX
 /// then the same with thinking on and off, and a prompt cache carries across
 /// the turns.
 ///
+/// A template can also end the prompt inside a text frame of the model when
+/// thinking is off. A tool call is a frame of its own and cannot start there,
+/// so ``prepare(_:processor:tokenizer:)`` ends the prompt of a turn with tools
+/// before that frame.
+///
 /// ``ChatSession`` and the executor of `MLXFoundationModels` render each prompt
 /// through this type. A caller that prepares a prompt itself can also use it.
 public struct ThinkingRender: Sendable {
@@ -23,14 +28,27 @@ public struct ThinkingRender: Sendable {
     /// render states none.
     public let additionalContext: [String: any Sendable]?
 
-    /// The protocol and the closed block that ends the prompt, or nil when the
-    /// render keeps the prompt as the template writes it.
-    private let closing: (config: ReasoningConfig, block: String)?
+    /// The reasoning protocol of the model, or nil when the caller names none.
+    private let config: ReasoningConfig?
+
+    /// The closed block that ends the prompt, or nil when the render closes
+    /// none.
+    private let closedBlock: String?
+
+    /// A render that states no thinking flag, closes no block and keeps the
+    /// prompt as the template writes it.
+    public init() {
+        self.init(unstatedUnder: nil)
+    }
 
     /// A render that states no thinking flag and closes no block.
-    public init() {
+    ///
+    /// - Parameter config: the reasoning protocol of the model, or nil when
+    ///   the model declares none.
+    private init(unstatedUnder config: ReasoningConfig?) {
         additionalContext = nil
-        closing = nil
+        closedBlock = nil
+        self.config = config
     }
 
     /// The render of a "thinking enabled" preference under `config`.
@@ -57,14 +75,15 @@ public struct ThinkingRender: Sendable {
             context = (context ?? [:]).merging([effortKey: effort]) { _, level in level }
         }
         additionalContext = context
-        closing = closedBlock.map { (config, $0) }
+        self.closedBlock = closedBlock
+        self.config = config
     }
 
     /// The render of a thinking switch that a caller can leave unset.
     ///
     /// The switch applies only when the model declares a reasoning protocol.
-    /// An unset switch, or a model with no reasoning protocol, gives the render
-    /// of ``init()``: the template gets the variables of the caller unchanged.
+    /// With an unset switch, or a model with no reasoning protocol, the template
+    /// gets the variables of the caller unchanged.
     ///
     /// - Parameters:
     ///   - thinkingSwitch: `true` / `false` to turn thinking on / off, or nil
@@ -75,7 +94,7 @@ public struct ThinkingRender: Sendable {
     ///   requested on a strategy that cannot turn thinking off.
     public init(thinkingSwitch: Bool?, config: ReasoningConfig?) throws {
         guard let thinkingSwitch, let config else {
-            self.init()
+            self.init(unstatedUnder: config)
             return
         }
         try self.init(config: config, thinkingEnabled: thinkingSwitch)
@@ -93,7 +112,9 @@ public struct ThinkingRender: Sendable {
 
     /// Renders `input` through `processor` with the template variables of
     /// this render, and closes the reasoning block at the end of the render
-    /// when the strategy asks for it.
+    /// when the strategy asks for it. The prompt of an input with tools ends
+    /// before the ``ReasoningConfig/answerOpening`` that the template wrote,
+    /// thus the model can open a tool frame.
     ///
     /// - Parameters:
     ///   - input: the input to render. The template variables of this render
@@ -108,9 +129,15 @@ public struct ThinkingRender: Sendable {
         var input = input
         input.additionalContext = templateContext(over: input.additionalContext)
         let prepared = try await processor.prepare(input: input)
-        guard let closing else { return prepared }
-        return Self.closingReasoning(
-            of: prepared, config: closing.config, block: closing.block, tokenizer: tokenizer)
+        guard let config else { return prepared }
+        if let closedBlock {
+            return Self.closingReasoning(
+                of: prepared, config: config, block: closedBlock, tokenizer: tokenizer)
+        }
+        guard config.answerOpening != nil, input.tools?.isEmpty == false else { return prepared }
+        return Self.replacingTokens(of: prepared) {
+            config.endingBeforeAnswer($0, tokenizer: tokenizer)
+        }
     }
 
     /// `input` with `block` in place of the open reasoning block at its end,
@@ -132,7 +159,7 @@ public struct ThinkingRender: Sendable {
         }
     }
 
-    /// `input` with the ``ReasoningConfig/answerOpening`` of `config` after its tokens, in the
+    /// `input` with the ``ReasoningConfig/answerOpening`` of `config` at its end, one time, in the
     /// rank and the mask presence of `input`, thus a pass that constrains the answer starts its
     /// grammar where the answer starts.
     ///
