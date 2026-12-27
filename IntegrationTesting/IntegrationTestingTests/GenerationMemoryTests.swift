@@ -47,10 +47,6 @@ struct GenerationMemoryCheckpoint: Sendable {
         embedded("qwen4-oQ4e", Qwen4MoEMTPCheckpoint.oQ4e.configuration),
         embedded("qwen4-affine8", Qwen4MoEMTPCheckpoint.affine8.configuration),
         Self(
-            name: "qwen3.8-mxfp4",
-            target: ModelConfiguration(id: "mlx-community/Qwen3.8-27B-mxfp4"),
-            drafter: ModelConfiguration(id: "mlx-community/Qwen3.8-27B-MTP-mxfp4")),
-        Self(
             name: "qwen3.5-9b-4bit",
             target: ModelConfiguration(id: "mlx-community/Qwen3.5-9B-4bit"),
             drafter: ModelConfiguration(id: "mlx-community/Qwen3.5-9B-MTP-4bit")),
