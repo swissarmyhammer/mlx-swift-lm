@@ -33,8 +33,14 @@ import MLXVLM
 /// its attention KV caches from the first position, as a generation with `kvBits` does: each
 /// rank quantizes the caches of its own heads.
 ///
+/// With `--prefill-chunks 381,1,1` a logits run feeds the prompt in forwards of those lengths, then
+/// the rest in one: the way a session with a prompt cache built it. Two whole-model runs that
+/// differ in nothing else show how far rounding alone moves the logits, the measure for what a
+/// split may move them.
+///
 /// Usage: `ShardCheck <model-directory> <output.npy> [--tokens 1,2,3] [--decode-steps 8]
-/// [--kv-bits 8 [--kv-group-size 64]] [--teacher-forcing reference.json | --announce]`
+/// [--kv-bits 8 [--kv-group-size 64]] [--prefill-chunks 381,1,1]
+/// [--teacher-forcing reference.json | --announce]`
 @main
 struct ShardCheck {
 
@@ -89,7 +95,8 @@ struct ShardCheck {
         let forcedTokens = try reference?.forcedTokens(decodeSteps: arguments.decodeSteps)
         let run = try GreedyRun.run(
             model: context.model, prompt: prompt, decodeSteps: arguments.decodeSteps,
-            forcedTokens: forcedTokens, kvCache: arguments.kvCacheParameters)
+            forcedTokens: forcedTokens, kvCache: arguments.kvCacheParameters,
+            prefillChunks: arguments.prefillChunks)
         guard rank == 0 else { return }
 
         try NumpyFile.write(run.logits, to: arguments.output)
@@ -244,6 +251,8 @@ struct Arguments {
     let kvBits: Int?
     /// The elements that share one scale of the quantized KV caches.
     let kvGroupSize: Int
+    /// The prompt tokens of each prefill forward of a logits run but the last, which takes the rest.
+    let prefillChunks: [Int]
 
     /// The KV-cache fields of the generate parameters of every run: the quantization of
     /// ``kvBits`` in groups of ``kvGroupSize`` from the first position, or none.
@@ -269,6 +278,7 @@ struct Arguments {
         var mode = Mode.freeRunning
         var kvBits: Int?
         var kvGroupSize = GenerateParameters().kvGroupSize
+        var prefillChunks: [Int] = []
         var remaining = arguments[...]
         while let argument = remaining.popFirst() {
             switch argument {
@@ -285,6 +295,10 @@ struct Arguments {
                 kvBits = try Self.parsePositive(remaining.popFirst())
             case "--kv-group-size":
                 kvGroupSize = try Self.parsePositive(remaining.popFirst())
+            case "--prefill-chunks":
+                prefillChunks = try (remaining.popFirst() ?? "")
+                    .split(separator: ",", omittingEmptySubsequences: false)
+                    .map { try Self.parsePositive(String($0)) }
             default:
                 positional.append(argument)
             }
@@ -297,6 +311,7 @@ struct Arguments {
         self.mode = mode
         self.kvBits = kvBits
         self.kvGroupSize = kvGroupSize
+        self.prefillChunks = prefillChunks
     }
 
     /// The positive integer of `value`.
@@ -337,6 +352,8 @@ enum ShardCheckError: Error, CustomStringConvertible {
     case promptDiffersFromReference
     /// The reference run has fewer tokens than the decode steps need.
     case referenceTooShort(tokenCount: Int, decodeSteps: Int)
+    /// The prefill chunks leave no prompt token for the forward that gives the first logits.
+    case chunksTooLong(chunks: Int, prompt: Int)
     /// A file the build copies beside the binary is not there.
     case missingResource(String)
 
@@ -344,7 +361,7 @@ enum ShardCheckError: Error, CustomStringConvertible {
         switch self {
         case .usage:
             "usage: ShardCheck <model-directory> <output.npy> [--tokens 1,2,3] [--decode-steps 8] "
-                + "[--kv-bits 8 [--kv-group-size 64]] "
+                + "[--kv-bits 8 [--kv-group-size 64]] [--prefill-chunks 381,1,1] "
                 + "[--teacher-forcing reference.json | --announce]\n"
                 + "       ShardCheck tiny-families\n"
                 + "       ShardCheck tiny-checkpoint <family> <directory>"
@@ -354,6 +371,8 @@ enum ShardCheckError: Error, CustomStringConvertible {
             "--tokens differs from the prompt of the --teacher-forcing reference"
         case .referenceTooShort(let tokenCount, let decodeSteps):
             "the reference has \(tokenCount) tokens; \(decodeSteps) decode steps need that many"
+        case .chunksTooLong(let chunks, let prompt):
+            "the prefill chunks hold \(chunks) tokens; they must leave one of the prompt's \(prompt)"
         case .missingResource(let name):
             "the resource \(name) is missing from the build of ShardCheck"
         }
@@ -383,10 +402,14 @@ struct GreedyRun {
     ///   - forcedTokens: The input after each step but the last, or nil to feed the argmax.
     ///   - kvCache: The KV-cache fields of the run: the caches quantize under their plan after
     ///     each step, as a generation quantizes them.
+    ///   - prefillChunks: The prompt tokens of each prefill forward but the last, which takes
+    ///     the rest.
     /// - Returns: The logits, the tokens and the times of the steps.
+    /// - Throws: ``ShardCheckError/chunksTooLong(chunks:prompt:)`` when the chunks leave nothing
+    ///   for the last prefill forward.
     static func run(
         model: any LanguageModel, prompt: [Int], decodeSteps: Int, forcedTokens: [Int]?,
-        kvCache: GenerateParameters
+        kvCache: GenerateParameters, prefillChunks: [Int]
     ) throws -> GreedyRun {
         let clock = ContinuousClock()
         var cache = try model.newCache(parameters: kvCache)
@@ -395,13 +418,28 @@ struct GreedyRun {
         var tokens: [Int] = []
         var input = prompt
         var prefillTime = Duration.zero
-        let start = clock.now
-        for step in 0 ... decodeSteps {
-            let text = LMInput.Text(tokens: MLXArray(input).expandedDimensions(axis: 0))
+
+        /// Feeds `tokens` through the cache, and returns the logits of the last one.
+        func forward(_ tokens: [Int]) throws -> MLXArray {
+            let text = LMInput.Text(tokens: MLXArray(tokens).expandedDimensions(axis: 0))
             let row = model(text, cache: cache, state: nil).logits[0, -1].asType(.float32)
-            let next = argMax(row)
-            eval(row, next)
+            eval(row)
             try plan.applyAndValidate(to: &cache)
+            return row
+        }
+
+        let chunked = prefillChunks.reduce(0, +)
+        guard chunked < prompt.count else {
+            throw ShardCheckError.chunksTooLong(chunks: chunked, prompt: prompt.count)
+        }
+        let start = clock.now
+        for chunk in prefillChunks {
+            _ = try forward(Array(input.prefix(chunk)))
+            input.removeFirst(chunk)
+        }
+        for step in 0 ... decodeSteps {
+            let row = try forward(input)
+            let next = argMax(row)
             rows.append(row)
             tokens.append(next.item(Int.self))
             // After the last step the input goes unused, and the forced tokens have ended.
