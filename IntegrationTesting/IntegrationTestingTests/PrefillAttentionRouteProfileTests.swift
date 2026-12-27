@@ -40,15 +40,15 @@ struct PrefillAttentionRouteProfileTests {
     private static let shapes = [
         Shape(
             testDescription: "Qwen4-35B-A3B", queryHeads: 16, kvHeads: 2,
-            steps: [16, 64, 256, 512, 1024, 2048],
+            steps: [16, 64, 128, 192, 256, 512, 1024, 2048],
             isMasked: true),
         Shape(
             testDescription: "Qwen3.5-9B", queryHeads: 16, kvHeads: 4,
-            steps: [16, 64, 256, 512, 1024, 2048],
+            steps: [16, 64, 128, 192, 256, 512, 1024, 2048],
             isMasked: false),
         Shape(
             testDescription: "Qwen3.8-27B", queryHeads: 24, kvHeads: 4,
-            steps: [16, 64, 256, 512, 1024, 2048],
+            steps: [16, 64, 128, 192, 256, 512, 1024, 2048],
             isMasked: false),
     ]
 

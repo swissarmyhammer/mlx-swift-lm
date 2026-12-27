@@ -640,9 +640,10 @@ final class Qwen35Attention: Module {
     /// takes the new keys and values, through
     /// ``PrefillAttentionKernel/attentionWithCacheUpdate(queries:keys:values:cache:scale:mask:)``:
     /// a plain key cache gives its keys to ``PrefillAttentionKernel``, which
-    /// reads a prefill block without the full score tensor, and to
+    /// reads a short prefill block without the full score tensor, and to
     /// ``DecodeAttentionKernel``, which reads one query over a long cache
-    /// faster than the SDPA of MLX. Every other call keeps that SDPA.
+    /// faster than the SDPA of MLX. Every other call, a long prefill block
+    /// among them, keeps that SDPA.
     /// An 8-bit quantized cache gives a decode step and a verify to
     /// ``QuantizedKVAttentionKernel``, which reads the packed keys without
     /// the unfused quantized path. A TurboQuant or cache-native cache keeps

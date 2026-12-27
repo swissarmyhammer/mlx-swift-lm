@@ -1,15 +1,16 @@
 // Copyright © 2026 Apple Inc.
 //
-// One Metal flash-attention kernel for the prefill blocks of a grouped-query
-// model with a head width of 256, as Qwen3.8 (24 query heads, 4 KV heads).
+// One Metal flash-attention kernel for the short prefill blocks of a
+// grouped-query model with a head width of 256, as Qwen3.8 (24 query heads,
+// 4 KV heads): a tool result or the turn of a user over a filled cache, and
+// the last block of a prompt. A longer block takes the fused kernel of MLX.
 //
-// MLX has no fused SDPA kernel for this head width when a call has more than
-// a few queries. Its op path writes the full float32 score tensor of each
-// layer: at a 32k context one prefill block of 2048 tokens writes
-// `(24, 2048, 32768)` scores, then reads them again for the softmax and for
-// the value product. This kernel holds the scores of one key tile in
-// registers and adds the keys with an online softmax, in float32, thus it
-// writes only the output.
+// MLX does not pick its fused SDPA kernel for this head width. Its op path
+// writes the full score tensor of each layer: at a 32k context one block of
+// 128 tokens writes `(24, 128, 32768)` scores, then reads them again for the
+// softmax and for the value product. This kernel holds the scores of one key
+// tile in registers and adds the keys with an online softmax, in float32,
+// thus it writes only the output.
 //
 //  1. A threadgroup reads 8 query tokens of 3 query heads that share one KV
 //     head. Two SIMD groups hold each head, each one half of the head width,
@@ -39,6 +40,16 @@ package enum PrefillAttentionKernel {
     /// attention routes are as fast, and a decode step keeps
     /// ``DecodeAttentionKernel``.
     static let fewestQueries = 64
+
+    /// The query tokens from which a block takes the fused kernel of MLX.
+    ///
+    /// Measured on the first token of a turn of Qwen3.8-27B (24 query heads,
+    /// 4 KV heads, bfloat16) over 2k, 8k and 32k cached tokens. From 192
+    /// tokens the fused kernel is 4 to 30% faster on an M5 Ultra and as fast
+    /// or 4% faster on an M3 Ultra. At 128 tokens it is 2 to 13% faster on
+    /// the M5 Ultra, but up to 6% slower on the M3 Ultra. The time of the
+    /// kernels of one layer: `PrefillAttentionRouteProfileTests`.
+    static let fewestQueriesOfTheFusedKernel = 192
 
     /// The only head width the kernel reads, which
     /// ``QuantizedKVAttentionKernel`` shares.
@@ -706,10 +717,12 @@ package enum PrefillAttentionKernel {
             outputDTypes: [queries.dtype])[0]
     }
 
-    /// The scaled dot-product attention of a call: this kernel when it runs
-    /// the call, else the route of ``VerifyAttentionKernel``, which reads the
-    /// few tokens of a speculative verify over a long cache and gives every
-    /// other call to the route of ``DecodeAttentionKernel``.
+    /// The scaled dot-product attention of a call: this kernel or, from
+    /// ``fewestQueriesOfTheFusedKernel`` tokens, the fused kernel of MLX when
+    /// this kernel can run the call, else the route of
+    /// ``VerifyAttentionKernel``, which reads the few tokens of a speculative
+    /// verify over a long cache and gives every other call to the route of
+    /// ``DecodeAttentionKernel``.
     ///
     /// - Parameters:
     ///   - queries: The queries, shape `(batch, queryHeads, tokens, headDim)`.
@@ -728,6 +741,11 @@ package enum PrefillAttentionKernel {
         else {
             return VerifyAttentionKernel.scaledDotProductAttention(
                 queries: queries, keys: keys, values: values, scale: scale, mask: mask)
+        }
+        guard queries.dim(HeadRowsAxis.row) < fewestQueriesOfTheFusedKernel else {
+            return matrixFreeScaledDotProductAttention(
+                queries: queries, keys: keys, values: values, scale: scale, mask: mask,
+                minimumLength: fewestQueriesOfTheFusedKernel)
         }
         return attention(queries: queries, keys: keys, values: values, scale: scale, causal: causal)
     }

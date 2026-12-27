@@ -264,7 +264,7 @@ private let requestedFusedAttentionHeadDims: Set<Int> = [192, 256]
 /// Ultra). A step of 2048 tokens over 64k keys is 1.3-1.9x faster through the kernel and holds
 /// 0.2 GiB where the matrix takes 4 GiB. At 256 tokens the two are near, and below that the
 /// matmul is up to 4x faster.
-private let requestedFusedAttentionMinimumLength = 256
+package let requestedFusedAttentionMinimumLength = 256
 
 /// The largest score matrix that a call of fewer tokens builds for that speed. A longer context
 /// asks for the kernel earlier, so the memory of a short turn stays under that of a full step.
@@ -285,16 +285,18 @@ package func usesDequantizedPrefillAttention(
             && headDim == valueHeadDim && fusedAttentionHeadDims.contains(headDim)
 }
 
-/// Whether a call is a prefill step whose fused kernel MLX has but does not pick.
+/// Whether a call is a prefill step whose fused kernel MLX has but does not pick: one of at
+/// least `minimumLength` queries, or one that would build too large a matrix.
 private func requestsFusedAttention(
-    queries: MLXArray, keyCount: Int, valueHeadDim: Int
+    queries: MLXArray, keyCount: Int, valueHeadDim: Int,
+    minimumLength: Int = requestedFusedAttentionMinimumLength
 ) -> Bool {
     let headDim = queries.dim(-1)
     let queryCount = queries.dim(2)
     let matrixBytes = queries.dim(0) * queries.dim(1) * queryCount * keyCount * queries.dtype.size
     return requestedFusedAttentionHeadDims.contains(headDim) && headDim == valueHeadDim
         && queryCount > longestVectorCall
-        && (queryCount >= requestedFusedAttentionMinimumLength
+        && (queryCount >= minimumLength
             || matrixBytes > largestScoreMatrixBytes)
         && Device.defaultDevice().deviceType == .gpu
 }
@@ -304,9 +306,13 @@ private func requestsFusedAttention(
 ///
 /// MLX refuses a request for a kernel it does not have, and it has none for a causal call of
 /// more queries than keys.
+///
+/// A caller whose own kernels change where the fused one becomes the faster route gives its
+/// `minimumLength`, the query length from which the call asks for it.
 package func matrixFreeScaledDotProductAttention(
     queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float,
-    mask: MLXFast.ScaledDotProductAttentionMaskMode, sinks: MLXArray? = nil
+    mask: MLXFast.ScaledDotProductAttentionMaskMode, sinks: MLXArray? = nil,
+    minimumLength: Int = requestedFusedAttentionMinimumLength
 ) -> MLXArray {
     let keyCount = keys.dim(2)
     let kernelReadsTheMask =
@@ -315,7 +321,8 @@ package func matrixFreeScaledDotProductAttention(
         queries: queries, keys: keys, values: values, scale: scale, mask: mask, sinks: sinks,
         forceFused: kernelReadsTheMask
             && requestsFusedAttention(
-                queries: queries, keyCount: keyCount, valueHeadDim: values.dim(-1))
+                queries: queries, keyCount: keyCount, valueHeadDim: values.dim(-1),
+                minimumLength: minimumLength)
     )
 }
 

@@ -212,6 +212,64 @@ struct PrefillAttentionKernelTests {
             PrefillAttentionKernel.scaledDotProductAttention, keepsTheSDPAWith: mask)
     }
 
+    /// The kernel that reads a prefill block. Their outputs differ in the last
+    /// bits, so the output of a call names the kernel that made it.
+    enum BlockKernel: CaseIterable {
+        /// The matmuls of MLX, which build the score matrix.
+        case matmulsOfMLX
+        /// ``PrefillAttentionKernel``.
+        case prefillKernel
+        /// The fused kernel of MLX.
+        case fusedKernelOfMLX
+
+        /// The output of the kernel for a causal block, or `nil` when it does
+        /// not read the block.
+        func output(of block: AttentionKernelOperands) -> MLXArray? {
+            if self == .prefillKernel {
+                let call = PrefillAttentionKernelTests.call(causal: true)
+                return block.runs(by: call.canRun) ? block.output(of: call.attention) : nil
+            }
+            return block.output { queries, keys, values, scale in
+                MLXFast.scaledDotProductAttention(
+                    queries: queries, keys: keys, values: values, scale: scale, mask: .causal,
+                    forceFused: self == .fusedKernelOfMLX)
+            }
+        }
+    }
+
+    /// Which kernel reads each length of a causal block of Qwen3.8 over a plain
+    /// cache, on both sides of each limit. The lengths are numbers and not the
+    /// limits of the code: a limit that moves fails here. The table ends below
+    /// 512 tokens, from where MLX picks its fused kernel by itself on an M5 and
+    /// the output no longer tells the two choices apart.
+    @Test(arguments: [
+        (63, BlockKernel.matmulsOfMLX), (64, .prefillKernel), (127, .prefillKernel),
+        (191, .prefillKernel), (192, .fusedKernelOfMLX), (255, .fusedKernelOfMLX),
+        (256, .fusedKernelOfMLX),
+    ])
+    func eachLengthOfABlockHasItsKernel(tokens: Int, expected: BlockKernel) {
+        let block = Self.random.qwen38(queries: tokens, keys: 4096)
+        let output = block.routed(
+            mask: .causal, through: PrefillAttentionKernel.scaledDotProductAttention)
+
+        let kernels = BlockKernel.allCases.filter {
+            $0.output(of: block).map { arrayEqual(output, $0).item(Bool.self) } ?? false
+        }
+
+        #expect(kernels == [expected])
+    }
+
+    /// The limits of a plain cache do not reach a quantized one, whose matmuls
+    /// over the packed keys stay the faster route up to 256 tokens.
+    @Test(arguments: [(64, false), (192, false), (255, false), (256, true)])
+    func aBlockOverAQuantizedCacheKeepsItsOwnLimit(tokens: Int, isDequantized: Bool) {
+        let queries = Self.random.qwen38(queries: tokens, keys: 4096).queries
+
+        #expect(
+            usesDequantizedPrefillAttention(queries: queries, keyCount: 4096, valueHeadDim: 256)
+                == isDequantized)
+    }
+
     /// A prefill call with keys and values in another dtype than the queries
     /// keeps the SDPA of MLX bit for bit, with each mask kind.
     @Test(arguments: AttentionMaskKind.allCases)
