@@ -338,12 +338,41 @@ struct CheckpointMemoryTests {
         }
     }
 
+    /// A manifest of `configuration` alone, as a repository gives it before a download.
+    private static func manifest(_ configuration: String) -> CheckpointManifest {
+        CheckpointManifest(
+            location: URL(filePath: "org/model"), configuration: Data(configuration.utf8),
+            index: nil, headers: [:])
+    }
+
     @Test("a model type that no factory has gives no estimate")
     func unknownModelType() async throws {
-        let manifest = CheckpointManifest(
-            location: URL(filePath: "org/model"),
-            configuration: Data(#"{"model_type": "nothing"}"#.utf8), index: nil, headers: [:])
+        let manifest = Self.manifest(#"{"model_type": "nothing"}"#)
         await #expect(throws: ModelFactoryError.self) { try await manifest.memory() }
+        await #expect(throws: ModelFactoryError.self) { try await manifest.cacheStatus() }
+    }
+
+    // MARK: - Caches
+
+    /// A model that attends to a quantized cache from its first token, and a vision and a text
+    /// model that do not, by their `config.json`.
+    private static let cacheStarts = [
+        (denseJSON("llama", tied: true, quantized: false), false),
+        (denseJSON("starcoder2", tied: true, quantized: false), true),
+        (Inkling2TinyModels.targetJSON, true),
+    ]
+
+    @Test(
+        "the prefill of a quantized cache grows in full precision unless the cache starts packed",
+        arguments: cacheStarts)
+    func cacheStart(configuration: String, growsInFullPrecision: Bool) async throws {
+        let manifest = Self.manifest(configuration)
+        let quantized = GenerateParameters(kvBits: 8, kvGroupSize: 32)
+
+        let status = try await manifest.cacheStatus(parameters: quantized)
+        #expect(status.growsInFullPrecision == growsInFullPrecision)
+        #expect((status.compressedLayerCount == 0) == growsInFullPrecision)
+        #expect(try await manifest.cacheStatus().growsInFullPrecision)
     }
 }
 #endif

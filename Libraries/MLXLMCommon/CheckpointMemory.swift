@@ -178,6 +178,21 @@ public struct CheckpointManifest: Sendable {
             of: plan, quantization: base.perLayerQuantization, options: options)
     }
 
+    /// The caches that a generation with `parameters` starts with, for the model that the
+    /// registered model factories would make of this checkpoint.
+    ///
+    /// The model is made without weights and reads no token, and nothing is evaluated.
+    ///
+    /// - Throws: ``ModelFactoryError/unsupportedModelType(_:)`` when no factory has the model
+    ///   type, or a decoding error of `config.json`.
+    public func cacheStatus(parameters: GenerateParameters? = nil) async throws -> KVCacheStatus {
+        let base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: configuration)
+        return try await load {
+            try await $0.cacheStatus(
+                configuration: configuration, modelType: base.modelType, parameters: parameters)
+        }
+    }
+
     /// The memory a load by `plan` will hold.
     func memory(
         of plan: CheckpointPlan, quantization: BaseConfiguration.PerLayerQuantization?,

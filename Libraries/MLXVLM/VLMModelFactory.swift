@@ -466,6 +466,13 @@ public final class VLMModelFactory: GenericModelFactory {
         try await typeRegistry.checkpointPlan(configuration: configuration, modelType: modelType)
     }
 
+    public func cacheStatus(
+        configuration: Data, modelType: String, parameters: GenerateParameters?
+    ) async throws -> KVCacheStatus {
+        try await typeRegistry.createModel(configuration: configuration, modelType: modelType)
+            .cacheStatus(parameters: parameters)
+    }
+
     public func _load(
         configuration: ResolvedModelConfiguration,
         tokenizerLoader: any TokenizerLoader

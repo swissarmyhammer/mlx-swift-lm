@@ -149,12 +149,23 @@ public protocol GenericModelFactory<ContextType, ContainerType>: Sendable {
     /// What the model this factory would make of a `config.json` does with each tensor of its
     /// checkpoint. The default has no model type.
     func checkpointPlan(configuration: Data, modelType: String) async throws -> CheckpointPlan
+
+    /// The caches that a generation with `parameters` starts with, for the model this factory
+    /// would make of a `config.json`. The default has no model type.
+    func cacheStatus(configuration: Data, modelType: String, parameters: GenerateParameters?)
+        async throws -> KVCacheStatus
 }
 
 extension GenericModelFactory {
     public func checkpointPlan(configuration: Data, modelType: String) async throws
         -> CheckpointPlan
     {
+        throw ModelFactoryError.unsupportedModelType(modelType)
+    }
+
+    public func cacheStatus(
+        configuration: Data, modelType: String, parameters: GenerateParameters?
+    ) async throws -> KVCacheStatus {
         throw ModelFactoryError.unsupportedModelType(modelType)
     }
 }

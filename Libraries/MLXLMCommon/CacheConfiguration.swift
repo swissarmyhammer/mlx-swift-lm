@@ -172,6 +172,18 @@ public struct KVCacheStatus: Sendable, Hashable {
         layers.count { $0.state == .skipped }
     }
 
+    /// Whether an attention layer that keeps the whole context holds it in full precision now.
+    ///
+    /// For caches that no generation used yet, `false` says that the prefill of a prompt never
+    /// holds a full-precision copy of it: each such layer starts compressed. `true` says that the
+    /// prefill holds one, whether or not a later compression replaces it.
+    public var growsInFullPrecision: Bool {
+        layers.contains {
+            $0.kind == .attention(maxSize: nil)
+                && ($0.state != .active || $0.resolvedStrategy == .fullPrecision)
+        }
+    }
+
     /// Bytes allocated across the live cache layers. Checkpoint storage is reported separately.
     public var memoryBytes: Int {
         layers.reduce(0) { $0 + $1.memoryBytes }
