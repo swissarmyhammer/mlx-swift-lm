@@ -61,6 +61,9 @@ private enum MuseGlimmer15Reference {
         200008,
     ]
 
+    /// ` to=user<|message|>`, the end of the header of the answer in ``greedy``.
+    static let answerHeader: [Int] = [328, 76976, 200023]
+
     /// "What do you see?" after one image of an 8 x 12 patch grid (24 merged tokens) in the chat
     /// template, with ``museGlimmer15Context``, then the reasoning header ` to=self<|message|>`.
     /// The system text is the same as in ``prompt``.
@@ -194,6 +197,10 @@ extension ModelLoadingSuite.MuseGlimmer15CheckpointIntegrationTests {
         #expect(
             prompt == MuseGlimmer15Reference.prompt,
             "\(context.tokenizer.decode(tokenIds: prompt, skipSpecialTokens: false))")
+
+        let opened = OnyxReasoningProtocol.glimmer.openingAnswer(
+            after: prompt, tokenizer: context.tokenizer)
+        #expect(Array(opened.dropFirst(prompt.count)) == MuseGlimmer15Reference.answerHeader)
 
         let toolInput = try await context.processor.prepare(
             input: UserInput(

@@ -302,17 +302,18 @@ public struct ReasoningConfig: Sendable, Equatable {
     /// model. The default `false` leaves every other protocol unchanged.
     public var masksEndDelimiterAfterClose = false
 
-    /// The text the model writes right after the prompt to open its answer when thinking is
-    /// off, or `nil` when the prompt of the template already ends where the answer starts.
+    /// The text the model writes right after the prompt to open its answer when it does not
+    /// think first, or `nil` when the prompt of the template already ends where the answer starts.
     ///
     /// A pass that constrains the answer with a grammar appends this text to its prompt
     /// (``openingAnswer(after:tokenizer:)``), thus the grammar starts where the answer starts
     /// and not where the model writes the header of its message. Set it only for a template
-    /// that writes no generation prompt: Inkling 2 opens its own `<|message_model|>` frame,
-    /// and then `<|content_text|>`, after the prompt. A grammar that started at the end of
-    /// that prompt would forbid the header the model was trained to write, and the model then
-    /// fills every string of the schema with the JSON punctuation it can still choose. The
-    /// default `nil` leaves the prompt of every other protocol unchanged.
+    /// that ends the prompt before that header. Inkling 2 opens its own `<|message_model|>`
+    /// frame, and then `<|content_text|>`, after the prompt. Muse Glimmer ends the header that
+    /// its template began. A grammar that started at the end of that prompt would forbid the
+    /// header the model was trained to write, and the model then fills every string of the
+    /// schema with the JSON punctuation it can still choose, or repeats itself. The default
+    /// `nil` leaves the prompt of every other protocol unchanged.
     public var answerOpening: String?
 
     /// The template variable that takes a named reasoning effort level, or `nil` when the

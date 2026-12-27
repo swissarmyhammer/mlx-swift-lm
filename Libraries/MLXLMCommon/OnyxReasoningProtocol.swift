@@ -8,12 +8,21 @@
 /// adds only the transition it was measured with, so a later Onyx model cannot
 /// inherit a budget transition by sharing the control vocabulary.
 public enum OnyxReasoningProtocol {
-    /// The `to=self` reasoning frame, without claiming that a hard-budget
-    /// transition is safe for the model.
-    public static let frames = ReasoningConfig(
-        startDelimiter: "to=self<|message|>", endDelimiter: "<|eom|>",
-        promptStrategy: .none,
-        isSpecialToken: true)
+    /// The end of the header of the answer frame. The template ends its generation prompt with
+    /// `<|start|>assistant`, and the model writes the rest: the recipient and the start of the
+    /// message.
+    public static let answerOpening = " to=user<|message|>"
+
+    /// The `to=self` reasoning frame and the header of the answer frame, without
+    /// claiming that a hard-budget transition is safe for the model.
+    public static let frames: ReasoningConfig = {
+        var config = ReasoningConfig(
+            startDelimiter: "to=self<|message|>", endDelimiter: "<|eom|>",
+            promptStrategy: .none,
+            isSpecialToken: true)
+        config.answerOpening = answerOpening
+        return config
+    }()
 
     /// Muse Glimmer, which answers from a frame that was only closed.
     ///
