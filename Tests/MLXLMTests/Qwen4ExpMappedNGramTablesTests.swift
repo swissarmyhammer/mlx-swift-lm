@@ -4,6 +4,7 @@
 import Foundation
 import MLX
 import MLXNN
+import MachO
 import Testing
 
 @testable import MLXLLM
@@ -124,6 +125,27 @@ struct Qwen4ExpMappedNGramTablesTests {
             try file.seek(toOffset: start)
             try file.write(contentsOf: Data(count: Int(end - start)))
         }
+    }
+
+    /// The shared libraries that MLX built with a C++ compiler and loaded: those of the system
+    /// end in `.dylib`.
+    private static var generatedLibraries: [String] {
+        (0 ..< _dyld_image_count())
+            .compactMap { _dyld_get_image_name($0).map { String(cString: $0) } }
+            .filter { $0.hasSuffix(".so") }
+    }
+
+    /// An app in the App Sandbox may not start a compiler, so the n-gram hash and the table
+    /// reads, which run on the CPU, must do without one.
+    @Test("a compiled decode loads no code that a C++ compiler made for its CPU operations")
+    func aCompiledDecodeLoadsNoGeneratedCode() async throws {
+        let model = try await Qwen4ExpTinyFixture.loadModel()
+
+        eval(try Self.logits(of: model))
+
+        #expect(!model.mappedRowTables.isEmpty)
+        #expect(model.model.compiledDecodeSegmentCount > 0)
+        #expect(Self.generatedLibraries.isEmpty)
     }
 
     @Test("a prefill and a compiled decode give the bits of the tables in memory")
