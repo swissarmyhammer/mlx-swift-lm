@@ -2,6 +2,30 @@
 
 import Foundation
 
+/// The keys and values that one attention cache of a model holds for each token.
+public struct KeyValueCacheShape: Sendable, Hashable, Codable {
+    /// The key and value heads.
+    public let heads: Int
+    /// The width of one head.
+    public let headDim: Int
+    /// The newest tokens the cache keeps, or `nil` when it keeps them all.
+    public let window: Int?
+
+    public init(heads: Int, headDim: Int, window: Int? = nil) {
+        self.heads = heads
+        self.headDim = headDim
+        self.window = window
+    }
+
+    /// The most tokens the cache holds while a prefill reads `context` tokens in steps of `step`.
+    ///
+    /// Every token of a step needs its own window, so a cache with a window lets go of the tokens
+    /// before it only when the next step comes.
+    public func tokenCount(context: Int, step: Int) -> Int {
+        window.map { min(context, $0 - 1 + step) } ?? context
+    }
+}
+
 /// What a model does with each tensor of its checkpoint, as its configuration decides it.
 ///
 /// The plan is known before a model is made or a weight is read. ``CheckpointManifest/memory(options:)``
@@ -55,6 +79,10 @@ public struct CheckpointPlan: Sendable {
     /// The tokens the model reads in one step of a prefill:
     /// ``LanguageModel/defaultPrefillStepSize``.
     public var prefillStepSize = PrefillParameters.defaultStepSize
+
+    /// The attention caches the model makes for a conversation, one for each visit of a layer, or
+    /// `nil` when the model does not state them.
+    public var keyValueCaches: [KeyValueCacheShape]?
 
     /// The plan that holds every tensor.
     public init() {}

@@ -76,6 +76,10 @@ public struct CheckpointMemory: Sendable, Equatable {
     /// grows with.
     public let prefillStepSize: Int
 
+    /// The attention caches the model makes for a conversation: ``CheckpointPlan/keyValueCaches``,
+    /// or `nil` when the model does not state them.
+    public let keyValueCaches: [KeyValueCacheShape]?
+
     /// The bytes the model holds in memory.
     ///
     /// Packed weights that a model computes on over the mapped file count as held too. The system
@@ -103,6 +107,17 @@ public struct CheckpointManifest: Sendable {
     public let index: Data?
     /// The header of each safetensors file, by its path in the checkpoint.
     public let headers: [String: SafetensorsHeader]
+
+    /// The patterns of the weight files in a model repository.
+    ///
+    /// `*-mac.weights` is the file for Macs of a repository whose weights describe their model
+    /// (``SelfDescribingWeights``), which holds those for other machines beside it.
+    public static let weightFilePatterns = ["*.safetensors", "*-mac.weights"]
+
+    /// Whether the file at `path` of a model repository is a weight file, by its name.
+    public static func isWeightFile(_ path: String) -> Bool {
+        weightFilePatterns.contains { fnmatch($0, path, 0) == 0 }
+    }
 
     /// A header that describes its model completes `configuration`.
     public init(
@@ -207,6 +222,6 @@ public struct CheckpointManifest: Sendable {
                     residence: residence(of: $0.key))
             },
             unpacked: plan.unpackedBytes,
-            prefillStepSize: plan.prefillStepSize)
+            prefillStepSize: plan.prefillStepSize, keyValueCaches: plan.keyValueCaches)
     }
 }

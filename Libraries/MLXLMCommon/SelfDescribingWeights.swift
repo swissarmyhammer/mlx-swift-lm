@@ -51,7 +51,7 @@ struct SelfDescribingWeights {
 
     /// The bytes before the header.
     private static var prefixByteCount: Int {
-        magic.count + SafetensorsHeader.lengthPrefixByteCount
+        SafetensorsHeader.maximumPrefixByteCount
     }
 
     /// Whether `object` is the header of such a file, and not of a safetensors file.

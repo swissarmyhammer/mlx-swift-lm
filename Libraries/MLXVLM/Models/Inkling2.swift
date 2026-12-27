@@ -596,6 +596,8 @@ extension Inkling2: CheckpointPlanProviding {
         plan.components = components
         if configuration.visionConfiguration != nil { plan.onDemandComponents = [.vision] }
         plan.prefillStepSize = prefillStepSize
+        let text = configuration.textConfiguration
+        plan.keyValueCaches = text.layerVisits.map(text.keyValueCache(ofLayer:))
         if configuration.modelType == Inkling2CodedLayout.modelType {
             plan.widens = Inkling2CodedLayout.widens
             plan.unpackedBytes = Inkling2TrellisExperts.unpackedBytes(

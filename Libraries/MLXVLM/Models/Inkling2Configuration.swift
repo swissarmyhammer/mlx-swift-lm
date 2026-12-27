@@ -3,6 +3,7 @@
 // The configuration of Inkling 2: the text stack, its loop, the vision stack and the model.
 
 import Foundation
+import MLXLMCommon
 
 // MARK: - Configuration
 
@@ -171,6 +172,13 @@ public struct Inkling2TextConfiguration: Codable, Sendable {
     }
 
     func isSliding(_ layer: Int) -> Bool { localLayerIds.contains(layer) }
+
+    /// The attention cache of one visit of `layer`.
+    func keyValueCache(ofLayer layer: Int) -> KeyValueCacheShape {
+        isSliding(layer)
+            ? .init(heads: slidingKVHeads, headDim: slidingHeadDim, window: slidingWindow)
+            : .init(heads: kvHeads, headDim: headDim)
+    }
 }
 
 /// The configuration of the Inkling 2 vision tower (`vision_config`).

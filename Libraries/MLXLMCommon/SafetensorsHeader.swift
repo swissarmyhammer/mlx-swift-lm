@@ -59,6 +59,10 @@ public struct SafetensorsHeader: Equatable, Sendable {
     /// The number of bytes of the length prefix at the start of the file.
     public static let lengthPrefixByteCount = MemoryLayout<UInt64>.size
 
+    /// The most bytes that come before the JSON header, for ``headerRange(prefix:)``.
+    public static let maximumPrefixByteCount =
+        SelfDescribingWeights.magic.count + lengthPrefixByteCount
+
     /// The number of bytes of one mebibyte.
     private static let bytesPerMebibyte: UInt64 = 1 << 20
 
@@ -157,6 +161,35 @@ public struct SafetensorsHeader: Equatable, Sendable {
         return Tensor(name: name, dataOffsets: start ..< end)
     }
 
+    /// Where the JSON header is in a weights file, from the first ``maximumPrefixByteCount`` bytes
+    /// of the file. A caller that reads ranges of a remote file reads this range next.
+    ///
+    /// - Throws: ``SafetensorsHeaderError`` when the prefix is cut or its length is no header length.
+    public static func headerRange(prefix: Data) throws -> Range<Int> {
+        let magic = SelfDescribingWeights.magic
+        let start = prefix.starts(with: magic) ? magic.count : 0
+        let field = prefix.dropFirst(start).prefix(lengthPrefixByteCount)
+        let length = try checkedLength(length(of: field))
+        let header = start + lengthPrefixByteCount
+        return header ..< header + length
+    }
+
+    /// The little-endian length that the bytes of a length prefix spell.
+    private static func length(of field: Data) throws -> UInt64 {
+        guard field.count == lengthPrefixByteCount else {
+            throw SafetensorsHeaderError.lengthPrefixMissing(byteCount: field.count)
+        }
+        return UInt64(littleEndian: field.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) })
+    }
+
+    /// `length`, when a header can have it.
+    private static func checkedLength(_ length: UInt64) throws -> Int {
+        guard length > 0, length <= maximumHeaderByteCount else {
+            throw SafetensorsHeaderError.headerLengthOutOfRange(length)
+        }
+        return Int(length)
+    }
+
     /// Reads the length prefix at the current position of `handle`: the length of the JSON
     /// header that follows it.
     ///
@@ -171,10 +204,7 @@ public struct SafetensorsHeader: Equatable, Sendable {
         if prefix == SelfDescribingWeights.magic {
             prefix = try handle.read(upToCount: lengthPrefixByteCount) ?? Data()
         }
-        guard prefix.count == lengthPrefixByteCount else {
-            throw SafetensorsHeaderError.lengthPrefixMissing(byteCount: prefix.count)
-        }
-        return UInt64(littleEndian: prefix.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) })
+        return try length(of: prefix)
     }
 
     /// Reads the length prefix and the JSON header at the current position of `handle`.
@@ -184,14 +214,11 @@ public struct SafetensorsHeader: Equatable, Sendable {
     /// - Throws: ``SafetensorsHeaderError`` when the prefix or the header is missing, cut or
     ///   malformed, the error of the JSON parser, or the error of the file handle.
     public static func read(from handle: FileHandle) throws -> SafetensorsHeader {
-        let length = try readLength(from: handle)
-        guard length > 0, length <= maximumHeaderByteCount else {
-            throw SafetensorsHeaderError.headerLengthOutOfRange(length)
-        }
-        let json = try handle.read(upToCount: Int(length)) ?? Data()
+        let length = try checkedLength(readLength(from: handle))
+        let json = try handle.read(upToCount: length) ?? Data()
         guard json.count == length else {
             throw SafetensorsHeaderError.headerTruncated(
-                expectedByteCount: length, byteCount: json.count)
+                expectedByteCount: UInt64(length), byteCount: json.count)
         }
         return try SafetensorsHeader(json: json)
     }

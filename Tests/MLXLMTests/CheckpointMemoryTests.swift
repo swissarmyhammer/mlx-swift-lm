@@ -130,6 +130,28 @@ struct CheckpointMemoryTests {
         #expect(estimate.unpacked == 8 * 2 * (1152 * 2304 + 576 * 2304))
     }
 
+    @Test("the plan of Inkling 2 states the caches that its prefill fills")
+    func inkling2Caches() throws {
+        let configuration = try JSONDecoder().decode(
+            Inkling2Configuration.self, from: Data(Inkling2CodedCheckpoint.configuration.utf8))
+        let shapes = try #require(Inkling2.checkpointPlan(for: configuration).keyValueCaches)
+        let model = Inkling2(configuration)
+        let caches = try model.newCache(parameters: nil)
+        #expect(shapes.count == caches.count)
+
+        let step = 6
+        for context in stride(from: step, through: 5 * step, by: step) {
+            eval(model(MLXArray(0 ..< Int32(step)).reshaped(1, step), cache: caches))
+            for (shape, cache) in zip(shapes, caches) {
+                let attention = try #require(cache as? CacheList)[0]
+                let numbers = attention.state.reduce(0) { $0 + $1.size }
+                #expect(
+                    numbers == 2 * shape.heads * shape.headDim
+                        * shape.tokenCount(context: context, step: step))
+            }
+        }
+    }
+
     // MARK: - Mapped row tables
 
     @Test(

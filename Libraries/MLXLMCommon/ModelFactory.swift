@@ -7,11 +7,8 @@ import MLXNN
 package let tokenizerDownloadPatterns = ["*.json", "*.jinja"]
 
 /// File patterns of a whole model.
-///
-/// `*-mac.weights` is the file for Macs of a ``SelfDescribingWeights`` repository, which holds those
-/// for other machines beside it.
 package let modelDownloadPatterns =
-    ["*.safetensors", "*-mac.weights"] + tokenizerDownloadPatterns
+    CheckpointManifest.weightFilePatterns + tokenizerDownloadPatterns
 
 public enum ModelFactoryError: LocalizedError {
     case unsupportedModelType(String)

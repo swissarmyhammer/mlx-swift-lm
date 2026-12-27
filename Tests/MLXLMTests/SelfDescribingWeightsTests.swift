@@ -83,6 +83,28 @@ struct SelfDescribingWeightsTests {
         }
     }
 
+    @Test("The first bytes of the file say where its header is")
+    func headerRange() throws {
+        try withDirectory { _, file in
+            let bytes = try Data(contentsOf: file)
+            let prefix = bytes.prefix(SafetensorsHeader.maximumPrefixByteCount)
+            let header = try SafetensorsHeader(
+                json: bytes[SafetensorsHeader.headerRange(prefix: prefix)])
+            #expect(header.configuration != nil)
+            #expect(header.fileByteCount == bytes.count)
+        }
+    }
+
+    @Test(
+        "A repository has its weights in safetensors files or in a file for Macs",
+        arguments: [
+            ("model-00001-of-00002.safetensors", true), ("tiny-mac.weights", true),
+            ("tiny-server.weights", false), ("config.json", false),
+        ])
+    func weightFiles(name: String, isWeights: Bool) {
+        #expect(CheckpointManifest.isWeightFile(name) == isWeights)
+    }
+
     @Test("The file completes config.json, without the parts the file does not have")
     func configuration() throws {
         try withDirectory { directory, _ in

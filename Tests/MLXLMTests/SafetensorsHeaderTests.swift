@@ -103,6 +103,28 @@ struct SafetensorsHeaderTests {
         #expect(length == Self.headerLength)
     }
 
+    @Test("the header follows the length prefix")
+    func theHeaderFollowsTheLengthPrefix() throws {
+        let start = SafetensorsHeader.lengthPrefixByteCount
+        let range = try SafetensorsHeader.headerRange(
+            prefix: lengthPrefix(Self.headerLength) + Self.twoTensorJSON)
+
+        #expect(range == start ..< start + Int(Self.headerLength))
+    }
+
+    @Test("a prefix that is cut or states no header length gives no header range")
+    func noHeaderRange() {
+        #expect(
+            throws: SafetensorsHeaderError.lengthPrefixMissing(
+                byteCount: Self.shortFileBytes.count)
+        ) { try SafetensorsHeader.headerRange(prefix: Self.shortFileBytes) }
+        for length in [0, UInt64.max] {
+            #expect(throws: SafetensorsHeaderError.headerLengthOutOfRange(length)) {
+                try SafetensorsHeader.headerRange(prefix: lengthPrefix(length))
+            }
+        }
+    }
+
     @Test("a file shorter than the length prefix throws .lengthPrefixMissing")
     func aFileShorterThanThePrefixThrows() throws {
         #expect(
