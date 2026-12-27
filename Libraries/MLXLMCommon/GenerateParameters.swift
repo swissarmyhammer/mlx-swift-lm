@@ -23,10 +23,18 @@ public protocol LogitSampler {
 /// the smaller API used by ordinary generation; samplers that can support the
 /// exact speculative algorithm opt in through this refinement.
 public protocol DistributionLogitSampler: LogitSampler {
+    /// The distribution ``LogitSampler/sample(logits:)`` draws from, after the
+    /// sampler's temperature and probability filters.
+    func distribution(of logits: MLXArray) -> TokenDistribution
+}
+
+extension DistributionLogitSampler {
     /// Normalized log-probabilities after applying the sampler's temperature
     /// and probability filters. The returned tensor has the same shape as
     /// `logits` and sums to one in probability space along the last axis.
-    func logProbabilities(logits: MLXArray) -> MLXArray
+    public func logProbabilities(logits: MLXArray) -> MLXArray {
+        distribution(of: logits).logProbabilities
+    }
 }
 
 /// A `LogitProcessor` is an optional visitor of `logits`.
@@ -515,7 +523,7 @@ func upcastingBFloat16(_ logits: MLXArray) -> MLXArray {
 
 /// `logits` scaled by `temperature`, for the sampling distribution and the log probabilities
 /// reported for it alike.
-private func scaledByTemperature(_ logits: MLXArray, temperature: MLXArray) -> MLXArray {
+func scaledByTemperature(_ logits: MLXArray, temperature: MLXArray) -> MLXArray {
     logits * (1 / temperature)
 }
 
@@ -617,72 +625,29 @@ public struct TopPSampler: DistributionLogitSampler {
     }
 
     func sample(logProbabilities: MLXArray) -> MLXArray {
-        let candidates = candidates(of: logProbabilities)
-        let draw = withRandomState(randomState) {
-            categorical(scaledByTemperature(candidates.logProbabilities, temperature: temperature))
-        }
-        guard let tokens = candidates.tokens else { return draw }
-        return takeAlong(tokens, draw.expandedDimensions(axis: -1), axis: -1).squeezed(axis: -1)
-    }
-
-    /// The normalized log-probabilities that ``sample(logits:)`` draws from, after the
-    /// filters and the temperature. Speculative rejection sampling reads p and q here.
-    public func logProbabilities(logits: MLXArray) -> MLXArray {
-        let logProbabilities = LogProbabilityDistribution(logits: logits).values
-        let candidates = candidates(of: logProbabilities)
-        let kept = logSoftmax(
-            scaledByTemperature(candidates.logProbabilities, temperature: temperature))
-        guard let tokens = candidates.tokens else { return kept }
-        return putAlong(
-            MLXArray.full(
-                logProbabilities.shape, values: MLXArray(-Float.infinity), dtype: kept.dtype),
-            tokens, values: kept, axis: -1)
-    }
-
-    /// The tokens a draw chooses from.
-    private struct Candidates {
-        /// The id of each candidate, or `nil` when the candidates are the vocabulary in its
-        /// own order.
-        var tokens: MLXArray?
-        /// The log-probability of each candidate, `-inf` for one a filter rejected.
-        var logProbabilities: MLXArray
-
-        /// Keeps the candidates at `positions`, in that order.
-        mutating func keep(_ positions: MLXArray) {
-            tokens = tokens.map { takeAlong($0, positions, axis: -1) } ?? positions
-            logProbabilities = takeAlong(logProbabilities, positions, axis: -1)
-        }
-
-        /// Rejects the candidates where `rejected` is true.
-        mutating func reject(where rejected: MLXArray) {
-            logProbabilities = MLX.where(rejected, -Float.infinity, logProbabilities)
+        withRandomState(randomState) {
+            distribution(ofLogProbabilities: logProbabilities).draw()
         }
     }
 
-    /// The candidates the filters leave of a normalized distribution.
+    /// The distribution that ``sample(logits:)`` draws from.
+    public func distribution(of logits: MLXArray) -> TokenDistribution {
+        distribution(ofLogProbabilities: LogProbabilityDistribution(logits: logits).values)
+    }
+
+    /// The distribution the filters and the temperature leave of a normalized distribution.
     ///
     /// Python mlx-lm filters in the order top_p, min_p, top_k, each over the whole vocabulary.
     /// Every filter keeps the most likely tokens, and top-p and min-p measure a token against
     /// the whole distribution, thus the three keep the same tokens in any order. Top-k goes
     /// first: top-p then sorts `topK` tokens and not the vocabulary.
-    private func candidates(of logProbabilities: MLXArray) -> Candidates {
-        var candidates = Candidates(tokens: nil, logProbabilities: logProbabilities)
-        if let topK, topK < logProbabilities.dim(-1) {
-            candidates.keep(
-                argPartition(-logProbabilities, kth: topK - 1, axis: -1)[.ellipsis, ..<topK])
-        }
-        if let topP {
-            candidates.keep(argSort(-candidates.logProbabilities, axis: -1))
-            let probabilities = exp(candidates.logProbabilities)
-            let moreLikely = cumsum(probabilities, axis: -1) - probabilities
-            candidates.reject(where: moreLikely .>= topP)
-        }
-        if let minP {
-            let threshold =
-                candidates.logProbabilities.max(axis: -1, keepDims: true) + log(minP)
-            candidates.reject(where: candidates.logProbabilities .< threshold)
-        }
-        return candidates
+    private func distribution(ofLogProbabilities logProbabilities: MLXArray) -> TokenDistribution {
+        var distribution = TokenDistribution(logProbabilities: logProbabilities)
+        if let topK { distribution.keepMostLikely(topK) }
+        if let topP { distribution.keepNucleus(of: topP) }
+        if let minP { distribution.rejectUnlikely(below: minP) }
+        distribution.normalize(temperature: temperature)
+        return distribution
     }
 }
 
@@ -706,11 +671,12 @@ public struct CategoricalSampler: DistributionLogitSampler {
         }
     }
 
-    /// The normalized log-probabilities that ``sample(logits:)`` draws from.
-    public func logProbabilities(logits: MLXArray) -> MLXArray {
-        LogProbabilityDistribution(
-            logits: scaledByTemperature(upcastingBFloat16(logits), temperature: temperature)
-        ).values
+    /// The distribution that ``sample(logits:)`` draws from.
+    public func distribution(of logits: MLXArray) -> TokenDistribution {
+        TokenDistribution(
+            logProbabilities: LogProbabilityDistribution(
+                logits: scaledByTemperature(upcastingBFloat16(logits), temperature: temperature)
+            ).values)
     }
 }
 

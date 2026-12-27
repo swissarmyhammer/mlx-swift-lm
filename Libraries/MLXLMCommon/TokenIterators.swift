@@ -1094,6 +1094,8 @@ public struct SpeculativeTokenIterator: TokenIteratorProcessing {
         eval(mainTokens, draftTokens)
         let mainTokensList = mainTokens.asArray(Int.self, count: numDraft + 1)
         let draftTokensList = concatenated(draftTokens).asArray(Int.self, count: numDraft)
+        // The caches of a failed verify hold arrays without contents, which nothing may roll back.
+        guard MLXFailureScope.failure == nil else { return }
         var accepted = 0
         for i in 0 ..< numDraft {
             guard mainTokensList[i] == draftTokensList[i] else {

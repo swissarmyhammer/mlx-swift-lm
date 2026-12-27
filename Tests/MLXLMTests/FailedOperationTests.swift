@@ -130,17 +130,35 @@ struct FailedOperationTests {
         }
     }
 
+    /// How a round decides which drafts it keeps.
+    enum Check: CaseIterable {
+        case greedy, match, rejection, rejectionWithFiltersAndPenalty
+
+        var parameters: GenerateParameters {
+            var parameters = GenerateParameters(maxTokens: 8, temperature: self == .greedy ? 0 : 1)
+            switch self {
+            case .greedy, .match: break
+            case .rejection: parameters.mtpSampledVerification = .rejectionSampling
+            case .rejectionWithFiltersAndPenalty:
+                parameters.mtpSampledVerification = .rejectionSampling
+                parameters.topP = 0.9
+                parameters.topK = 4
+                parameters.repetitionPenalty = 1.1
+            }
+            return parameters
+        }
+    }
+
     @Test(
         "a drafted reply, for a weight of the target and of the drafter",
-        arguments: Drafting.allCases, [0, 1] as [Float])
-    func aDraftedReplyThrows(drafting: Drafting, temperature: Float) async throws {
+        arguments: Drafting.allCases, Check.allCases)
+    func aDraftedReplyThrows(drafting: Drafting, check: Check) async throws {
         let (target, drafter) = try await drafting.pair()
 
         for model in [target, drafter.module] {
             let failed = await Self.parametersThatFail(in: model) {
                 try await Self.reply(
-                    of: target, drafter: drafter,
-                    parameters: GenerateParameters(maxTokens: 8, temperature: temperature))
+                    of: target, drafter: drafter, parameters: check.parameters)
             }
             #expect(!failed.isEmpty)
         }

@@ -28,13 +28,15 @@ public enum MTPSampledVerification: Sendable, CaseIterable {
     case rejectionSampling
 }
 
-/// The batched verify walks of an MTP round: the target samples every verify row in one call,
-/// and one GPU readback decides how many drafts the samples match.
+/// The verify walks of an MTP round. Each keeps the first drafts of the round and emits one
+/// token of the target after them, and each emits samples of the target: a verify row
+/// conditions on the drafts before it, which are the emitted tokens up to the first draft the
+/// walk drops, and the rows past that draft are discarded.
 ///
-/// A walk keeps the drafts the target samples match and then emits the first sample after them,
-/// the correction at a mismatch or the bonus after a full match. Each row conditions on the
-/// drafts before it, which equal the emitted tokens up to the first mismatch, and the rows past
-/// it are discarded, so the emitted tokens are samples of the target.
+/// ``sampled(logits:draftTokens:sampler:)`` and
+/// ``rejectionSampled(target:draft:draftTokens:randomState:)`` decide a whole round on the GPU
+/// and read it back once. ``walk(draftTokens:draw:)`` reads each row, for a processor that must
+/// learn of a token before it can shape the next row.
 enum BatchedMTPVerification {
 
     /// The emitted tokens of a walk, the drafts it accepted, and its final token.
@@ -52,6 +54,47 @@ enum BatchedMTPVerification {
         logits: MLXArray, draftTokens: MLXArray, sampler: any LogitSampler
     ) -> Result {
         matching(targetTokens: sampler.sample(logits: logits), draftTokens: draftTokens)
+    }
+
+    /// Verifies drafts that were sampled from a distribution of their own, by speculative
+    /// rejection sampling (Leviathan et al.).
+    ///
+    /// A draft `x` is kept with probability `min(1, p(x) / q(x))`. The final token is a sample of
+    /// the normalized residual `max(p - q, 0)` at the first draft that is not kept, or of `p`
+    /// after a round that keeps every draft: the row of the bonus has no draft, thus its `q` is
+    /// zero everywhere and its residual is `p`.
+    ///
+    /// - Parameters:
+    ///   - p: The distribution the target gives each verify row, `numDraft + 1` rows.
+    ///   - q: The distribution each draft was sampled from, `numDraft` rows.
+    ///   - draftTokens: The drafts, shape `[numDraft]`.
+    ///   - randomState: The random state of the decisions and of the final token.
+    /// - Returns: The kept drafts and the final token, the number of kept drafts, and the final
+    ///   token, shape `[1]`.
+    static func rejectionSampled(
+        target p: TokenDistribution, draft q: TokenDistribution, draftTokens: MLXArray,
+        randomState: MLXRandom.RandomState
+    ) -> Result {
+        let numDraft = draftTokens.size
+        let drafts = draftTokens.expandedDimensions(axis: -1)
+        let ratios =
+            p[..<numDraft].logProbabilities(of: drafts) - q.logProbabilities(of: drafts)
+
+        let (accepted, finalToken) = withRandomState(randomState) {
+            let keeps = log(MLXRandom.uniform(Float(0) ..< Float(1), [numDraft])) .< ratios[0..., 0]
+            // The product turns to zero at the first draft that is not kept, and stays there.
+            let accepted = cumprod(keeps.asType(.int32)).sum(keepDims: true)
+            let residual = p[accepted].residual(
+                subtracting: q.appendingImpossibleRow()[accepted])
+            return (accepted, residual.draw().asType(draftTokens.dtype))
+        }
+
+        let round = concatenated([draftTokens, finalToken, accepted.asType(draftTokens.dtype)])
+            .asArray(Int.self, count: numDraft + 2)
+        let acceptedCount = round[numDraft + 1]
+        return (
+            Array(round[..<acceptedCount]) + [round[numDraft]], acceptedCount, finalToken
+        )
     }
 
     /// Verifies `draftTokens` row by row: draws the target token of each verify row in turn,

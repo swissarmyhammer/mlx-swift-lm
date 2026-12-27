@@ -873,43 +873,21 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProcessing {
         mainState = nil
     }
 
-    /// The target logits of one position, as the processor shapes them.
-    ///
-    /// - Parameters:
-    ///   - targetLogits: Target logits, shape `[B, positions, vocabulary]`.
-    ///   - position: The position to read.
-    /// - Returns: The processed logits, shape `[B, vocabulary]`.
-    private func processedTargetLogits(_ targetLogits: MLXArray, at position: Int) -> MLXArray {
-        let logits = targetLogits[0..., position, 0...]
-        return processor?.process(logits: logits) ?? logits
-    }
-
     /// Samples a token from the logits of one position with the stream's sampler.
-    ///
-    /// - Parameters:
-    ///   - logits: Target logits, shape `[B, positions, vocabulary]`.
-    ///   - position: The position to read, by default the last.
-    /// - Returns: The sampled token, shape `[B]`.
-    private mutating func sampleToken(from logits: MLXArray, at position: Int = -1) -> MLXArray {
-        let sampler = sampler
-        return drawToken(from: logits, at: position) { sampler.sample(logits: $0) }
-    }
-
-    /// Draws a token from the logits of one position.
     ///
     /// The processor shapes the logits first and learns of the token after. When the stream asks
     /// for log probabilities, they are recorded from the processed logits.
     ///
     /// - Parameters:
     ///   - targetLogits: Target logits, shape `[B, positions, vocabulary]`.
-    ///   - position: The position to read.
-    ///   - draw: Draws the token from the processed logits.
-    /// - Returns: The token, shape `[B]`.
-    private mutating func drawToken(
-        from targetLogits: MLXArray, at position: Int, draw: (MLXArray) -> MLXArray
+    ///   - position: The position to read, by default the last.
+    /// - Returns: The sampled token, shape `[B]`.
+    private mutating func sampleToken(
+        from targetLogits: MLXArray, at position: Int = -1
     ) -> MLXArray {
-        let logits = processedTargetLogits(targetLogits, at: position)
-        let token = draw(logits)
+        var logits = targetLogits[0..., position, 0...]
+        logits = processor?.process(logits: logits) ?? logits
+        let token = sampler.sample(logits: logits)
         deferredLogProbabilities = logProbabilityTopK.map {
             LogProbabilityDistribution(logits: logits).recording(token: token, topK: $0)
         }
@@ -1207,6 +1185,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProcessing {
         let (accepted, emittedFinalToken) = verifyDrafts(
             targetLogits: mainResult.logits, targetStart: verifyStart,
             draftTokens: flatDraftTokens, draftOutput: draftOutput, draftCount: draftCount)
+        // The caches of a failed verify hold arrays without contents, which nothing may roll back.
+        // The round keeps no draft and emits no token, and that ends the stream.
+        guard MLXFailureScope.failure == nil else { return resetPendingBuffer() }
         // Lookahead bookkeeping for early finalization: the accepted drafts
         // are the pending tokens whose K/V is already committed.
         committedPendingTokenCount = accepted
@@ -1376,9 +1357,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProcessing {
     /// appends the emitted tokens to the pending buffer.
     ///
     /// Drafts with a reported distribution are verified by rejection sampling. Other drafts are
-    /// verified by sample-and-match: in one batched readback when the stream's processor keeps
-    /// no state between rows -- argmax rows at temperature 0, sampled rows above it -- and
-    /// else row by row.
+    /// verified by sample-and-match: argmax rows at temperature 0, sampled rows above it. Each
+    /// check reads the GPU once, except sample-and-match under a processor that keeps state
+    /// between rows, which goes row by row.
     ///
     /// - Parameters:
     ///   - targetLogits: The logits of the verify pass, shape `[B, positions, vocabulary]`.
@@ -1391,34 +1372,60 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProcessing {
         targetLogits: MLXArray, targetStart: Int, draftTokens: MLXArray,
         draftOutput: MTPDraftBlockOutput?, draftCount: Int
     ) -> (accepted: Int, finalToken: MLXArray) {
-        // Other processors can depend on didSample updates between rows.
-        let processorIsStateless = processor == nil || processor is SuppressTokensProcessor
+        let verifyLogits = targetLogits[0, targetStart ..< (targetStart + draftCount + 1), 0...]
+        let result: BatchedMTPVerification.Result
         if let distributionSampler, let draftOutput {
-            return appendSelection(
-                selectDistributionPreservingTokens(
-                    targetLogits: targetLogits, targetStart: targetStart,
-                    draftTokens: draftTokens, draftProcessedLogits: draftOutput.processedLogits,
-                    draftCount: draftCount, sampler: distributionSampler),
-                draftTokens: draftTokens)
-        }
-        guard processorIsStateless,
+            result = BatchedMTPVerification.rejectionSampled(
+                target: distributionSampler.distribution(
+                    of: processed(verifyLogits, after: draftTokens)),
+                draft: distributionSampler.distribution(of: draftOutput.processedLogits[0]),
+                draftTokens: draftTokens, randomState: speculativeRandomState)
+            // Of the drafts, only the accepted ones reached the reply.
+            for token in 0 ..< result.accepted {
+                processor?.didSample(token: draftTokens[token ..< (token + 1)])
+            }
+            processor?.didSample(token: result.finalToken)
+        } else if processorIsStateless,
             sampler is ArgMaxSampler || sampler is any DistributionLogitSampler
-        else {
+        {
+            let logits = processed(verifyLogits, after: draftTokens)
+            result =
+                sampler is ArgMaxSampler
+                ? batchedGreedyMTPVerification(logits: logits, draftTokens: draftTokens)
+                : BatchedMTPVerification.sampled(
+                    logits: logits, draftTokens: draftTokens, sampler: sampler)
+        } else {
             return appendSelection(
                 selectGreedyTokens(
                     targetLogits: targetLogits, targetStart: targetStart,
                     draftTokens: draftTokens, draftCount: draftCount),
                 draftTokens: draftTokens)
         }
-        var logits = targetLogits[0, targetStart ..< (targetStart + draftCount + 1), 0...]
-        logits = processor?.process(logits: logits) ?? logits
-        let result =
-            sampler is ArgMaxSampler
-            ? batchedGreedyMTPVerification(logits: logits, draftTokens: draftTokens)
-            : BatchedMTPVerification.sampled(
-                logits: logits, draftTokens: draftTokens, sampler: sampler)
         pendingTokens.append(contentsOf: result.tokens)
         return (result.accepted, result.finalToken)
+    }
+
+    /// Whether the processor shapes a row from its logits alone. Any other processor shapes it
+    /// from the tokens before the row too.
+    private var processorIsStateless: Bool {
+        processor == nil || processor is SuppressTokensProcessor
+    }
+
+    /// The logits of the verify rows as the processor shapes them, each as if the reply held the
+    /// drafts before its row. The processor of the stream learns of none of them.
+    ///
+    /// - Parameters:
+    ///   - logits: The logits of the verify rows, shape `[draftCount + 1, vocabulary]`.
+    ///   - draftTokens: The drafts, shape `[draftCount]`.
+    /// - Returns: The processed logits, of the shape of `logits`.
+    private func processed(_ logits: MLXArray, after draftTokens: MLXArray) -> MLXArray {
+        guard var processor = processor?.copy() else { return logits }
+        guard !processorIsStateless else { return processor.process(logits: logits) }
+        return concatenated(
+            (0 ..< logits.dim(0)).map { row in
+                if row > 0 { processor.didSample(token: draftTokens[(row - 1) ..< row]) }
+                return processor.process(logits: logits[row ..< (row + 1)])
+            })
     }
 
     /// Appends the tokens a row-by-row verifier walk emitted to the pending buffer.
@@ -1457,90 +1464,6 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProcessing {
         ) { row in
             sampleToken(from: targetLogits, at: targetStart + row)
         }
-    }
-
-    /// Distribution-preserving speculative sampling (Leviathan et al.).
-    ///
-    /// Candidate `x ~ q` is accepted with `min(1, p(x) / q(x))`. On the first
-    /// rejection, the correction is sampled from normalized `max(p - q, 0)`;
-    /// if all candidates are accepted, the target bonus is sampled from `p`.
-    /// This preserves the target distribution while allowing the target to
-    /// verify the entire candidate block in one forward pass.
-    private mutating func selectDistributionPreservingTokens(
-        targetLogits: MLXArray,
-        targetStart: Int,
-        draftTokens: MLXArray,
-        draftProcessedLogits: MLXArray,
-        draftCount: Int,
-        sampler distributionSampler: any DistributionLogitSampler
-    ) -> (accepted: Int, emitted: [MLXArray]) {
-        // As in the greedy walk, the processor advances over emitted tokens
-        // only: accepted candidates here, then the correction or bonus.
-        let draftTokenList = draftTokens.asArray(Int.self, count: draftCount)
-        var emitted: [MLXArray] = []
-        emitted.reserveCapacity(draftCount + 1)
-
-        for i in 0 ..< draftCount {
-            let candidateID = draftTokenList[i]
-            let candidate = draftTokens[i ..< (i + 1)]
-
-            let pLogits = processedTargetLogits(targetLogits, at: targetStart + i)
-            let pLogProbabilities = distributionSampler.logProbabilities(logits: pLogits)
-            let qLogits = draftProcessedLogits[0..., i, 0...]
-            let qLogProbabilities = distributionSampler.logProbabilities(logits: qLogits)
-
-            let decision = sampleSpeculativeDecision(
-                candidateID: candidateID,
-                targetLogProbabilities: pLogProbabilities,
-                draftLogProbabilities: qLogProbabilities)
-
-            if decision.accepted {
-                emitted.append(candidate)
-                processor?.didSample(token: candidate)
-                continue
-            }
-
-            emitted.append(decision.correction)
-            processor?.didSample(token: decision.correction)
-            return (i, emitted)
-        }
-
-        // Every draft was accepted. The final verifier position predicts one
-        // extra target-only bonus token.
-        let randomState = speculativeRandomState
-        let bonus = drawToken(from: targetLogits, at: targetStart + draftCount) { bonusLogits in
-            withRandomState(randomState) {
-                categorical(distributionSampler.logProbabilities(logits: bonusLogits))
-            }
-        }
-        emitted.append(bonus)
-        return (draftCount, emitted)
-    }
-
-    /// Draw acceptance and the possible residual correction in one GPU
-    /// evaluation. Sampling the correction eagerly (and discarding it on
-    /// acceptance) preserves the distribution while avoiding a second or
-    /// third CPU/GPU synchronization per candidate.
-    private func sampleSpeculativeDecision(
-        candidateID: Int,
-        targetLogProbabilities p: MLXArray,
-        draftLogProbabilities q: MLXArray
-    ) -> (accepted: Bool, correction: MLXArray) {
-        let logAcceptance = minimum(
-            p[0, candidateID] - q[0, candidateID],
-            MLXArray(Float(0)))
-        let correctionLogProbabilities = speculativeResidualLogProbabilities(
-            target: p,
-            draft: q)
-        let draws = withRandomState(speculativeRandomState) {
-            (
-                MLXRandom.uniform(Float(0) ..< Float(1), [1]),
-                categorical(correctionLogProbabilities)
-            )
-        }
-        let accepted = log(draws.0) .< logAcceptance
-        eval(accepted, draws.1)
-        return (accepted.item(Bool.self), draws.1)
     }
 
     /// Switch to single-token generation for the remainder of the stream.
@@ -1838,36 +1761,6 @@ extension MTPSpeculativeTokenIterator: MTPDrafterContinuationProviding {
     package var mtpDrafterContinuation: MTPDrafterContinuation? {
         finalizedContinuation
     }
-}
-
-/// Acceptance probability for one candidate in exact speculative sampling.
-/// Kept as a scalar helper so boundary cases (`p=0`, `q=0`, and very small
-/// ratios) can be tested without requiring a Metal device.
-func speculativeAcceptanceProbability(
-    targetLogProbability p: Float,
-    draftLogProbability q: Float
-) -> Double {
-    guard q.isFinite else { return 0 }
-    guard !p.isNaN else { return 0 }
-    if p >= q { return 1 }
-    return Foundation.exp(Double(p - q))
-}
-
-/// The residual mass below which `max(p - q, 0)` counts as collapsed.
-private let speculativeResidualMassFloor: Float = 1e-7
-
-/// Normalized residual distribution `max(p - q, 0)` used after a rejected
-/// speculative candidate. When finite-precision arithmetic collapses the
-/// residual mass, `p` is the stable limiting fallback.
-func speculativeResidualLogProbabilities(
-    target p: MLXArray,
-    draft q: MLXArray
-) -> MLXArray {
-    let residual = maximum(exp(p) - exp(q), MLXArray(Float(0)))
-    let residualMass = residual.sum()
-    let hasResidual = residualMass .> speculativeResidualMassFloor
-    let safeMass = maximum(residualMass, MLXArray(speculativeResidualMassFloor))
-    return MLX.where(hasResidual, log(residual / safeMass), p)
 }
 
 extension MTPSpeculativeTokenIterator: MTPStatsCollecting {

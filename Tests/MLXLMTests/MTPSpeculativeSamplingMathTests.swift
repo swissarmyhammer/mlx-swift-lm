@@ -7,38 +7,13 @@ import Testing
 @testable import MLXLMCommon
 
 @Test
-func testSpeculativeAcceptanceProbabilityBoundaries() {
-    #expect(
-        speculativeAcceptanceProbability(
-            targetLogProbability: Foundation.log(0.6),
-            draftLogProbability: Foundation.log(0.3)) == 1)
-
-    let ratio = speculativeAcceptanceProbability(
-        targetLogProbability: Foundation.log(0.2),
-        draftLogProbability: Foundation.log(0.5))
-    #expect(abs(ratio - 0.4) < 1e-6)
-
-    #expect(
-        speculativeAcceptanceProbability(
-            targetLogProbability: -.infinity,
-            draftLogProbability: Foundation.log(0.5)) == 0)
-    #expect(
-        speculativeAcceptanceProbability(
-            targetLogProbability: Foundation.log(0.5),
-            draftLogProbability: -.infinity) == 0)
-    #expect(
-        speculativeAcceptanceProbability(
-            targetLogProbability: .nan,
-            draftLogProbability: Foundation.log(0.5)) == 0)
-}
-
-@Test
 func testSpeculativeResidualDistributionIsNormalized() {
     let target = MLXArray([Float(log(0.2)), Float(log(0.8))])[.newAxis, 0...]
     let draft = MLXArray([Float(log(0.6)), Float(log(0.4))])[.newAxis, 0...]
 
-    let residual = speculativeResidualLogProbabilities(target: target, draft: draft)
-    let probabilities = exp(residual).asArray(Float.self)
+    let residual = TokenDistribution(logProbabilities: target)
+        .residual(subtracting: TokenDistribution(logProbabilities: draft))
+    let probabilities = exp(residual.logProbabilities).asArray(Float.self)
 
     #expect(probabilities[0] == 0)
     #expect(abs(probabilities[1] - 1) < 1e-6)
@@ -59,4 +34,43 @@ func testDistributionSamplersExposeNormalizedLogProbabilities() {
         .asArray(Float.self)
     #expect(abs(filteredProbabilities.reduce(0, +) - 1) < 1e-5)
     #expect(filteredProbabilities.filter { $0 > 0 }.count == 2)
+}
+
+/// The selection over blocks picks the values a partition of the whole row picks, also with
+/// ties, with a last block that is not full, and with its largest values in one block.
+@Test(arguments: [4_096, 5_000, 20_001])
+func testLargestValuesOfALongRowAreThoseOfAPartition(length: Int) {
+    let count = 20
+    let random = MLXRandom.normal([3, length], key: MLXRandom.key(3))
+    let rows = concatenated([
+        random, round(random * 4), MLXArray.arange(length, dtype: .float32)[.newAxis, 0...],
+    ])
+
+    let selected = takeAlong(rows, indicesOfLargest(count, in: rows), axis: -1)
+    let expected = sorted(rows, axis: -1)[0..., (-count)...]
+
+    #expect(sorted(selected, axis: -1).asArray(Float.self) == expected.asArray(Float.self))
+    let positions = indicesOfLargest(count, in: rows).asType(.int32).asArray(Int32.self)
+    #expect(Set(positions.suffix(count)).count == count)
+}
+
+/// A distribution that holds its candidates alone gives the lookups and the residual of the
+/// distribution over the whole vocabulary.
+@Test
+func testCandidateDistributionsEqualTheirVocabularyDistributions() {
+    let logits = MLXRandom.normal([2, 3, 64], key: MLXRandom.key(5)) * 2
+    let sampler = TopPSampler(temperature: 0.8, topP: 0.9, topK: 8, minP: 0.01, seed: 1)
+    let p = sampler.distribution(of: logits[0])
+    let q = sampler.distribution(of: logits[1])
+    let wholeP = TokenDistribution(logProbabilities: p.logProbabilities)
+    let wholeQ = TokenDistribution(logProbabilities: q.logProbabilities)
+    let everyToken = broadcast(MLXArray.arange(64)[.newAxis, 0...], to: [3, 64])
+
+    #expect(
+        p.logProbabilities(of: everyToken).asArray(Float.self)
+            == p.logProbabilities.asArray(Float.self))
+    let residual = exp(p.residual(subtracting: q).logProbabilities)
+    let wholeResidual = exp(wholeP.residual(subtracting: wholeQ).logProbabilities)
+    #expect(allClose(residual, wholeResidual, atol: 1e-6).item(Bool.self))
+    #expect(allClose(residual.sum(axis: -1), MLXArray(Float(1))).item(Bool.self))
 }

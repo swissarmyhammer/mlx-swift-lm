@@ -342,11 +342,13 @@ The Qwen drafters speculate at any temperature. Note that
 `GenerateParameters()` samples at temperature 0.6 by default: pass
 `temperature: 0` for greedy output. At a temperature above zero,
 ``GenerateParameters/mtpSampledVerification`` chooses how a round checks its
-drafts. Both modes emit tokens with the distribution of plain decoding.
+drafts. Both modes emit tokens with the distribution of plain decoding, and
+both check a round with one GPU readback.
 
 - ``MTPSampledVerification/sampleAndMatch`` (the default): the head drafts its
   argmax tokens, the model samples each row with the session's sampler, and the
-  round keeps the drafts the samples match. One GPU readback checks a round.
+  round keeps the drafts the samples match. A penalty makes it read back each
+  draft.
 - ``MTPSampledVerification/rejectionSampling``: the head samples its drafts, and
   the model accepts each one with probability `min(1, p(x) / q(x))`, as in the
   speculative sampling papers.
