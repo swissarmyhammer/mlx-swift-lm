@@ -968,21 +968,17 @@ struct MiniMaxM3Tests {
         #expect(logits.shape == [1, 6, config.vocabularySize])
     }
 
-    @Test("forward pass is deterministic under a fixed MLXRandom.seed")
-    func forwardPassIsDeterministicUnderFixedSeed() {
+    @Test("models made from one random seed give one forward pass")
+    func modelsOfOneSeedGiveOneForwardPass() {
         let tokens = MLXArray(Array(0 ..< 5).map { Int32($0) }).reshaped(1, 5)
+        func output() -> MLXArray {
+            let model = withRandomState(MLXRandom.RandomState(seed: 42)) {
+                MiniMaxM3Model(tinyModelConfig())
+            }
+            return model(tokens, cache: nil)
+        }
 
-        MLXRandom.seed(42)
-        let modelA = MiniMaxM3Model(tinyModelConfig())
-        let outA = modelA(tokens, cache: nil)
-        eval(outA)
-
-        MLXRandom.seed(42)
-        let modelB = MiniMaxM3Model(tinyModelConfig())
-        let outB = modelB(tokens, cache: nil)
-        eval(outB)
-
-        #expect(allClose(outA, outB, atol: 1e-6).item(Bool.self))
+        #expect(allClose(output(), output(), atol: 1e-6).item(Bool.self))
     }
 
     @Test("incremental decoding with a KV cache matches full-context forward")

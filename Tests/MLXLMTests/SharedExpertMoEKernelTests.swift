@@ -42,8 +42,9 @@ struct SharedExpertMoEKernelTests {
         text.sharedExpertIntermediateSize = hidden
         text.expertCount = experts
         text.expertsPerToken = 4
-        MLXRandom.seed(7)
-        let block = Qwen4ExpSparseMoeBlock(text)
+        // The random state of this task, because parallel suites draw from the global one between
+        // two blocks that must have the same weights.
+        let block = withRandomState(MLXRandom.RandomState(seed: 7)) { Qwen4ExpSparseMoeBlock(text) }
         block.update(parameters: block.parameters().mapValues { $0.asType(dtype) })
         if quantized {
             quantize(model: block) { path, _ in
@@ -137,8 +138,11 @@ struct SharedExpertMoEKernelTests {
         }
 
         let expected = whole(input)
+        let tolerance = (abs(expected).max() * 1e-4).item(Float.self)
+        let worstOfEachToken = abs(sum - expected).max(axis: -1).flattened().asArray(Float.self)
         #expect(
-            (abs(sum - expected).max() .< abs(expected).max() * 1e-4).item(Bool.self))
+            worstOfEachToken.allSatisfy { $0 < tolerance },
+            "largest difference of each token \(worstOfEachToken), tolerance \(tolerance)")
     }
 
     /// In training the block runs MLX operations, so a gradient passes through it: through the

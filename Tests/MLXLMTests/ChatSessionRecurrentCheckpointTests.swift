@@ -193,8 +193,9 @@ struct ChatSessionRecurrentCheckpointTests {
                     fullAttentionInterval: Self.hybridFullAttentionInterval
                 ).utf8))
         configuration.vocabularySize = TemplateToken.vocabularySize
-        MLXRandom.seed(Self.weightSeed)
-        let model = Qwen35TextModel(configuration)
+        let model = withRandomState(MLXRandom.RandomState(seed: Self.weightSeed)) {
+            Qwen35TextModel(configuration)
+        }
         eval(model)
         let tokenizer = CheckpointTemplateTokenizer(historyShape: historyShape)
         let modelConfiguration = ModelConfiguration(id: "checkpoint-test")
@@ -684,8 +685,9 @@ struct ChatSessionRecurrentCheckpointTests {
             slidingWindow: 8, slidingWindowPattern: 2,
             maxPositionEmbeddings: 1024
         )
-        MLXRandom.seed(Self.weightSeed)
-        let model = Gemma3TextModel(configuration)
+        let model = withRandomState(MLXRandom.RandomState(seed: Self.weightSeed)) {
+            Gemma3TextModel(configuration)
+        }
         eval(model)
         let tokenizer = CheckpointTemplateTokenizer(historyShape: .closesTheThinkBlock)
         let modelConfiguration = ModelConfiguration(id: "sliding-window-test")
