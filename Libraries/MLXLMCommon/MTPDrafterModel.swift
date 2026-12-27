@@ -202,6 +202,10 @@ public struct MTPDrafterState {
     /// without a chained step.
     public var seedTopProbability: MLXArray?
 
+    /// The logits ``seedToken`` was drawn from, shape `[B, vocabulary]`, or `nil` when they are not
+    /// known, as in a restored continuation. A round that draws its seed again draws from them.
+    package var seedLogits: MLXArray?
+
     /// Number of tentative cache entries appended by the current proposal.
     public var proposalAppended: Int
 
@@ -259,17 +263,19 @@ public struct MTPDrafterState {
         return isAligned
     }
 
-    /// The arrays of the seed proposal the state holds: ``seedToken``, ``seedHidden`` and
-    /// ``seedTopProbability``, those present.
+    /// The arrays of the seed proposal the state holds: ``seedToken``, ``seedHidden``,
+    /// ``seedTopProbability`` and ``seedLogits``, those present.
     package var seedArrays: [MLXArray] {
-        [seedToken, seedHidden, seedTopProbability].compactMap { $0 }
+        [seedToken, seedHidden, seedTopProbability, seedLogits].compactMap { $0 }
     }
 
-    /// Drops the seed proposal: ``seedToken``, ``seedHidden`` and ``seedTopProbability``.
+    /// Drops the seed proposal: ``seedToken``, ``seedHidden``, ``seedTopProbability`` and
+    /// ``seedLogits``.
     package mutating func dropSeed() {
         seedToken = nil
         seedHidden = nil
         seedTopProbability = nil
+        seedLogits = nil
     }
 
     /// Removes every entry and starts the empty cache at `position`.

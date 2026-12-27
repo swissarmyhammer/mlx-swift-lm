@@ -71,21 +71,18 @@ extension MTPDraftBlockOutput {
     /// The smallest round a chain of MTP proposals serves: one proposal and the bonus.
     package static let minimumChainedMTPBlockSize = 2
 
-    /// The proposal a shifted MTP predictor seeds from the hidden row of its last committed
-    /// entry, with the processed logits it was drawn from.
+    /// The proposal a shifted MTP predictor seeds from its last committed entry, with the
+    /// processed logits it was drawn from.
     ///
     /// - Parameters:
-    ///   - seedHidden: The predictor's hidden row of its last committed entry, shape `[B, 1, hidden]`.
-    ///   - head: The projection of the predictor's hidden rows to vocabulary logits.
+    ///   - seedLogits: The predictor's logits of its last committed entry, shape `[B, vocabulary]`.
     ///   - processor: The processor that shapes the logits, or `nil`.
     ///   - sampler: The sampler that draws the proposal.
     /// - Returns: The proposal, shape `[B, 1]`, and its processed logits, shape `[B, 1, vocabulary]`.
     package static func seededMTPDraft(
-        seedHidden: MLXArray, head: MTPVocabularyHead,
-        processor: (any LogitProcessor)?, sampler: any LogitSampler
+        seedLogits: MLXArray, processor: (any LogitProcessor)?, sampler: any LogitSampler
     ) -> MTPDraftBlockOutput {
-        var logits = head.lastLogits(seedHidden)
-        logits = processor?.process(logits: logits) ?? logits
+        let logits = processor?.process(logits: seedLogits) ?? seedLogits
         return MTPDraftBlockOutput(
             tokens: normalizedMTPColumn(sampler.sample(logits: logits)),
             processedLogits: logits.expandedDimensions(axis: 1))
@@ -360,7 +357,7 @@ package struct ShiftedMTPDrafter {
     }
 
     /// The drafts of one round with the processed logits each was drawn from: the seed drawn
-    /// again from its hidden row, then the drafts chained after it until the state's
+    /// again from its logits, then the drafts chained after it until the state's
     /// ``MTPDrafterState/minimumDraftProbability`` stops the chain, or a chain from `lastToken`
     /// when there is no seed.
     ///
@@ -385,8 +382,8 @@ package struct ShiftedMTPDrafter {
                 blockSize: blockSize, processor: processor, sampler: sampler, state: &state)
         }
         let first = MTPDraftBlockOutput.seededMTPDraft(
-            seedHidden: Self.hidden(of: seed), head: head, processor: processor,
-            sampler: sampler)
+            seedLogits: seed.logits ?? head.lastLogits(Self.hidden(of: seed)),
+            processor: processor, sampler: sampler)
         var processor = processor
         processor?.didSample(token: first.tokens[0..., 0])
         guard
@@ -469,9 +466,9 @@ package struct ShiftedMTPDrafter {
 extension MTPDrafterState {
 
     /// A seed proposal the last commit computed: its token, shape `[B, 1]`, the predictor's
-    /// hidden row it was drawn from, and the top-1 probability of its logits.
+    /// hidden row it was drawn from, the top-1 probability of its logits, and those logits.
     package typealias SeedProposal = (
-        token: MLXArray, hidden: MLXArray?, topProbability: MLXArray?
+        token: MLXArray, hidden: MLXArray?, topProbability: MLXArray?, logits: MLXArray?
     )
 
     /// Takes the seed proposal the last commit computed, or `nil` when there is none.
@@ -479,17 +476,20 @@ extension MTPDrafterState {
     /// The seed holds no tentative entry, so the state holds none after it is taken.
     ///
     /// - Returns: The seed token, shape `[B, 1]`, the predictor's hidden row it was drawn
-    ///   from, and its ``seedTopProbability``.
+    ///   from, its ``seedTopProbability``, and its ``seedLogits``.
     package mutating func takeSeed() -> SeedProposal? {
         guard let seedToken else { return nil }
-        let seed = (token: seedToken, hidden: seedHidden, topProbability: seedTopProbability)
+        let seed = (
+            token: seedToken, hidden: seedHidden, topProbability: seedTopProbability,
+            logits: seedLogits
+        )
         dropSeed()
         proposalAppended = 0
         return seed
     }
 
     /// Draws the seed proposal of the next round from the predictor's hidden row of the last
-    /// committed entry, and keeps the row and the top-1 probability of the seed's logits.
+    /// committed entry, and keeps the row, the seed's logits, and their top-1 probability.
     ///
     /// The probability stays lazy: only a chained round with a confidence floor reads it.
     ///
@@ -501,11 +501,12 @@ extension MTPDrafterState {
         hidden: MLXArray, head: MTPVocabularyHead, sampler: any LogitSampler
     ) {
         let seed = MTPDraftBlockOutput.seededMTPDraft(
-            seedHidden: hidden, head: head, processor: nil, sampler: sampler)
+            seedLogits: head.lastLogits(hidden), processor: nil, sampler: sampler)
+        let logits = seed.processedLogits[0..., 0, 0...]
         seedHidden = hidden
+        seedLogits = logits
         seedToken = seed.tokens
-        seedTopProbability = MTPDraftBlockOutput.lowestTopProbability(
-            of: seed.processedLogits[0..., 0, 0...])
+        seedTopProbability = MTPDraftBlockOutput.lowestTopProbability(of: logits)
     }
 
     /// Whether a chain may draft after a seed of `topProbability` under

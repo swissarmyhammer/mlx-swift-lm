@@ -133,6 +133,8 @@ public struct MTPDrafterContinuation: @unchecked Sendable {
         compactedState.cache = state.cache.map(Self.compactedCopy(of:))
         compactedState.seedToken = state.seedToken.map { contiguous($0) }
         compactedState.seedHidden = state.seedHidden.map { contiguous($0) }
+        // The predictor's head computes them again from the hidden row.
+        compactedState.seedLogits = nil
         let compacted = MTPDrafterContinuation(
             state: compactedState, targetBoundaryHidden: contiguous(targetBoundaryHidden),
             targetProcessedTokenCount: targetProcessedTokenCount, drafterID: drafterID)
