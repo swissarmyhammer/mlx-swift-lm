@@ -559,8 +559,7 @@ public final class DFlash2DraftModel: Module, ResumableMTPDrafterModel {
         let suffixLength = normalizedMTPTokenBatch(suffixTokens).dim(-1)
         guard isCompatible(with: target), suffixLength > 0,
             suffixTargetHidden.dim(1) >= suffixLength, targetBoundaryHidden.dim(1) == 1,
-            state.isAligned, state.proposalAppended == 0,
-            state.cache.allSatisfy({ $0.offset == state.nextPosition })
+            state.isAligned, state.proposalAppended == 0
         else { return false }
         appendContext(
             concatenated(
@@ -577,8 +576,7 @@ public final class DFlash2DraftModel: Module, ResumableMTPDrafterModel {
     ) -> Bool {
         let count = normalizedMTPTokenBatch(tokens).dim(-1)
         guard isCompatible(with: target), count > 0, targetHidden.dim(1) >= count,
-            state.isAligned, state.proposalAppended == 0,
-            state.cache.allSatisfy({ $0.offset == state.nextPosition })
+            state.isAligned, state.proposalAppended == 0
         else { return false }
         appendContext(targetHidden[0..., ..<count], state: &state)
         return true

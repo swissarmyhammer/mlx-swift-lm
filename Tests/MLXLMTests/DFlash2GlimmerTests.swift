@@ -191,6 +191,40 @@ struct DFlash2GlimmerTests {
         #expect(iterator.proposedCount > 0)
     }
 
+    /// A turn that reuses the prompt cache of an earlier turn, and has no drafter state for it,
+    /// starts the draft on the rows after the cached ones.
+    @Test(
+        "A warm turn without a drafter state drafts, and gives the tokens of plain decoding",
+        arguments: [1, 9, 23], [4, 512])
+    func aWarmTurnStartsTheDraftCold(suffixLength: Int, stepSize: Int) throws {
+        MLXRandom.seed(29)
+        let target = try MuseGlimmerForwardTests.model()
+        let drafter = try TinyDFlash2Draft.model(tinyDraftJSON)
+        eval(target)
+        let tokens = (0 ..< (12 + suffixLength)).map { Int32(($0 * 7 + 3) % 60) }
+        var parameters = GenerateParameters(maxTokens: 20, temperature: 0)
+        parameters.prefill.stepSize = stepSize
+        func warmCache() throws -> [KVCache] {
+            let cache = try target.newCache(parameters: parameters)
+            eval(target(MLXArray(Array(tokens[..<12]))[.newAxis], cache: cache))
+            return cache
+        }
+        let suffix = LMInput(tokens: MLXArray(Array(tokens[12...])))
+
+        let expected = Array(
+            try TokenIterator(
+                input: suffix, model: target, cache: warmCache(), parameters: parameters))
+        var iterator = try MTPSpeculativeTokenIterator(
+            input: suffix, mainModel: target, drafter: drafter, mainCache: warmCache(),
+            parameters: parameters, blockSize: 4)
+        var output: [Int] = []
+        while let token = iterator.next() { output.append(token) }
+
+        #expect(output == expected)
+        #expect(iterator.passthroughReason == nil)
+        #expect(iterator.proposedCount > 0)
+    }
+
     /// A prefill in chunks gives the draft the context of all the prompt rows together. The
     /// prefill feed of this fork holds back the row of the last position of each chunk, and the
     /// resume must give that row back. Without it, the draft has one context row less, and the
