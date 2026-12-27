@@ -574,16 +574,14 @@ public struct ArgMaxSampler: LogitSampler {
 /// Sampler that uses probability filters (`topP`, `topK`, `minP`) and `temperature`
 /// to sample the logits.
 ///
-/// Filters are applied in the same order as Python mlx-lm: top_p → min_p → top_k.
-/// Each filter operates on the full vocabulary in original token order, masking
-/// rejected tokens with `-inf`. This matches the composable filter chain in
-/// `mlx_lm.sample_utils.make_sampler`.
+/// The filters keep the tokens the filter chain of Python mlx-lm keeps
+/// (`mlx_lm.sample_utils.make_sampler`): each measures a token against the whole
+/// distribution at temperature 1, and the temperature scales what they leave.
 public struct TopPSampler: DistributionLogitSampler {
     let temperature: MLXArray
     let topP: MLXArray?
     let topK: Int?
     let minP: MLXArray?
-    let negInf: MLXArray
     let randomState: MLXRandom.RandomState
 
     /// Creates a top-p/top-k/min-p sampler; `seed` (when provided) makes sampling
@@ -600,7 +598,6 @@ public struct TopPSampler: DistributionLogitSampler {
         }
         self.topK = topK > 0 ? topK : nil
         self.minP = minP > 0 ? MLXArray(minP) : nil
-        self.negInf = MLXArray(-Float.infinity)
         self.randomState = makeRandomState(seed: seed)
     }
 
@@ -620,65 +617,72 @@ public struct TopPSampler: DistributionLogitSampler {
     }
 
     func sample(logProbabilities: MLXArray) -> MLXArray {
-        withRandomState(randomState) {
-            categorical(
-                scaledByTemperature(applyFilters(logProbabilities), temperature: temperature))
+        let candidates = candidates(of: logProbabilities)
+        let draw = withRandomState(randomState) {
+            categorical(scaledByTemperature(candidates.logProbabilities, temperature: temperature))
         }
+        guard let tokens = candidates.tokens else { return draw }
+        return takeAlong(tokens, draw.expandedDimensions(axis: -1), axis: -1).squeezed(axis: -1)
     }
 
     /// The normalized log-probabilities that ``sample(logits:)`` draws from, after the
     /// filters and the temperature. Speculative rejection sampling reads p and q here.
     public func logProbabilities(logits: MLXArray) -> MLXArray {
-        let logprobs = applyFilters(LogProbabilityDistribution(logits: logits).values)
-        return logSoftmax(scaledByTemperature(logprobs, temperature: temperature))
+        let logProbabilities = LogProbabilityDistribution(logits: logits).values
+        let candidates = candidates(of: logProbabilities)
+        let kept = logSoftmax(
+            scaledByTemperature(candidates.logProbabilities, temperature: temperature))
+        guard let tokens = candidates.tokens else { return kept }
+        return putAlong(
+            MLXArray.full(
+                logProbabilities.shape, values: MLXArray(-Float.infinity), dtype: kept.dtype),
+            tokens, values: kept, axis: -1)
     }
 
-    /// Applies the configured filters in Python mlx-lm order: top_p → min_p → top_k.
-    private func applyFilters(_ logProbabilities: MLXArray) -> MLXArray {
-        var logprobs = logProbabilities
+    /// The tokens a draw chooses from.
+    private struct Candidates {
+        /// The id of each candidate, or `nil` when the candidates are the vocabulary in its
+        /// own order.
+        var tokens: MLXArray?
+        /// The log-probability of each candidate, `-inf` for one a filter rejected.
+        var logProbabilities: MLXArray
+
+        /// Keeps the candidates at `positions`, in that order.
+        mutating func keep(_ positions: MLXArray) {
+            tokens = tokens.map { takeAlong($0, positions, axis: -1) } ?? positions
+            logProbabilities = takeAlong(logProbabilities, positions, axis: -1)
+        }
+
+        /// Rejects the candidates where `rejected` is true.
+        mutating func reject(where rejected: MLXArray) {
+            logProbabilities = MLX.where(rejected, -Float.infinity, logProbabilities)
+        }
+    }
+
+    /// The candidates the filters leave of a normalized distribution.
+    ///
+    /// Python mlx-lm filters in the order top_p, min_p, top_k, each over the whole vocabulary.
+    /// Every filter keeps the most likely tokens, and top-p and min-p measure a token against
+    /// the whole distribution, thus the three keep the same tokens in any order. Top-k goes
+    /// first: top-p then sorts `topK` tokens and not the vocabulary.
+    private func candidates(of logProbabilities: MLXArray) -> Candidates {
+        var candidates = Candidates(tokens: nil, logProbabilities: logProbabilities)
+        if let topK, topK < logProbabilities.dim(-1) {
+            candidates.keep(
+                argPartition(-logProbabilities, kth: topK - 1, axis: -1)[.ellipsis, ..<topK])
+        }
         if let topP {
-            logprobs = applyTopP(logprobs, topP: topP)
+            candidates.keep(argSort(-candidates.logProbabilities, axis: -1))
+            let probabilities = exp(candidates.logProbabilities)
+            let moreLikely = cumsum(probabilities, axis: -1) - probabilities
+            candidates.reject(where: moreLikely .>= topP)
         }
         if let minP {
-            logprobs = applyMinP(logprobs, minP: minP)
+            let threshold =
+                candidates.logProbabilities.max(axis: -1, keepDims: true) + log(minP)
+            candidates.reject(where: candidates.logProbabilities .< threshold)
         }
-        if let topK {
-            logprobs = applyTopK(logprobs, topK: topK)
-        }
-        return logprobs
-    }
-
-    /// Keep tokens whose cumulative probability exceeds `1 - topP` (nucleus sampling).
-    /// Matches `apply_top_p` from `mlx_lm/sample_utils.py`.
-    private func applyTopP(_ logprobs: MLXArray, topP: MLXArray) -> MLXArray {
-        let sortedIndices = argSort(logprobs, axis: -1)
-        let sortedLogprobs = takeAlong(logprobs, sortedIndices, axis: -1)
-        let sortedProbs = exp(sortedLogprobs)
-        let cumulativeProbs = cumsum(sortedProbs, axis: -1)
-
-        // Mask low-probability tail in sorted order, scatter back to original vocab order.
-        let filtered = MLX.where(cumulativeProbs .> (1 - topP), sortedLogprobs, negInf)
-        return putAlong(logprobs, sortedIndices, values: filtered, axis: -1)
-    }
-
-    /// Keep tokens with probability >= maxProb * minP.
-    /// Matches `apply_min_p` from `mlx_lm/sample_utils.py`.
-    private func applyMinP(_ logprobs: MLXArray, minP: MLXArray) -> MLXArray {
-        // threshold in log-space: log(maxProb * minP) = maxLogprob + log(minP)
-        let maxLogprob = logprobs.max(axis: -1, keepDims: true)
-        let threshold = maxLogprob + log(minP)
-        return MLX.where(logprobs .>= threshold, logprobs, negInf)
-    }
-
-    /// Keep only the top-k highest-probability tokens.
-    /// Mirrors `apply_top_k` from `mlx_lm/sample_utils.py`.
-    private func applyTopK(_ logprobs: MLXArray, topK: Int) -> MLXArray {
-        let vocabularySize = logprobs.dim(-1)
-        guard topK < vocabularySize else { return logprobs }
-        // O(V) partition on negated logprobs so top-k land at [0, topK).
-        // Indices at [topK, V) are the tokens to mask out.
-        let maskIndices = argPartition(-logprobs, kth: topK - 1, axis: -1)[0..., topK...]
-        return putAlong(logprobs, maskIndices, values: negInf, axis: -1)
+        return candidates
     }
 }
 

@@ -108,6 +108,65 @@ public class SampleTests: XCTestCase {
         XCTAssertEqual(frequency(counts, token: 3, draws: draws), 0.1, accuracy: 0.05)
     }
 
+    /// The log-probabilities Python mlx-lm draws from: top-p, then min-p, then top-k, each over
+    /// the whole vocabulary, and the temperature after them.
+    private func filteredAsMLXLM(
+        _ logits: [Float], temperature: Float, topP: Float, topK: Int, minP: Float
+    ) -> [Float] {
+        func logSoftmax(_ values: [Float]) -> [Float] {
+            let total = log(values.map { exp($0) }.reduce(0, +))
+            return values.map { $0 - total }
+        }
+        let likeliest = logits.indices.sorted { logits[$0] > logits[$1] }
+        var kept = logSoftmax(logits)
+        if topP < 1 {
+            var moreLikely: Float = 0
+            for token in likeliest {
+                let probability = exp(kept[token])
+                if moreLikely >= topP { kept[token] = -.infinity }
+                moreLikely += probability
+            }
+        }
+        if minP > 0 {
+            let threshold = kept[likeliest[0]] + log(minP)
+            kept = kept.map { $0 < threshold ? -.infinity : $0 }
+        }
+        if topK > 0 {
+            for token in likeliest.dropFirst(topK) { kept[token] = -.infinity }
+        }
+        return logSoftmax(kept.map { $0 / temperature })
+    }
+
+    func testFiltersKeepTheDistributionOfMLXLM() {
+        let temperature: Float = 0.7
+        let rows = 3
+        let vocabularySize = 64
+        let logits = MLXRandom.normal([rows, vocabularySize], key: MLXRandom.key(11)) * 2
+        for topP: Float in [1, 0.95, 0.5] {
+            for topK in [0, 1, 20, vocabularySize] {
+                for minP: Float in [0, 0.1] {
+                    let sampler = TopPSampler(
+                        temperature: temperature, topP: topP, topK: topK, minP: minP, seed: 1)
+                    let actual = sampler.logProbabilities(logits: logits)
+                    XCTAssertEqual(actual.shape, logits.shape)
+                    let drawn = (0 ..< 50).map { _ in
+                        sampler.sample(logits: logits).asArray(Int.self)
+                    }
+                    for row in 0 ..< rows {
+                        let expected = filteredAsMLXLM(
+                            logits[row].asArray(Float.self), temperature: temperature, topP: topP,
+                            topK: topK, minP: minP)
+                        let filters = "top-p \(topP) top-k \(topK) min-p \(minP) row \(row)"
+                        for (value, wanted) in zip(actual[row].asArray(Float.self), expected) {
+                            XCTAssertEqual(exp(value), exp(wanted), accuracy: 1e-4, filters)
+                        }
+                        XCTAssertTrue(drawn.allSatisfy { expected[$0[row]] > -.infinity }, filters)
+                    }
+                }
+            }
+        }
+    }
+
     func testGenerateParametersCreatesExpectedSampler() {
         XCTAssertTrue(GenerateParameters(temperature: 0.7, topK: 40).makeSampler() is TopPSampler)
         XCTAssertTrue(GenerateParameters(temperature: 0.7, minP: 0.1).makeSampler() is TopPSampler)

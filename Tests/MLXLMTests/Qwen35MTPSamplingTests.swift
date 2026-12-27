@@ -37,6 +37,11 @@ struct Qwen35MTPSamplingTests {
     /// The tokens a stream of the suite generates.
     private static let maxTokens = 16
 
+    /// The tokens of a stream that must accept a draft. The fixture spreads its probability over
+    /// its whole vocabulary, so a sample matches a draft about one time in twenty: this many
+    /// tokens hold hundreds of drafts, and no seed leaves them without a match.
+    private static let acceptingStreamTokens = 256
+
     /// The tokens each chat turn of the suite generates.
     private static let chatTurnTokens = 4
 
@@ -89,11 +94,13 @@ struct Qwen35MTPSamplingTests {
     func sampledTextStreamSpeculates(verification: MTPSampledVerification) throws {
         let fixture = try Qwen35MTPFixture()
         var iterator = try Self.makeIterator(
-            fixture, parameters: Self.sampledParameters(verification: verification))
+            fixture,
+            parameters: Self.sampledParameters(
+                verification: verification, maxTokens: Self.acceptingStreamTokens))
 
         let tokens = Self.drain(&iterator)
 
-        #expect(tokens.count == Self.maxTokens)
+        #expect(tokens.count == Self.acceptingStreamTokens)
         #expect(iterator.passthroughReason == nil)
         #expect(iterator.proposedCount > 0)
         #expect(iterator.acceptedCount > 0)

@@ -86,7 +86,7 @@ struct SamplingModeMapperTests {
     }
 
     @Test func largeTopKPassesThroughResolverDoesNotClamp() {
-        // The resolver does not clamp; MLX's `applyTopK` guards `k >= vocab` downstream.
+        // The resolver does not clamp; `TopPSampler` guards `k >= vocab` downstream.
         #expect(resolve(.topK(1_000_000), nil).topK == 1_000_000)
     }
 
