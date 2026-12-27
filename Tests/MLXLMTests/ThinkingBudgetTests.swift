@@ -466,10 +466,28 @@ final class ThinkingBudgetTests: XCTestCase {
 
         for _ in 0 ..< 20 {
             XCTAssertEqual(sample(&processor, modelToken: ascii("A")), ascii("A"))
-            XCTAssertEqual(
-                processor.deferredTokenCount, 1,
+            XCTAssertGreaterThan(
+                processor.deferredTokenCount, 0,
                 "the freshest sampled token must not be read back mid-generation")
         }
+    }
+
+    /// The text after the budget is used up can be long, for example a tool call. Only a new
+    /// span matters there, and the processor closes it without a read.
+    func testKeepsTokensInFlightAfterTheBudgetIsUsedUp() throws {
+        var processor = try makeProcessorOfAllSpans(budget: 1)
+        processor.prompt(tokens("assistant\n<think>"))
+        XCTAssertEqual(write("ABBBBBBBB", with: &processor), "A</think>")
+
+        for sampledCount in 1 ... 40 {
+            XCTAssertEqual(sample(&processor, modelToken: ascii("A")), ascii("A"))
+            XCTAssertEqual(
+                processor.deferredTokenCount,
+                min(sampledCount, ThinkingBudgetProcessor.maximumDeferredTokenCount))
+        }
+        XCTAssertEqual(write("<think>CCCCCCCC", with: &processor), "<think></think>")
+        XCTAssertEqual(write("text", with: &processor), "text")
+        XCTAssertFalse(processor.didStandDown)
     }
 
     func testStopsReadingTokensOnceTheReasoningSpanCloses() throws {
@@ -481,7 +499,12 @@ final class ThinkingBudgetTests: XCTestCase {
         }
 
         // The answer is usually far longer than the reasoning span, so a stall
-        // per token here would dominate. Nothing is retained and nothing is read.
+        // per token here would dominate. The processor learns of the end when it
+        // reads the last token of the span. Nothing is retained and nothing is read
+        // after that.
+        for _ in 0 ..< ThinkingBudgetProcessor.maximumDeferredTokenCount {
+            XCTAssertEqual(sample(&processor, modelToken: ascii("A")), ascii("A"))
+        }
         for _ in 0 ..< 20 {
             XCTAssertEqual(sample(&processor, modelToken: ascii("A")), ascii("A"))
             XCTAssertEqual(processor.deferredTokenCount, 0)
@@ -583,6 +606,36 @@ final class ThinkingBudgetTests: XCTestCase {
 
         XCTAssertEqual(Array(speculativeOutput.prefix(steps)), referenceOutput)
         XCTAssertFalse(canonical.didStandDown)
+    }
+
+    /// A verify window can hold a whole new span: its start delimiter, the forced end and the
+    /// text after them. None of these tokens is on the CPU when the processor shapes the next.
+    func testClosesANewSpanInsideOneVerifyWindow() throws {
+        let script = tokenizer.encode(
+            text: "text<think>CCCCCCCCtext<think>CCCCCCCCtext", addSpecialTokens: false)
+        for windowCount in [1, 4, 19, script.count] {
+            var canonical = try makeProcessorOfAllSpans(budget: 0)
+            canonical.prompt(tokens("assistant\n"))
+            var written: [Int] = []
+            while written.count < script.count {
+                var verify = canonical
+                let window = script[written.count...].prefix(windowCount).map { modelToken in
+                    let logits = verify.process(logits: oneHotLogits(for: modelToken))
+                    let token = ArgMaxSampler().sample(logits: logits)
+                    verify.didSample(token: token)
+                    return token
+                }
+                for token in window {
+                    canonical.didSample(token: token)
+                    written.append(token.item(Int.self))
+                }
+            }
+
+            XCTAssertEqual(
+                tokenizer.decode(tokenIds: written, skipSpecialTokens: false),
+                "text<think></think>text<think></think>text")
+            XCTAssertFalse(canonical.didStandDown)
+        }
     }
 
     /// Verification may run the processor several tokens ahead, then reject

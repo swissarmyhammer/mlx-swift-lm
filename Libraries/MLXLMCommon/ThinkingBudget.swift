@@ -171,13 +171,19 @@ public struct ThinkingBudgetConfiguration: Sendable, Equatable {
 /// calls `asyncEval`, so that the *previous* token is what gets read back on
 /// the CPU. Reading the newest token instead would block on the in-flight
 /// forward pass and collapse that one-step lookahead — the same hazard
-/// `TokenRing` avoids for the penalty processors. This processor therefore
-/// keeps the freshest sampled token in flight and only drains it when a budget
-/// decision is actually within reach. See ``didSample(token:)``.
+/// `TokenRing` avoids for the penalty processors. A speculative round has a whole
+/// block of tokens in flight. This processor therefore reads a token some steps
+/// after it was sampled, and reads the newest ones only when a budget decision
+/// inside a reasoning span is within reach. See ``didSample(token:)``.
 public struct ThinkingBudgetProcessor: LogitProcessor {
     /// Once the budget token has supplied the first byte, a valid UTF-8 scalar
     /// needs at most three more one-byte fallback tokens.
     static let maximumUnicodeCompletionTokenCount = 3
+
+    /// The most sampled tokens the processor holds back before it reads the
+    /// oldest one: more than one speculative round has in flight, thus the
+    /// tokens it reads are on the CPU already.
+    static let maximumDeferredTokenCount = 16
 
     private let plan: ThinkingBudgetPlan
 
@@ -190,10 +196,8 @@ public struct ThinkingBudgetProcessor: LogitProcessor {
     private var state: State = .observing
     private let diagnosticHandler: (@Sendable (ThinkingBudgetDiagnostic) -> Void)?
 
-    /// Sampled tokens whose IDs have not been read back from the GPU yet.
-    ///
-    /// Everything except the last element was async-evaluated during an earlier
-    /// step, so reading it costs nothing.
+    /// Sampled tokens whose IDs have not been read back from the GPU yet, the
+    /// oldest first.
     private var deferredTokens: [MLXArray] = []
 
     /// Whether the processor stood down because a sampled token did not match
@@ -269,6 +273,9 @@ public struct ThinkingBudgetProcessor: LogitProcessor {
             return constrain(logits, to: [plan.forcedTransitionTokenIDs[index]])
 
         case .observing:
+            guard boundaries.isInsideReasoning else {
+                return remainingTokenCount > 0 ? logits : closingNewSpan(logits)
+            }
             guard
                 let continuation = boundaries.requiredEndContinuation(
                     remainingReasoningTokens: remainingTokenCount)
@@ -284,19 +291,18 @@ public struct ThinkingBudgetProcessor: LogitProcessor {
     ///
     /// The newest `MLXArray` has not been evaluated yet: `item(_:)` on it blocks
     /// until the current forward pass finishes, which idles the GPU for every
-    /// subsequent graph build. Holding it back for one step makes boundary
-    /// detection lag by one token — unobservable while no decision can be taken
-    /// inside the lag window. Once the budget comes within
-    /// `ThinkingBudgetPlan.exactTrackingWindow` tokens the processor drains
-    /// completely, accepting one stall per token, and stays exact through the
-    /// forced transition. After the last reasoning span of the budget closes it
-    /// stops reading tokens altogether.
+    /// subsequent graph build. Holding tokens back makes boundary detection lag,
+    /// which nothing can observe while no decision depends on the tokens held
+    /// back (``deferrableTokenCount``). Close to the budget inside a reasoning
+    /// span the processor reads every token at once, accepting one stall per
+    /// token, and stays exact through the forced transition. After the last
+    /// reasoning span of the budget closes it stops reading tokens altogether.
     public mutating func didSample(token: MLXArray) {
         if case .finished = state { return }
 
         deferredTokens.append(token)
 
-        while deferredTokens.count > (needsExactTracking ? 0 : 1) {
+        while deferredTokens.count > deferrableTokenCount {
             consume(deferredTokens.removeFirst().item(Int.self))
             if case .finished = state {
                 // Nothing will ever be observed again, so release whatever is
@@ -329,13 +335,22 @@ public struct ThinkingBudgetProcessor: LogitProcessor {
         plan.configuration.coversLaterSpans ? .observing : .finished
     }
 
-    /// Whether the state machine must see every sampled token immediately.
+    /// The most sampled tokens the state machine can lag behind.
     ///
-    /// True whenever a transition is in progress, and once the remaining budget
-    /// is small enough that a decision could fall inside the deferred window.
-    private var needsExactTracking: Bool {
-        guard case .observing = state, !boundaries.awaitsPayload else { return true }
-        return remainingTokenCount <= deferredTokens.count + plan.exactTrackingWindow
+    /// Zero whenever a transition is in progress. Inside a reasoning span no
+    /// decision may fall among the deferred tokens. Outside of one, a decision
+    /// needs a new span first: with some budget left, the token that opens it and
+    /// then the rest of the budget. With no budget left the new span closes at
+    /// once, and ``closingNewSpan(_:)`` takes that decision on the GPU.
+    private var deferrableTokenCount: Int {
+        guard case .observing = state, !boundaries.awaitsPayload else { return 0 }
+        let limit =
+            if boundaries.isInsideReasoning {
+                max(0, remainingTokenCount - plan.exactTrackingWindow - 1)
+            } else {
+                remainingTokenCount > 0 ? remainingTokenCount : Self.maximumDeferredTokenCount
+            }
+        return min(limit, Self.maximumDeferredTokenCount)
     }
 
     /// Whether the boundary detokenizer is being fed.
@@ -384,18 +399,18 @@ public struct ThinkingBudgetProcessor: LogitProcessor {
 
             let wasInsideReasoning = boundaries.isInsideReasoning
             let observation = boundaries.observe(tokenID)
+            guard !observation.startedReasoning else {
+                openTextBoundaries()
+                if remainingTokenCount <= 0 { state = .forcing(index: 0) }
+                return
+            }
+
+            guard wasInsideReasoning else { return }
             let completesText = trackTextBoundary(tokenID)
             reasoningTokenCount += observation.committedReasoningTokenCount
 
             guard !observation.endedReasoning else {
                 state = stateAfterSpan
-                return
-            }
-
-            guard wasInsideReasoning else {
-                if observation.startedReasoning && remainingTokenCount <= 0 {
-                    state = .forcing(index: 0)
-                }
                 return
             }
 
@@ -449,10 +464,55 @@ public struct ThinkingBudgetProcessor: LogitProcessor {
         diagnosticHandler?(diagnostic)
     }
 
+    /// Starts the text of a new reasoning span with its start delimiter.
+    ///
+    /// The text between two spans can be a long answer, and no budget decision
+    /// reads it.
+    private mutating func openTextBoundaries() {
+        detokenizer = NaiveStreamingDetokenizer(tokenizer: plan.tokenizer)
+        for tokenID in plan.startTokenIDs {
+            _ = trackTextBoundary(tokenID)
+        }
+    }
+
     private mutating func trackTextBoundary(_ tokenID: Int) -> Bool {
         guard tracksTextBoundaries else { return false }
         detokenizer.append(token: tokenID)
         return detokenizer.next() != nil
+    }
+
+    /// The logits of the next token outside of reasoning with no budget left:
+    /// those of the model, or the next token of the forced transition when a
+    /// deferred token opened a new span.
+    ///
+    /// The choice stays on the GPU, thus no token is read for it. The tokens
+    /// after the one that opened the span are the start of the transition, as
+    /// this method forced them too.
+    private func closingNewSpan(_ logits: MLXArray) -> MLXArray {
+        var closes: MLXArray?
+        var forcedToken = MLXArray(Int32(0))
+        for (forcedCount, tokenID) in plan.forcedTransitionTokenIDs.prefix(deferredTokens.count)
+            .enumerated()
+        where tokenID < logits.dim(-1) {
+            guard let opens = opensSpan(at: deferredTokens.count - 1 - forcedCount) else {
+                continue
+            }
+            forcedToken = MLX.where(opens, Int32(tokenID), forcedToken)
+            closes = closes.map { $0 .|| opens } ?? opens
+        }
+        guard let closes else { return logits }
+        return MLX.where(closes, constrain(logits, to: forcedToken.reshaped(1)), logits)
+    }
+
+    /// Whether the deferred token at `index` completes the start delimiter, as a
+    /// scalar on the GPU, or `nil` when the tokens read before it rule that out.
+    private func opensSpan(at index: Int) -> MLXArray? {
+        let start = plan.startTokenIDs
+        let readCount = max(0, start.count - 1 - index)
+        guard boundaries.endsOutsideReasoning(with: start.prefix(readCount)) else { return nil }
+        let tokens = deferredTokens[...index].suffix(start.count).map { $0.reshaped(-1) }
+        let expected = MLXArray(start.dropFirst(readCount).map(Int32.init))
+        return (concatenated(tokens) .== expected).all()
     }
 
     private func constrain(
@@ -475,12 +535,17 @@ public struct ThinkingBudgetProcessor: LogitProcessor {
         // Scatter rather than compare against a full vocabulary range: this is
         // O(vocabulary) once plus O(constraint), and matches how the penalty
         // processors address logits (`takeAlong` / `putAlong`).
-        var indices = MLXArray(tokenIDs.map(Int32.init))
-        if logits.ndim > 1 {
-            indices = indices.reshaped(
-                Array(repeating: 1, count: logits.ndim - 1) + [tokenIDs.count])
-        }
+        return constrain(
+            logits, to: MLXArray(tokenIDs.map(Int32.init)),
+            preservingAllowedLogits: preservingAllowedLogits)
+    }
 
+    /// The logits that allow only the tokens of `tokenIDs`, a one-dimensional array of tokens
+    /// of the vocabulary.
+    private func constrain(
+        _ logits: MLXArray, to tokenIDs: MLXArray, preservingAllowedLogits: Bool = false
+    ) -> MLXArray {
+        let indices = tokenIDs.reshaped(Array(repeating: 1, count: logits.ndim - 1) + [-1])
         let masked = MLXArray.full(
             logits.shape, values: MLXArray.maskFill(for: logits.dtype), dtype: logits.dtype)
 
@@ -675,6 +740,12 @@ private struct ReasoningBoundaryTracker: Sendable {
 
     var hasPendingEndPrefix: Bool {
         isInsideReasoning && (!pending.isEmpty || awaitsPayload)
+    }
+
+    /// Whether the last tokens are `prefix`, a proper prefix of the start sequence that can
+    /// still open a span.
+    func endsOutsideReasoning(with prefix: ArraySlice<Int>) -> Bool {
+        !isInsideReasoning && pending.suffix(prefix.count) == prefix
     }
 
     mutating func reset(with tokens: [Int]) {
