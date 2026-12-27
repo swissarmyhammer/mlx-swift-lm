@@ -8,19 +8,17 @@ import XCTest
 @testable import MLXLLM
 @testable import MLXLMCommon
 
-/// A plain cache that also keeps state no token reads, as the compressor rows of the DeepSeek-V4
-/// cache or the block storage of the qwen4_exp indexer: each update chains a lazy sum of its keys
-/// onto that state, so each step's keys stay alive until something evaluates the state.
+/// A plain cache that also keeps state no token reads.
 private final class UnreadStateCache: KVCacheSimple {
-    private var unread = MLXArray(Float(0))
+    private let unread = UnreadCacheState()
 
     override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
-        unread = unread + keys.sum()
+        unread.add(keys)
         return super.update(keys: keys, values: values)
     }
 
     override var evaluationState: [MLXArray] {
-        super.evaluationState + [unread]
+        super.evaluationState + [unread.array]
     }
 }
 

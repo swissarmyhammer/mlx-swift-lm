@@ -425,7 +425,12 @@ extension LMOutput.State {
     /// shapes and element types, thus it evaluates nothing and it does not
     /// throw.
     public var residentByteCount: Int {
-        contents.values.compactMap { $0 as? MLXArray }.totalByteCount
+        arrays.totalByteCount
+    }
+
+    /// The array values of this state. A value that is not an `MLXArray` is left out.
+    package var arrays: [MLXArray] {
+        contents.values.compactMap { $0 as? MLXArray }
     }
 }
 

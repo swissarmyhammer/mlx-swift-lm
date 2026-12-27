@@ -139,6 +139,12 @@ final class ExecutorPromptCacheEntry: @unchecked Sendable {
     /// store controls them too.
     let byteCount: Int
 
+    /// The arrays this entry holds in the memory of this process: those ``byteCount`` counts.
+    var heldArrays: [MLXArray] {
+        caches.flatMap { $0.innerState() } + (state?.arrays ?? [])
+            + checkpoints.flatMap(\.heldArrays) + (drafterState?.heldArrays ?? [])
+    }
+
     /// Whether a cache of this entry is a ``RemoteKVCache``.
     ///
     /// A prompt cache file cannot hold such a cache, thus a spill of the entry

@@ -103,9 +103,10 @@ public protocol KVCache: Evaluatable, Updatable {
     /// The default implementation is the sum of `nbytes` over `innerState()`.
     var residentByteCount: Int { get }
 
-    /// The arrays the generation loop evaluates with each token.
+    /// The arrays a decode loop evaluates with each token, through
+    /// ``decodeStepState(of:with:)``.
     ///
-    /// ``TokenIterator`` evaluates these arrays at the end of prefill and
+    /// Every loop evaluates these arrays at the end of prefill and
     /// after each decode step. The list must hold every lazy array the cache
     /// keeps for a later call, or an array that a later call reads. Decode
     /// runs on another thread than prefill, and MLX cannot evaluate there a
@@ -172,6 +173,28 @@ public protocol KVCache: Evaluatable, Updatable {
 
     /// Clear transient cache metadata after generation.
     func finalize()
+}
+
+/// What a step of a decode evaluates: `outputs`, such as the next token or the logits that pick
+/// it, and the state that `caches` keep.
+///
+/// Every decode loop evaluates this, for text and under a grammar, plain and speculative, here and
+/// on the worker of a cluster. The outputs alone are not enough. A cache can keep state that no
+/// output reads, such as the block index of Qwen4 while the prompt is short, and each forward adds
+/// to it. Left lazy, that state is a graph that holds the arrays of every step, until Metal has no
+/// more buffers for the process.
+///
+/// ``KVCache/evaluationState`` gives arrays that the cache already holds, thus this adds no
+/// operation to the step.
+///
+/// - Parameters:
+///   - caches: The caches that the step wrote: those of the target, then those of a drafter.
+///   - outputs: What the step gives to the next one or to the caller.
+/// - Returns: The arrays to evaluate.
+package func decodeStepState(
+    of caches: [KVCache], with outputs: [MLXArray] = []
+) -> [MLXArray] {
+    outputs + caches.flatMap(\.evaluationState)
 }
 
 extension KVCache {

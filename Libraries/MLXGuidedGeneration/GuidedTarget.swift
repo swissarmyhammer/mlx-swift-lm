@@ -116,10 +116,21 @@ struct GuidedTarget {
         try checkFailure()
         try cacheStorage.plan.applyAndValidate(to: cacheStorage)
         state = drafterFeed == nil ? output.state : output.state?.withoutMTPExchange
+        evaluateStep(with: [output.logits])
         return GuidedPrefill(
             logits: output.logits, segmentTokens: segment,
             segmentHidden: output.state?[mtpLastHiddenStatesKey],
             positionDeltas: output.state?[mtpPositionDeltasKey])
+    }
+
+    /// Schedules the ``MLXLMCommon/decodeStepState(of:with:)`` of the target: after the prefill,
+    /// after each plain feed, and after each speculative round.
+    ///
+    /// - Parameters:
+    ///   - outputs: What the next decision reads, or nothing when it is already evaluated.
+    ///   - drafterCache: The cache of the drafter, when the step wrote one.
+    func evaluateStep(with outputs: [MLXArray] = [], drafterCache: [KVCache] = []) {
+        asyncEval(decodeStepState(of: cache + drafterCache, with: outputs))
     }
 
     /// Feeds `tokens` one forward at a time, as plain guided decoding feeds them.

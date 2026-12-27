@@ -62,6 +62,15 @@ package struct PromptCacheCheckpoint {
             }
         }
 
+        /// The arrays this layer holds in the memory of this process.
+        var arrays: [MLXArray] {
+            switch self {
+            case .trim: []
+            case .copy(let copy): copy.innerState()
+            case .tile(let checkpoint): checkpoint.innerState()
+            }
+        }
+
         /// The sum of ``bytes(onWorker:)`` over `copies`.
         ///
         /// - Parameters:
@@ -87,6 +96,12 @@ package struct PromptCacheCheckpoint {
     /// The bytes the copies, `state` and the drafter continuation hold in the
     /// memory of this process.
     package let byteCount: Int
+
+    /// The arrays the copies, `state` and the drafter continuation hold in the memory of this
+    /// process.
+    package var heldArrays: [MLXArray] {
+        copies.flatMap(\.arrays) + (state?.arrays ?? []) + (drafterContinuation?.heldArrays ?? [])
+    }
 
     /// The bytes the copies of remote caches hold on their worker. A copy of a remote cache
     /// is a cache of its own there, beside the live cache it was taken from.
@@ -334,7 +349,7 @@ package struct PromptCacheCheckpoint {
                 LMInput.Text(tokens: chunk), cache: caches, state: chunkState)
             chunkState?.feedMTPPrefillChunk(tokens: chunk, output: output)
             state = drafterFeed == nil ? output.state : output.state?.withoutMTPExchange
-            asyncEval(caches.flatMap(\.state))
+            asyncEval(decodeStepState(of: caches))
         }
         let chunked = try prefill.forEachChunk(
             total: tokens.count, reserving: 0, defaultStepSize: model.defaultPrefillStepSize,
@@ -342,7 +357,7 @@ package struct PromptCacheCheckpoint {
         if chunked < tokens.count {
             forward(chunked ..< tokens.count)
         }
-        eval(caches.flatMap(\.state))
+        eval(decodeStepState(of: caches))
         return state
     }
 

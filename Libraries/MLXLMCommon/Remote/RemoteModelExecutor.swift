@@ -293,7 +293,7 @@ public final class RemoteModelExecutor {
         } catch let error as KVCacheConfigurationError {
             throw RemoteModelExecutorError.cacheConfiguration(error.localizedDescription)
         }
-        eval(layers.flatMap(\.evaluationState))
+        eval(decodeStepState(of: layers))
         handles[id]?.layers = layers
         handles[id]?.awaitsQuantization = !isTerminal
         return .cache(try status(of: id))
@@ -420,8 +420,9 @@ public final class RemoteModelExecutor {
         handles[id]?.state = output.state?.withoutMTPExchange
         let handle = try handle(of: id)
         eval(
-            [output.logits] + arrays + handle.layers.flatMap(\.evaluationState)
-                + (handle.drafter?.heldArrays ?? []))
+            decodeStepState(
+                of: handle.layers,
+                with: [output.logits] + arrays + (handle.drafter?.heldArrays ?? [])))
         return status(of: handle)
     }
 

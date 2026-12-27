@@ -604,19 +604,12 @@ public struct TokenIterator: TokenIteratorProcessing {
     /// Schedules a token and the cache state: the first token at the end of
     /// prefill, and each next token in ``next()``.
     ///
-    /// The cache state goes with the token. Some caches hold
-    /// state that the token does not read (the DeepSeek-V4 compressor rows, for
-    /// example). That state must not stay lazy: decode runs on the
-    /// `GenerationWorker` thread, and MLX cannot evaluate a graph that names the
-    /// stream of the prefill thread. ``KVCache/evaluationState`` holds every
-    /// lazy array a cache keeps.
+    /// The cache state must not stay lazy after the prefill: decode runs on the `GenerationWorker`
+    /// thread, and MLX cannot evaluate a graph that names the stream of the prefill thread.
     private func evaluateTokenAndLogProbabilities(_ token: MLXArray) {
-        let cacheState = cache.flatMap { $0.evaluationState }
-        if let deferredLogProbabilities {
-            asyncEval([token] + cacheState + deferredLogProbabilities.arrays)
-        } else {
-            asyncEval([token] + cacheState)
-        }
+        asyncEval(
+            decodeStepState(
+                of: cache, with: [token] + (deferredLogProbabilities?.arrays ?? [])))
     }
 
     /// Evaluate the next token and return it, updating cache state
@@ -655,12 +648,6 @@ public struct TokenIterator: TokenIteratorProcessing {
             // compute the next state and async eval the next token
             let token = step(previous: previousInput)
             pendingInput = .init(tokens: token)
-            // Evaluate the cache state together with the token: caches update
-            // through functional ops (concatenation, slice assignment), and an
-            // unevaluated chain of those updates keeps every prior step's
-            // intermediates alive. Python mlx-lm settles cache state the same
-            // way in its generation loop. `evaluationState` gives the arrays a
-            // cache already holds, thus this adds no operation to the step.
             evaluateTokenAndLogProbabilities(token)
 
             bufferPoolClearing.clearPoolIfDue(tokenCount: tokenCount)
@@ -679,7 +666,7 @@ extension TokenIterator: LastTokenWithholdingIterator {
         guard withholdsLastToken, tokenCount > 0 else { return }
         cacheStorage.rewindStep()
         // The step back leaves the caches lazy, and the next generation runs on another thread.
-        eval(cache.flatMap(\.evaluationState))
+        eval(decodeStepState(of: cache))
     }
 }
 
@@ -935,17 +922,10 @@ public struct SpeculativeTokenIterator: TokenIteratorProcessing {
         evaluateCacheState()
     }
 
-    /// Schedules the ``KVCache/evaluationState`` of the main and the draft cache.
-    ///
-    /// A cache can keep lazy state that no token reads (the DeepSeek-V4 compressor rows, for
-    /// example). Left lazy, its graph grows with each forward pass until MLX runs out of Metal
-    /// buffers, so the prefill, each round, and the end of the stream evaluate it, as
-    /// ``TokenIterator`` does each step.
+    /// Schedules the ``decodeStepState(of:with:)`` of the main and the draft cache: after the
+    /// prefill, after each round, and at the end of the stream.
     fileprivate func evaluateCacheState() {
-        let state = mainCache.flatMap(\.evaluationState) + draftCache.flatMap(\.evaluationState)
-        if !state.isEmpty {
-            asyncEval(state)
-        }
+        asyncEval(decodeStepState(of: mainCache + draftCache))
     }
 
     /// Runs the `prepare` of `model` on the prompt, and records in `storage`

@@ -350,6 +350,9 @@ final class ExecutorPromptCacheSlot: @unchecked Sendable {
                 generatedTokens: generatedTokens, state: state, drafterState: drafterState)
             ?? .refused(.noPlan)
         carried = outcome.entry.map { .memory($0) } ?? .none
+        // The session keeps the arrays until its next turn. A lazy one would keep the arrays of
+        // every step it was made from.
+        eval(outcome.entry?.heldArrays ?? [])
         report(ExecutorPromptCacheReport.commitLine(key: key, outcome: outcome))
     }
 }

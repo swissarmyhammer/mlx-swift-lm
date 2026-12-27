@@ -849,19 +849,11 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProcessing {
         evaluateCacheState()
     }
 
-    /// Schedules the ``KVCache/evaluationState`` of the main cache and of the drafter's own cache.
-    ///
-    /// A cache can keep lazy state that no token reads (the block storage of the qwen4_exp
-    /// indexer, for example). Left lazy, its graph grows with each forward pass until MLX runs out
-    /// of Metal buffers, so the prefill, each round, and each plain step evaluate it, as
-    /// ``TokenIterator`` does each step.
+    /// Schedules the ``decodeStepState(of:with:)`` of the main cache and of the drafter's own
+    /// cache: after the prefill, after each round, after each plain step, and at the end of the
+    /// stream.
     fileprivate func evaluateCacheState() {
-        let state =
-            mainCache.flatMap(\.evaluationState)
-            + (drafterState?.cache.flatMap(\.evaluationState) ?? [])
-        if !state.isEmpty {
-            asyncEval(state)
-        }
+        asyncEval(decodeStepState(of: mainCache + (drafterState?.cache ?? [])))
     }
 
     /// Places the snapshot of the prompt's last forward against the entries it describes, and

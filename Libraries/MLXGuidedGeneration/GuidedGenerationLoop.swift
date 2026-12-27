@@ -320,7 +320,7 @@ public enum GuidedGenerationLoop {
             let logits = try target.feedOneAtATime(feed)
             // Kick off GPU computation, and compute the next mask and its array on the CPU
             // while the GPU runs the forward pass.
-            asyncEval(logits)
+            target.evaluateStep(with: [logits])
             try decoder.advance()
             eval(logits)
             guard decoder.hasBudget, let next = try decoder.decide(from: logits) else { return }

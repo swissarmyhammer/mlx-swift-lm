@@ -220,6 +220,7 @@ struct GuidedFixtureRun {
     ///   - image: The image the prompt marks, or `nil`.
     ///   - tokenizer: The tokenizer of the model.
     ///   - eosTokenIds: The stop tokens the model configuration states.
+    ///   - carried: The caches the generation writes into, or `nil` for new ones.
     /// - Returns: What the generation wrote.
     /// - Throws: An error of the generation other than running out of budget.
     static func generate(
@@ -231,7 +232,7 @@ struct GuidedFixtureRun {
         prefill: PrefillParameters = .init(),
         image: LMInput.ProcessedImage? = nil,
         tokenizer: ToolCallAlphabetTokenizer = ToolCallAlphabetTokenizer(),
-        eosTokenIds: Set<Int> = []
+        eosTokenIds: Set<Int> = [], carried: GuidedCarriedCache? = nil
     ) throws -> GuidedFixtureRun {
         var context = fixture.makeModelContext(eosTokenIds: eosTokenIds)
         context.tokenizer = tokenizer
@@ -263,6 +264,7 @@ struct GuidedFixtureRun {
                     whitespaceTokenIDs: grammar.whitespaceTokenIDs,
                     stringTokens: grammar.stringTokens, prefill: prefill,
                     speculation: speculation, bufferPoolClearing: bufferPoolClearing,
+                    carried: carried,
                     handOff: GuidedCacheHandOff(generationDidEnd: { generated = $0 })
                 ) { delta in
                     text += delta

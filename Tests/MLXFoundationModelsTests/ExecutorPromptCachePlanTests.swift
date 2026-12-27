@@ -6,6 +6,7 @@ import Foundation
 import FoundationModels
 import MLX
 import MLXLMCommon
+import MLXLMTestSupport
 import Testing
 
 @testable import MLXFoundationModels
@@ -354,6 +355,25 @@ struct ExecutorPromptCachePlanTests: PromptCacheKeyFixtures, PromptCachePlanFixt
                 parameters: GenerateParameters(), decodeTokens: decodeAsNumbers))
         feed(planned.caches, tokenCount: planned.input.text.tokens.size + generated.count)
         slot.commit(planned, generatedTokens: generated)
+    }
+
+    @Test("a commit evaluates every array the session keeps")
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    func aCommitEvaluatesEveryArrayTheSessionKeeps() throws {
+        let cache = UnreadStateCache()
+        let promptTokens = [1, 2, 3]
+        feed([cache], tokenCount: promptTokens.count)
+        var state = LMOutput.State()
+        state[LMOutput.Key<MLXArray>("rows")] = MLXArray.ones([4]) + 1
+        let slot = ExecutorPromptCacheSlot(nil)
+
+        slot.commit(
+            plan(caches: [cache], promptTokens: promptTokens), generatedTokens: [], state: state)
+
+        let entry = try #require(slot.entry)
+        #expect(entry.heldArrays.count == 4)
+        Stream.gpu.synchronize()
+        #expect(entry.heldArrays.allSatisfy { $0.isAvailable })
     }
 
     @Test("a pass that continues a turn commits the render of the turn beside its own tokens")

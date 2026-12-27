@@ -300,6 +300,7 @@ struct GuidedSpeculation {
                 : try feedForcedTokens(
                     feed, chunkLength: Self.forcedChunkLength(drafts: drafts, target: target),
                     decoder: &decoder, target: &target)
+            target.evaluateStep(drafterCache: drafterState.cache)
             guard let next else { return }
             feed = next
         }
