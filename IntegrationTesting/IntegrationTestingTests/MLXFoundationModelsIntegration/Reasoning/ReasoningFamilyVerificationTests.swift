@@ -98,7 +98,7 @@ extension ModelLoadingSuite.ReasoningFamilyVerificationTests {
     @Test(.disabled("FIXME")) func qwen3FactoryConfigMatchesDeclaredReasoning() async throws {
         guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
         let container = try await loadTestModelContainer(id: Self.qwen3)
-        await container.perform { context in
+        try await container.perform { context in
             #expect(context.configuration.reasoningConfig == .thinkTagsWithEnableThinking)
             #expect(context.configuration.reasoningConfig?.startDelimiter == "<think>")
             #expect(
@@ -116,7 +116,7 @@ extension ModelLoadingSuite.ReasoningFamilyVerificationTests {
     @Test func r1DistillFactoryConfigReasoningIsAlwaysOn() async throws {
         guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
         let container = try await loadTestModelContainer(id: Self.r1Distill)
-        await container.perform { context in
+        try await container.perform { context in
             #expect(context.configuration.reasoningConfig?.promptStrategy == .alwaysOn)
             #expect(context.configuration.reasoningConfig?.startDelimiter == "<think>")
         }

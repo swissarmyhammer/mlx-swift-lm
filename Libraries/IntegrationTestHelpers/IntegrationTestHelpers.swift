@@ -70,8 +70,8 @@ public func renderPromptTokens(
 ///   - container: the loaded model container.
 ///   - tokens: the token identifiers to decode.
 /// - Returns: the decoded text.
-public func decodeTokens(_ container: LLModelContainer, tokens: [Int]) async -> String {
-    await container.perform { context in
+public func decodeTokens(_ container: LLModelContainer, tokens: [Int]) async throws -> String {
+    try await container.perform { context in
         context.tokenizer.decode(tokenIds: tokens)
     }
 }
@@ -705,7 +705,7 @@ public enum EmbedderTests {
             "In the United States, PepsiCo Inc. is a leading soft drink company.",
         ]
 
-        let resultEmbeddings = await modelContainer.perform { context in
+        let resultEmbeddings = try await modelContainer.perform { context in
             let tokenizer = context.tokenizer
             let encoded = inputs.map {
                 tokenizer.encode(text: $0, addSpecialTokens: true)
@@ -774,7 +774,7 @@ public enum EmbedderTests {
             "search_document: Polar Bears",
         ]
 
-        let resultEmbeddings = await container.perform { context in
+        let resultEmbeddings = try await container.perform { context in
             let tokenizer = context.tokenizer
 
             let inputs = searchInputs.map {
@@ -1197,7 +1197,7 @@ public enum DecisionIntegrationTests {
         let container = try await loadModelContainer(
             from: downloader, using: tokenizerLoader, configuration: d1Configuration,
             progress: .download(logProgress(d1Configuration.name)))
-        let isLFM2VL = await container.perform { $0.model is LFM2VL }
+        let isLFM2VL = try await container.perform { $0.model is LFM2VL }
         try check(isLFM2VL, "d1-3B must load as an LFM2-VL model")
 
         let session = ChatSession(

@@ -46,7 +46,10 @@ public final class DecisionContainer: Sendable {
         try validateDecisionRequest(request, options: options, capabilities: capabilities)
         let questions = request.questions
         try Task.checkCancellation()
-        let output = try await predictOperation(request, options)
+        let input = SendableBox(request)
+        let output = try await MLXFailureScope.run {
+            try await predictOperation(input.consume(), options)
+        }
         let answers = try decisionAnswers(questions: questions, probabilities: output.probabilities)
         return DecisionResponse(modelID: modelID, answers: answers, inputTokens: output.inputTokens)
     }

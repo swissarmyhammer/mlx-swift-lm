@@ -1148,6 +1148,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProcessing {
         // reconciled the snapshot. `dim()` is shape metadata (no eval, no GPU sync).
         assert(
             {
+                guard MLXFailureScope.failure == nil else { return true }
                 guard let sources = state[mtpSharedKVSourceIndicesKey] else { return false }
                 return sharedKV.allSatisfy { key, entry in
                     guard let leaf = sources[key] else { return false }
@@ -1167,6 +1168,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProcessing {
             bonusToken: bonusToken, bonusSlotHidden: bonusSlotHidden, sharedKV: sharedKV,
             positionDeltas: state[mtpPositionDeltasKey], queryOffset: queryOffset,
             maximumDrafts: maximumDrafts)
+        // Drafts of a failed operation are no input of the target. An empty round ends the stream.
+        guard MLXFailureScope.failure == nil else { return }
         // A drafter's confidence floor can stop a chain before `maximumDrafts`.
         let draftCount = draftTokens.dim(-1)
         // draftTokens shape [B, draftCount] -> flatten to [draftCount].
@@ -1254,7 +1257,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProcessing {
             } else {
                 let rewound = rewindSpeculativePromptCache(
                     mainCache, numTokens: rejected)
-                precondition(
+                preconditionOnResults(
                     rewound == rejected,
                     "Target advertised an in-place speculative rewind of \(maximumDrafts) drafts, but rewound \(rewound) of \(rejected) positions"
                 )
@@ -1481,7 +1484,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProcessing {
     ) -> (accepted: Int, emitted: [MLXArray]) {
         // As in the greedy walk, the processor advances over emitted tokens
         // only: accepted candidates here, then the correction or bonus.
-        let draftTokenList = draftTokens.asArray(Int.self)
+        let draftTokenList = draftTokens.asArray(Int.self, count: draftCount)
         var emitted: [MLXArray] = []
         emitted.reserveCapacity(draftCount + 1)
 

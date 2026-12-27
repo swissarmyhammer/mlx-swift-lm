@@ -243,7 +243,7 @@ final class DeepSeekV4Compressor: Module {
         _ rows: ProjectedRows, rope: DeepSeekV4RoPE, offset: Int, dtype: DType
     ) -> MLXArray {
         let rowCount = rows.values.dim(Self.tokenAxis)
-        precondition(
+        preconditionOnResults(
             rowCount.isMultiple(of: chunkWidth),
             "the pooling reads whole chunks, and \(rowCount) rows are not a multiple of "
                 + "\(chunkWidth)")

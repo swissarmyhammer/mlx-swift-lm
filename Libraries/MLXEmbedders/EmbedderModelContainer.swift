@@ -9,7 +9,7 @@ import MLXLMCommon
 /// the model and/or tokenizer (any values from the ``EmbedderModelContext``):
 ///
 /// ```swift
-/// let resultEmbeddings = await modelContainer.perform { context in
+/// let resultEmbeddings = try await modelContainer.perform { context in
 ///     let tokenizer = context.tokenizer
 ///     let encoded = inputs.map {
 ///         tokenizer.encode(text: $0, addSpecialTokens: true)
@@ -26,6 +26,11 @@ import MLXLMCommon
 ///     return result.map { $0.asArray(Float.self) }
 /// }
 /// ```
+///
+/// `perform` and every other call that throws also throw the error of an MLX operation that fails in
+/// them, such as one on arrays whose shapes do not fit. `update(_:)` and `evict(_:)` cannot throw:
+/// an MLX error there ends the process, and so does one in a model that is called outside the
+/// container. Give such a call the scope of `withError(_:)` of MLX.
 public final class EmbedderModelContainer: ModelMemoryReporting {
     private let context: SerialAccessContainer<EmbedderModelContext>
 
@@ -60,18 +65,20 @@ public final class EmbedderModelContainer: ModelMemoryReporting {
     ///   isolation boundaries, allowing non-Sendable types to be safely returned.
     public func perform<R: Sendable>(
         _ action: @Sendable (EmbedderModelContext) async throws -> sending R
-    ) async rethrows -> sending R {
-        try await context.read {
-            try await action($0)
+    ) async throws -> sending R {
+        try await context.read { context in
+            try await MLXFailureScope.run { try await action(context) }
         }
     }
 
     @available(*, deprecated, message: "use perform(_: (EmbedderModelContext) -> R) instead")
     public func perform<R: Sendable>(
         _ action: @Sendable (EmbeddingModel, Tokenizer, Pooling) async throws -> sending R
-    ) async rethrows -> sending R {
-        try await context.read {
-            try await action($0.model, $0.tokenizer, $0.pooling)
+    ) async throws -> sending R {
+        try await context.read { context in
+            try await MLXFailureScope.run {
+                try await action(context.model, context.tokenizer, context.pooling)
+            }
         }
     }
 
@@ -81,10 +88,10 @@ public final class EmbedderModelContainer: ModelMemoryReporting {
     public func perform<V, R: Sendable>(
         nonSendable values: consuming V,
         _ action: @Sendable (EmbedderModelContext, V) async throws -> R
-    ) async rethrows -> sending R {
+    ) async throws -> sending R {
         let values = SendableBox(values)
-        return try await context.read {
-            try await action($0, values.consume())
+        return try await context.read { context in
+            try await MLXFailureScope.run { try await action(context, values.consume()) }
         }
     }
 

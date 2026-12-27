@@ -629,11 +629,11 @@ struct DeepseekV4AgenticPromptCacheAssessmentTests {
         _ container: LLModelContainer, earlier: [Int], later: [Int]
     ) async throws -> SeamReport {
         let sharedPrefixLength = commonPrefixLength(earlier, later)
-        let earlierTail = await decodeTokens(
+        let earlierTail = try await decodeTokens(
             container,
             tokens: divergentTail(
                 of: earlier, from: sharedPrefixLength, limit: divergenceReportTokenCount))
-        let laterTail = await decodeTokens(
+        let laterTail = try await decodeTokens(
             container,
             tokens: divergentTail(
                 of: later, from: sharedPrefixLength, limit: divergenceReportTokenCount))

@@ -199,7 +199,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
     ///   memory policy does not admit the drafter and its action is `.fail`.
     func loadMTPSpeculation(for container: ModelContainer) async throws -> MTPSpeculation? {
         guard let speculativeDecoding else { return nil }
-        let clusterDrafter = await container.perform { context in
+        let clusterDrafter = try await container.perform { context in
             SendableBox((context.model as? ClusterLanguageModel).map { $0.mtpDrafter })
         }.consume()
         if let clusterDrafter {
@@ -217,7 +217,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
         ) {
             try await loadDrafter(speculativeDecoding.drafterConfiguration)
         }
-        let speculation = await speculativeDecoding.speculation(with: drafter)
+        let speculation = try await speculativeDecoding.speculation(with: drafter)
         let admitsLoadedDrafter = try await container.perform(nonSendable: speculation) {
             context, speculation in
             try speculativeDecoding.admitsLoadedDrafter(speculation.drafter, beside: context.model)
@@ -384,7 +384,8 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
     /// - Parameter containers: The evicted containers.
     private static func tearDown(_ containers: [ModelContainer]) async {
         for container in containers {
-            await container.perform { context in
+            // `close` runs no MLX operation, thus nothing throws.
+            try? await container.perform { context in
                 (context.model as? ClusterLanguageModel)?.close()
             }
         }

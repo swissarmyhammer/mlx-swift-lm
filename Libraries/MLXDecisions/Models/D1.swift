@@ -300,7 +300,7 @@ final class D1: Module, DecisionModel {
         let logz = try answerLogProbabilities(
             trunk: inputs.trunk, branches: inputs.branches, vision: inputs.vision, tokens: ids,
             tokenBudget: tokenBudget
-        ).asArray(Float.self)
+        ).asArray(Float.self, count: groups.count * ids.count)
         let probabilities = groups.enumerated().map { index, groups in
             let row = logz[index * ids.count ..< (index + 1) * ids.count]
             return D1Prompt.readout(

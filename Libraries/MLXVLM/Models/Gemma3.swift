@@ -904,14 +904,13 @@ private func maskedScatter(
 
     // Scatter the scaled image features into the special image token positions
     let imagePositions = MLXArray(imagePositionIndices)
-    guard scaledImageFeaturesFlattened.dim(0) == imagePositions.dim(0) else {
-        fatalError(
-            """
-            Critical error in maskedScatter: Size mismatch between image features and positions.
-            Image features: \(scaledImageFeaturesFlattened.dim(0))
-            Image positions: \(imagePositions.dim(0))
-            """)
-    }
+    preconditionOnResults(
+        scaledImageFeaturesFlattened.dim(0) == imagePositions.dim(0),
+        """
+        Critical error in maskedScatter: Size mismatch between image features and positions.
+        Image features: \(scaledImageFeaturesFlattened.dim(0))
+        Image positions: \(imagePositions.dim(0))
+        """)
     finalEmbeddingFlattened[imagePositions] = scaledImageFeaturesFlattened
     return finalEmbeddingFlattened.reshaped(finalEmbeddingShape)
 }

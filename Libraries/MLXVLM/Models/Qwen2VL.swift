@@ -517,7 +517,7 @@ func qwen2VLSegmentedVisionAttention(
     queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float, cuSeqlens: [Int]
 ) -> MLXArray {
     let rows = queries.dim(0)
-    precondition(
+    preconditionOnResults(
         cuSeqlens.first == 0 && cuSeqlens.last == rows,
         "vision cu_seqlens \(cuSeqlens) do not cover \(rows) patch rows")
     var outputs = [MLXArray]()

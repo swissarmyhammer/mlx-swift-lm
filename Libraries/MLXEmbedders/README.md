@@ -26,7 +26,7 @@ let searchInputs = [
 ]
 
 // Generate embeddings
-let resultEmbeddings = await modelContainer.perform { context -> [[Float]] in
+let resultEmbeddings = try await modelContainer.perform { context -> [[Float]] in
     let inputs = searchInputs.map {
         context.tokenizer.encode(text: $0, addSpecialTokens: true)
     }

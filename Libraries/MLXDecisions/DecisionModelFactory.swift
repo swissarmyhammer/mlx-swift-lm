@@ -106,7 +106,7 @@ public final class DecisionModelFactory: Sendable {
         // Keeps the processor unwrapped.
         resolved.messageGenerator = nil
         let context = try await VLMModelFactory.shared._load(
-            configuration: resolved, tokenizerLoader: tokenizerLoader)
+            configuration: resolved, tokenizerLoader: tokenizerLoader, progress: .init())
         guard let base = context.model as? LFM2VL,
             let processor = context.processor as? LFM2VLProcessor
         else {

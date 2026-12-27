@@ -682,7 +682,7 @@ package enum GatedDeltaDecodeKernel {
         inputs: Inputs, convState: MLXArray, recurrentState: MLXArray, weights: Weights,
         takesSnapshots: Bool = false
     ) -> Step {
-        precondition(
+        preconditionOnResults(
             canRun(
                 inputs: inputs, convState: convState, recurrentState: recurrentState,
                 weights: weights),

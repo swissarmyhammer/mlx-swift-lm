@@ -81,7 +81,7 @@ func testMTPDrafterContextPutsTheWholeDrafterInEvaluationMode() throws {
 }
 
 @Test
-func testMTPDrafterContainerPerform() async {
+func testMTPDrafterContainerPerform() async throws {
     let drafter = MockMTPDrafter()
     let config = ModelConfiguration(id: "test/mock-drafter", defaultPrompt: "")
     let container = MTPDrafterContainer(
@@ -90,7 +90,7 @@ func testMTPDrafterContainerPerform() async {
     let name = await container.configuration.name
     #expect(name == "test/mock-drafter")
 
-    let modelIsMock = await container.perform { ctx in
+    let modelIsMock = try await container.perform { ctx in
         ctx.model is MockMTPDrafter
     }
     #expect(modelIsMock)

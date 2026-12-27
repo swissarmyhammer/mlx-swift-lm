@@ -88,9 +88,9 @@ enum BatchedMTPVerification {
     ///   drafts, and the final token, shape `[1]`.
     static func matching(targetTokens: MLXArray, draftTokens: MLXArray) -> Result {
         // Materialize drafts and target tokens together with one GPU readback.
-        let tokens = concatenated([draftTokens.asType(targetTokens.dtype), targetTokens])
-            .asArray(Int.self)
         let numDraft = draftTokens.size
+        let tokens = concatenated([draftTokens.asType(targetTokens.dtype), targetTokens])
+            .asArray(Int.self, count: 2 * numDraft + 1)
         var accepted = 0
         while accepted < numDraft, tokens[accepted] == tokens[numDraft + accepted] {
             accepted += 1

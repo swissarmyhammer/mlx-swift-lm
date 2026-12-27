@@ -57,8 +57,8 @@ package protocol RerankerModel: EmbeddingModel {
 extension EmbedderModelContainer {
     /// The score semantics declared by the loaded encoder reranker.
     package var rerankerScoreKind: RerankScoreKind? {
-        get async {
-            await perform { context in
+        get async throws {
+            try await perform { context in
                 guard
                     let configuration =
                         (context.model as? any RerankerModel)?.rerankerConfiguration,

@@ -79,17 +79,22 @@ public struct LoadProgressHandlers: Sendable {
 extension GenericModelFactory {
 
     /// ``_load(configuration:tokenizerLoader:)`` reporting the progress of the load --
-    /// the reading of the weights -- to `progress.weights`.
+    /// the reading of the weights -- to `progress.weights`, and throwing the error of an MLX
+    /// operation that fails in it. Every load of this package goes through here.
     ///
     /// Collect progress around the whole load, including checkpoint reads and evaluation.
-    func _load(
+    package func _load(
         configuration: ResolvedModelConfiguration,
         tokenizerLoader: any TokenizerLoader,
         progress: LoadProgressHandlers
     ) async throws -> sending ContextType {
-        guard let weightsHandler = progress.weights else {
-            return try await _load(configuration: configuration, tokenizerLoader: tokenizerLoader)
+        func load() async throws -> SendableBox<ContextType> {
+            try await MLXFailureScope.run {
+                SendableBox(
+                    try await _load(configuration: configuration, tokenizerLoader: tokenizerLoader))
+            }
         }
+        guard let weightsHandler = progress.weights else { return try await load().consume() }
 
         let reporter = ModelLoadProgressReporter(
             totalUnitCount: safetensorsByteCount(
@@ -97,15 +102,10 @@ extension GenericModelFactory {
             handler: weightsHandler)
 
         let context = try await ModelLoadProgressScope.$reporter.withValue(reporter) {
-            try await MLX.withLoadProgressHandler(
-                { reporter.update($0) },
-                {
-                    try await _load(configuration: configuration, tokenizerLoader: tokenizerLoader)
-                }
-            )
+            try await MLX.withLoadProgressHandler({ reporter.update($0) }, load)
         }
         reporter.finish()
-        return context
+        return context.consume()
     }
 }
 

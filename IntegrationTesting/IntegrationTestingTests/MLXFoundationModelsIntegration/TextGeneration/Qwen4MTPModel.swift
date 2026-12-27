@@ -127,7 +127,7 @@ enum Qwen4MTPModel {
         let model = try make(speculates: true, reasons: true)
         let speculation = try #require(model.speculativeDecoding)
         let container = try await model.loadContainer()
-        let loadDrafter = await container.perform { speculation.drafterLoader(for: $0.model) }
+        let loadDrafter = try await container.perform { speculation.drafterLoader(for: $0.model) }
         let drafter = try await loadDrafter(speculation.drafterConfiguration)
         return LoadedWithDrafter(
             model: model, speculation: speculation, container: container, drafter: drafter)

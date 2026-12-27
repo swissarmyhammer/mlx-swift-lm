@@ -188,7 +188,7 @@ enum Qwen4ExpGatheredAttention {
         if let quantizedCache = cache as? QuantizedKVCacheProtocol {
             let (quantizedKeys, quantizedValues) = quantizedCache.updateQuantized(
                 keys: keys, values: values)
-            precondition(
+            preconditionOnResults(
                 quantizedKeys.0.dim(tokenAxis) == selection.keyCount,
                 "the attention and the indexer caches hold the same tokens")
             output = QuantizedKVAttentionKernel.scaledDotProductAttention(
@@ -198,7 +198,7 @@ enum Qwen4ExpGatheredAttention {
                 mode: quantizedCache.mode)
         } else {
             let (cachedKeys, cachedValues) = cache.update(keys: keys, values: values)
-            precondition(
+            preconditionOnResults(
                 cachedKeys.dim(tokenAxis) == selection.keyCount,
                 "the attention and the indexer caches hold the same tokens")
             output = PrefillAttentionKernel.scaledDotProductAttention(

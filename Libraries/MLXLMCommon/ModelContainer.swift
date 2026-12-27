@@ -20,7 +20,7 @@ import MLXNN
 ///
 /// ```swift
 /// let userInput: UserInput
-/// let result = await modelContainer.perform { context in
+/// let result = try await modelContainer.perform { context in
 ///     let input = try await context.processor.prepare(input: userInput)
 ///     return generate(
 ///         input: input, parameters: generateParameters, context: context
@@ -29,6 +29,11 @@ import MLXNN
 ///     }
 /// }
 /// ```
+///
+/// `perform`, `prepare(input:)` and every other call that throws also throw the error of an MLX
+/// operation that fails in them, such as one on arrays whose shapes do not fit. `update(_:)` and
+/// `evict(_:)` cannot throw: an MLX error there ends the process, and so does one in a model that
+/// is called outside the container. Give such a call the scope of `withError(_:)` of MLX.
 public final class ModelContainer: ModelMemoryReporting {
     private let context: SerialAccessContainer<ModelContext>
 
@@ -66,11 +71,11 @@ public final class ModelContainer: ModelMemoryReporting {
     public func perform<R: Sendable>(
         _ action: @Sendable (any LanguageModel, Tokenizer) throws -> sending R
     )
-        async rethrows
+        async throws
         -> sending R
     {
-        try await context.read {
-            try action($0.model, $0.tokenizer)
+        try await context.read { context in
+            try MLXFailureScope.run { try action(context.model, context.tokenizer) }
         }
     }
 
@@ -80,9 +85,9 @@ public final class ModelContainer: ModelMemoryReporting {
     @available(*, deprecated, message: "prefer perform(values:_:) that uses a ModelContext")
     public func perform<V: Sendable, R: Sendable>(
         values: V, _ action: @Sendable (any LanguageModel, Tokenizer, V) throws -> sending R
-    ) async rethrows -> sending R {
-        try await context.read {
-            try action($0.model, $0.tokenizer, values)
+    ) async throws -> sending R {
+        try await context.read { context in
+            try MLXFailureScope.run { try action(context.model, context.tokenizer, values) }
         }
     }
 
@@ -95,9 +100,9 @@ public final class ModelContainer: ModelMemoryReporting {
     ///   isolation boundaries, allowing non-Sendable types to be safely returned.
     public func perform<R: Sendable>(
         _ action: @Sendable (ModelContext) async throws -> sending R
-    ) async rethrows -> sending R {
-        try await context.read {
-            try await action($0)
+    ) async throws -> sending R {
+        try await context.read { context in
+            try await MLXFailureScope.run { try await action(context) }
         }
     }
 
@@ -106,9 +111,9 @@ public final class ModelContainer: ModelMemoryReporting {
     /// `MLXArray` is not `Sendable`.
     public func perform<V: Sendable, R: Sendable>(
         values: V, _ action: @Sendable (ModelContext, V) async throws -> R
-    ) async rethrows -> sending R {
-        try await context.read {
-            try await action($0, values)
+    ) async throws -> sending R {
+        try await context.read { context in
+            try await MLXFailureScope.run { try await action(context, values) }
         }
     }
 
@@ -117,10 +122,10 @@ public final class ModelContainer: ModelMemoryReporting {
     /// `MLXArray` is not `Sendable`.
     public func perform<V, R: Sendable>(
         nonSendable values: consuming V, _ action: @Sendable (ModelContext, V) async throws -> R
-    ) async rethrows -> sending R {
+    ) async throws -> sending R {
         let values = SendableBox(values)
-        return try await context.read {
-            try await action($0, values.consume())
+        return try await context.read { context in
+            try await MLXFailureScope.run { try await action(context, values.consume()) }
         }
     }
 
@@ -197,7 +202,7 @@ public final class ModelContainer: ModelMemoryReporting {
     ///   allowing non-Sendable types like `LMInput` to safely cross isolation boundaries.
     public func prepare(input: UserInput) async throws -> sending LMInput {
         let processor = await self.processor
-        return try await processor.prepare(input: input)
+        return try await MLXFailureScope.run { try await processor.prepare(input: input) }
     }
 
     /// Generate tokens from prepared input, returning an AsyncStream.

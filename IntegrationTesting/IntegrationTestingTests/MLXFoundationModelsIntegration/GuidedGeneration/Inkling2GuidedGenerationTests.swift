@@ -123,7 +123,7 @@ struct Inkling2GuidedGenerationTests {
     /// The text of `tokenIDs` in the tokenizer of the checkpoint, special tokens kept.
     private static func decode(_ tokenIDs: [Int]) async throws -> String {
         let container = try await Inkling2MiniCheckpoint.shared.container()
-        return await container.perform { context in
+        return try await container.perform { context in
             context.tokenizer.decode(tokenIds: tokenIDs, skipSpecialTokens: false)
         }
     }
@@ -168,7 +168,7 @@ struct Inkling2GuidedGenerationTests {
     @Test
     func theAnswerOpeningEncodesAsTheTwoHeaderTokens() async throws {
         let container = try await Inkling2MiniCheckpoint.shared.container()
-        let (encoded, header) = await container.perform { context in
+        let (encoded, header) = try await container.perform { context in
             (
                 context.tokenizer.encode(
                     text: InklingReasoningProtocol.answerOpening, addSpecialTokens: false),

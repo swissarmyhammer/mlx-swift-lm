@@ -53,7 +53,7 @@ Summing `nbytes` across the parameter arrays gives a similar number from array m
 but it can count a shared buffer more than once and misses on-demand components:
 
 ```swift
-let weightBytes = await container.perform { context in
+let weightBytes = try await container.perform { context in
     context.model
         .parameters()
         .flattened()

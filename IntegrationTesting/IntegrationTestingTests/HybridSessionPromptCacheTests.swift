@@ -148,10 +148,10 @@ struct HybridSessionPromptCacheTests {
         let render = await ExecutorPromptCacheStore.shared.peek(key)?.renderTokens ?? []
         report(turn: 2, usage: second.usage, transcript: session.transcript)
         let shared = commonPrefixLength(ledger, render)
-        let renderTail = await decodeTokens(
+        let renderTail = try await decodeTokens(
             container,
             tokens: divergentTail(of: render, from: shared, limit: divergenceReportTokenCount))
-        let ledgerTail = await decodeTokens(
+        let ledgerTail = try await decodeTokens(
             container,
             tokens: divergentTail(of: ledger, from: shared, limit: divergenceReportTokenCount))
         let seam =

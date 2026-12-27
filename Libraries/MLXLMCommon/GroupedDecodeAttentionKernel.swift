@@ -333,8 +333,8 @@ package enum GroupedDecodeAttentionKernel {
     ) -> MLXArray {
         precondition((window ?? 1) > 0, "a window holds at least the query token")
         let mainCount = mainCount ?? keys.dim(2)
-        precondition(mainCount <= keys.dim(2), "the main keys are in the main buffer")
-        precondition(
+        preconditionOnResults(mainCount <= keys.dim(2), "the main keys are in the main buffer")
+        preconditionOnResults(
             keyCount <= mainCount + (tailKeys?.dim(2) ?? 0), "the keys are in the two parts")
         let batch = queries.dim(0)
         let heads = queries.dim(1)

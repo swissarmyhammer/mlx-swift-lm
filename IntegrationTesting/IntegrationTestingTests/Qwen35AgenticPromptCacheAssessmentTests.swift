@@ -534,10 +534,10 @@ private struct SessionDriver {
     /// Measures where `render` parts from `ledger`, and decodes both sides.
     private func describeLedgerSeam(ledger: [Int], render: [Int]) async throws -> LedgerSeam {
         let shared = commonPrefixLength(ledger, render)
-        let renderTail = await decodeTokens(
+        let renderTail = try await decodeTokens(
             container,
             tokens: divergentTail(of: render, from: shared, limit: divergenceReportTokenCount))
-        let ledgerTail = await decodeTokens(
+        let ledgerTail = try await decodeTokens(
             container,
             tokens: divergentTail(of: ledger, from: shared, limit: divergenceReportTokenCount))
         return LedgerSeam(

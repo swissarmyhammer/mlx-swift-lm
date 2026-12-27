@@ -420,7 +420,9 @@ public final class RerankerContainer: Reranker, Sendable {
         }
 
         try Task.checkCancellation()
-        let scores = try await scoreOperation(query, documents, instruction, options)
+        let scores = try await MLXFailureScope.run {
+            try await scoreOperation(query, documents, instruction, options)
+        }
         guard scores.count == documents.count else {
             throw RerankerError.invalidScoreCount(
                 expected: documents.count, actual: scores.count)

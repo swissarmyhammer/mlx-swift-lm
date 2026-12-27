@@ -1075,6 +1075,9 @@ public struct SpeculativeTokenIterator: TokenIteratorProcessing {
             draftPendingInput = .init(tokens: draftToken)
         }
 
+        // Drafts of a failed operation are no input of the target. An empty round ends the stream.
+        guard MLXFailureScope.failure == nil else { return }
+
         // Verification: main model processes proposals in one pass. With a
         // staged round the model runs against the round's presented caches;
         // the live entries stay untouched until the commit below.
@@ -1109,8 +1112,8 @@ public struct SpeculativeTokenIterator: TokenIteratorProcessing {
 
         // Compare and accept proposed tokens
         eval(mainTokens, draftTokens)
-        let mainTokensList = mainTokens.asArray(Int.self)
-        let draftTokensList = concatenated(draftTokens).asArray(Int.self)
+        let mainTokensList = mainTokens.asArray(Int.self, count: numDraft + 1)
+        let draftTokensList = concatenated(draftTokens).asArray(Int.self, count: numDraft)
         var accepted = 0
         for i in 0 ..< numDraft {
             guard mainTokensList[i] == draftTokensList[i] else {

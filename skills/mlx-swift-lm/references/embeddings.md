@@ -106,7 +106,7 @@ let container = try await EmbedderModelFactory.shared.loadContainer(
 ```swift
 let container: EmbedderModelContainer = ...
 
-let embedding = await container.perform { context in
+let embedding = try await container.perform { context in
     // Encode text
     let tokens = context.tokenizer.encode(text: "Hello world")
     let input = MLXArray(tokens).expandedDimensions(axis: 0)
@@ -129,7 +129,7 @@ let embedding = await container.perform { context in
 ```swift
 let texts = ["First text", "Second text", "Third text"]
 
-let embeddings = await container.perform { context in
+let embeddings = try await container.perform { context in
     // Encode all texts
     let tokensList = texts.map { context.tokenizer.encode(text: $0) }
     let maxLen = tokensList.map { $0.count }.max() ?? 0

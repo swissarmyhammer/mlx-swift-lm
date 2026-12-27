@@ -322,10 +322,10 @@ private func gatedDeltaStepOps(
     let decay: MLXArray
     if g.ndim == GatedDeltaStepRank.perHead {
         decay = expandedDimensions(g, axes: [HeadRowsAxis.row, HeadRowsAxis.width])
-    } else if g.ndim == GatedDeltaStepRank.perHeadNumber {
-        decay = expandedDimensions(g, axis: HeadRowsAxis.row)
     } else {
-        fatalError("Unsupported gating shape \(g.shape)")
+        preconditionOnResults(
+            g.ndim == GatedDeltaStepRank.perHeadNumber, "Unsupported gating shape \(g.shape)")
+        decay = expandedDimensions(g, axis: HeadRowsAxis.row)
     }
 
     var state = state * decay
@@ -344,10 +344,11 @@ private func gatedDeltaStepOps(
         } else if mask.ndim == GatedDeltaStepRank.perHead {
             expandedMask = expandedDimensions(
                 mask, axes: [HeadRowsAxis.row, HeadRowsAxis.width])
-        } else if mask.ndim == GatedDeltaStepRank.perHeadNumber {
-            expandedMask = expandedDimensions(mask, axis: -1)
         } else {
-            fatalError("Unsupported mask shape \(mask.shape)")
+            preconditionOnResults(
+                mask.ndim == GatedDeltaStepRank.perHeadNumber,
+                "Unsupported mask shape \(mask.shape)")
+            expandedMask = expandedDimensions(mask, axis: -1)
         }
         state = MLX.where(expandedMask, state, oldState)
     }

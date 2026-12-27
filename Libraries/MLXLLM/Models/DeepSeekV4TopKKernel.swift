@@ -21,6 +21,7 @@
 
 import Foundation
 import MLX
+import MLXLMCommon
 
 /// One Metal kernel that picks the indices of the highest scores of each row.
 ///
@@ -231,7 +232,7 @@ enum DeepSeekV4TopKKernel {
     ///   the dtype of the `argPartition` answer.
     static func topIndices(_ scores: MLXArray, count: Int) -> MLXArray {
         let width = scores.dim(rowAxis)
-        precondition(
+        preconditionOnResults(
             count > 0 && count <= width,
             "the kernel picks 1 to \(width) scores of each row, not \(count)")
         let leading = Array(scores.shape.dropLast())

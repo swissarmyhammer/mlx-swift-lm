@@ -603,7 +603,7 @@ public actor EmbeddingGemma2Embedding: MultimodalEmbedding {
         }
     }
 
-    private let model: EmbeddingGemma2
+    let model: EmbeddingGemma2
     /// Tokens in one text batch, padding included. Larger batches use more memory and are
     /// not faster: on an M2, 64 document chunks took 2.45 s with 1,024 tokens per batch,
     /// 2.81 s with 8,192, and 4.20 s one at a time.
@@ -688,6 +688,15 @@ public actor EmbeddingGemma2Embedding: MultimodalEmbedding {
         _ inputs: [Input], task: Task, dimensions: Int? = nil
     ) async throws -> [[Float]] {
         let dimension = try outputDimension(dimensions)
+        let inputs = SendableBox(inputs)
+        return try await MLXFailureScope.run { @Sendable in
+            try await self.vectors(of: inputs.consume(), task: task, dimension: dimension)
+        }
+    }
+
+    private func vectors(
+        of inputs: [Input], task: Task, dimension: Int
+    ) async throws -> [[Float]] {
         var vectors = [[Float]](repeating: [], count: inputs.count)
         var texts: [(index: Int, tokens: [Int])] = []
         for (index, input) in inputs.enumerated() {

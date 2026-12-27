@@ -35,7 +35,8 @@ public func loadShardedModelContext(
     var configuration = ResolvedModelConfiguration(directory: directory)
     guard try group.size > 1 else {
         return try await load { factory in
-            try await factory._load(configuration: configuration, tokenizerLoader: tokenizerLoader)
+            try await factory._load(
+                configuration: configuration, tokenizerLoader: tokenizerLoader, progress: .init())
         }
     }
     configuration.weightEvaluation = .deferred
@@ -43,7 +44,7 @@ public func loadShardedModelContext(
     // next factory may know a model of the same type that can, as MLXLLM does for Qwen 3.5.
     let (context, shardable) = try await load { factory in
         let context = try await factory._load(
-            configuration: configuration, tokenizerLoader: tokenizerLoader)
+            configuration: configuration, tokenizerLoader: tokenizerLoader, progress: .init())
         guard let shardable = context.model as? TensorParallelShardable else {
             throw TensorParallelShardingError.notShardable(
                 modelType: String(describing: type(of: context.model)))

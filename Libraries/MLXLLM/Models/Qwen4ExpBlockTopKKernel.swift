@@ -8,6 +8,7 @@
 
 import Foundation
 import MLX
+import MLXLMCommon
 
 /// The top blocks of each query of the QSA indexer of qwen4_exp in one Metal dispatch.
 ///
@@ -56,9 +57,9 @@ enum Qwen4ExpBlockTopKKernel {
     ///   - k: The picks of each row, which ``canRun(k:blocks:)`` accepts.
     /// - Returns: The picked blocks, shape `[batch, tokens, k]`, int32.
     static func topBlocks(scores: MLXArray, completeBlocks: MLXArray, k: Int) -> MLXArray {
-        precondition(
+        preconditionOnResults(
             canRun(k: k, blocks: scores.dim(-1)), "the kernel picks at most \(mostPicks) blocks")
-        precondition(scores.dtype == .float32, "the block scores are float32")
+        preconditionOnResults(scores.dtype == .float32, "the block scores are float32")
         let rows = scores.dim(0) * scores.dim(1)
         // The picks rounded up to a power of two, the length of the bitonic sort.
         let sortedPicks = k == 1 ? 1 : 1 << (Int.bitWidth - (k - 1).leadingZeroBitCount)

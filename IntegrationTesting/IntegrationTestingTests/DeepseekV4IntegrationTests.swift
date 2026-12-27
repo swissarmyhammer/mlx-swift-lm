@@ -254,7 +254,7 @@ struct DeepseekV4IntegrationTests {
                 testName: "loadsTheRealCheckpointEndToEnd")
         else { return }
 
-        let (isDeepseekV4, layerCount) = await container.perform { context in
+        let (isDeepseekV4, layerCount) = try await container.perform { context in
             guard let model = context.model as? DeepSeekV4Model else {
                 return (false, 0)
             }

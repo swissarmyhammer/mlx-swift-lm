@@ -259,7 +259,7 @@ final class DeepSeekV4Indexer: Module {
         scoreByteLimit: Int = oneTileScoreBytes
     ) -> MLXArray {
         let chunkCount = pooledKeys.dim(Self.chunkAxis)
-        precondition(
+        preconditionOnResults(
             chunkCount > topK,
             "a ranking needs more than \(topK) chunks, and the pool holds \(chunkCount)")
         let operands = scoreOperands(

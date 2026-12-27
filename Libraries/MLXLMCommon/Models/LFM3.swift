@@ -484,7 +484,7 @@ public class LFM3ModelInner: Module {
     ) -> MLXArray {
         precondition(
             cache == nil || cache?.count == layers.count, "LFM3 requires one cache per layer")
-        precondition(
+        preconditionOnResults(
             embeddings.ndim == 3 && embeddings.dim(-1) == hiddenSize && embeddings.dim(1) > 0,
             "LFM3 expects nonempty embeddings shaped [batch, sequence, hidden_size]")
         var h = embeddings

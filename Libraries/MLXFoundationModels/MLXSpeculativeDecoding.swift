@@ -230,8 +230,9 @@ public struct MLXSpeculativeDecoding: Sendable {
     ///
     /// - Parameter container: the loaded drafter.
     /// - Returns: the speculation.
-    func speculation(with container: MTPDrafterContainer) async -> MTPSpeculation {
-        let drafter = await container.perform { SendableBox($0.model) }.consume()
+    /// - Throws: the error of an MLX operation that fails in the container.
+    func speculation(with container: MTPDrafterContainer) async throws -> MTPSpeculation {
+        let drafter = try await container.perform { SendableBox($0.model) }.consume()
         return MTPSpeculation(
             drafter: drafter, blockSize: blockSize,
             minimumDraftProbability: minimumDraftProbability)

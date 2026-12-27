@@ -25,6 +25,7 @@
 
 import Foundation
 import MLX
+import MLXLMCommon
 import MLXNN
 
 /// The pure math of the DeepSeek-V4 forward pass.
@@ -203,7 +204,7 @@ enum DeepSeekV4Math {
         mixes: MLXArray, scale: MLXArray, base: MLXArray, hcMult: Int
     ) -> HCSplitOperands {
         let mixWidth = mixWidth(hcMult: hcMult)
-        precondition(
+        preconditionOnResults(
             mixes.shape.last == mixWidth,
             "the last axis of mixes must be (2 + hcMult) * hcMult = \(mixWidth), "
                 + "and it is \(mixes.shape.last ?? -1)")

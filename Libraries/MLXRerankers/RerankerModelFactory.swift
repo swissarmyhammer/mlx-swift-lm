@@ -158,7 +158,7 @@ public final class RerankerModelFactory: Sendable {
         switch architecture {
         case .jina(let family):
             let context = try await LLMModelFactory.shared._load(
-                configuration: resolved, tokenizerLoader: tokenizerLoader)
+                configuration: resolved, tokenizerLoader: tokenizerLoader, progress: .init())
             let container = ModelContainer(context: context)
             return RerankerContainer(
                 modelID: modelID,
@@ -176,9 +176,9 @@ public final class RerankerModelFactory: Sendable {
             }
         case .encoder:
             let context = try await EmbedderModelFactory.shared._load(
-                configuration: resolved, tokenizerLoader: tokenizerLoader)
+                configuration: resolved, tokenizerLoader: tokenizerLoader, progress: .init())
             let container = EmbedderModelContainer(context: context)
-            guard let scoreKind = await container.rerankerScoreKind else {
+            guard let scoreKind = try await container.rerankerScoreKind else {
                 throw RerankerError.unsupportedModel(
                     "\(modelID) did not load an encoder reranker head.")
             }
@@ -196,7 +196,7 @@ public final class RerankerModelFactory: Sendable {
             try family.declaredScorePolicy(metadata)?.validate(
                 vocabularySize: descriptor.vocabularySize)
             let context = try await LLMModelFactory.shared._load(
-                configuration: resolved, tokenizerLoader: tokenizerLoader)
+                configuration: resolved, tokenizerLoader: tokenizerLoader, progress: .init())
             let container = ModelContainer(context: context)
             let scorePolicy = try family.scorePolicy(
                 metadata: metadata, tokenizer: context.tokenizer,

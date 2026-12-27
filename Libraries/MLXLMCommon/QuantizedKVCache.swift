@@ -183,11 +183,10 @@ public class QuantizedKVCache: BaseKVCache, QuantizedKVCacheProtocol {
         {
             self.groupSize = effectiveGroupSize
         }
-        guard effectiveGroupSize != nil else {
-            fatalError(
-                "KV cache quantization requires head dimensions divisible by one of the supported group sizes (32, 64, 128). Requested group size: \(groupSize). Key head dim: \(kHeadDim). Value head dim: \(vHeadDim)."
-            )
-        }
+        preconditionOnResults(
+            effectiveGroupSize != nil,
+            "KV cache quantization requires head dimensions divisible by one of the supported group sizes (32, 64, 128). Requested group size: \(groupSize). Key head dim: \(kHeadDim). Value head dim: \(vHeadDim)."
+        )
 
         // Check if we need to expand the cache
         if self.keys == nil || (prev + numSteps) > self.keys!.0.dim(rowAxisFromEnd) {

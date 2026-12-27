@@ -748,11 +748,13 @@ public final class MTPDrafterContainer: Sendable {
 
     /// Perform an action on the ``MTPDrafterContext``. Callers _must_ eval
     /// any `MLXArray` before returning as `MLXArray` is not `Sendable`.
+    ///
+    /// - Throws: the error of `action`, or of an MLX operation that fails in it.
     public func perform<R: Sendable>(
         _ action: @Sendable (MTPDrafterContext) async throws -> sending R
-    ) async rethrows -> sending R {
-        try await context.read {
-            try await action($0)
+    ) async throws -> sending R {
+        try await context.read { context in
+            try await MLXFailureScope.run { try await action(context) }
         }
     }
 
@@ -766,8 +768,8 @@ public final class MTPDrafterContainer: Sendable {
     /// - Throws: The ``MTPDrafterCompatibilityError`` of
     ///   ``MTPDrafterModel/validateCompatibility(with:)`` when the drafter cannot draft for it.
     public func validateCompatibility(with target: ModelContainer) async throws {
-        let targetModel = await target.perform { SendableBox($0.model) }.consume()
-        let drafter = await perform { SendableBox($0.model) }.consume()
+        let targetModel = try await target.perform { SendableBox($0.model) }.consume()
+        let drafter = try await perform { SendableBox($0.model) }.consume()
         try drafter.validateCompatibility(with: targetModel)
     }
 }

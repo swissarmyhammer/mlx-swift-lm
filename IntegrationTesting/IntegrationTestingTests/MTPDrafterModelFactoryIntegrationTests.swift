@@ -36,7 +36,7 @@ extension ModelLoadingSuite.MTPDrafterModelFactoryIntegrationTests {
                 configuration: configuration
             )
         }
-        let isDrafter = await container.perform { ctx in
+        let isDrafter = try await container.perform { ctx in
             ctx.model is Gemma4AssistantDraftModel
         }
         #expect(isDrafter)

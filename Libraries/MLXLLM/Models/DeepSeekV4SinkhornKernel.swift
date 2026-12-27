@@ -38,6 +38,7 @@
 
 import Foundation
 import MLX
+import MLXLMCommon
 
 /// One Metal kernel for the split activations, the Sinkhorn steps and the
 /// weighted sum of one DeepSeek-V4 hyper-connection collapse.
@@ -347,18 +348,18 @@ enum DeepSeekV4SinkhornKernel {
         precondition(iters > 0, "the fused kernel needs 1 or more Sinkhorn steps, not \(iters)")
         let copies = stream.dim(DeepSeekV4MetalKernel.copyAxis)
         let simdGroupWidth = DeepSeekV4MetalKernel.simdGroupWidth
-        precondition(
+        preconditionOnResults(
             copies <= simdGroupWidth,
             "the fused kernel takes \(simdGroupWidth) or fewer copies, not \(copies)")
         let width = stream.dim(DeepSeekV4MetalKernel.widthAxis)
         let leading = DeepSeekV4MetalKernel.tokenShape(of: stream)
         let mixWidth = DeepSeekV4Math.mixWidth(hcMult: copies)
-        precondition(
+        preconditionOnResults(
             mixes.shape == leading + [mixWidth],
             "mixes must be shape \(leading + [mixWidth]), and it is \(mixes.shape)")
-        precondition(
+        preconditionOnResults(
             base.shape == [mixWidth], "base must be shape \([mixWidth]), and it is \(base.shape)")
-        precondition(
+        preconditionOnResults(
             scale.size > lastScaleIndex,
             "scale must hold \(lastScaleIndex + 1) values, and it holds \(scale.size)")
 

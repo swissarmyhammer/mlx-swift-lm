@@ -555,10 +555,10 @@ enum DeepSeekV4SparseAttentionKernel {
         let tokens = queries.dim(tokenAxis)
         let headDim = queries.dim(DeepSeekV4MetalKernel.widthAxis)
         let dtype = queries.dtype
-        precondition(
+        preconditionOnResults(
             headDim % columnsPerLoad == 0,
             "the kernel reads heads of a multiple of \(columnsPerLoad) numbers, not \(headDim)")
-        precondition(
+        preconditionOnResults(
             window.keys.dim(tokenAxis) >= tokens && window.values.shape == window.keys.shape,
             "the window holds the \(tokens) keys of the block and one value for each key, and "
                 + "keys \(window.keys.shape) with values \(window.values.shape) do not")
@@ -599,7 +599,7 @@ enum DeepSeekV4SparseAttentionKernel {
         guard let pooled else {
             return (windowOnlyKernel, [])
         }
-        precondition(pooled.pool.dim(chunkAxis) > 0, "a pool holds one chunk or more")
+        preconditionOnResults(pooled.pool.dim(chunkAxis) > 0, "a pool holds one chunk or more")
         let poolInputs = [pooled.pool.asType(dtype), MLXArray([Int32(pooled.offset)])]
         guard let picked = pooled.picked else {
             return (everyVisibleKernel, poolInputs)

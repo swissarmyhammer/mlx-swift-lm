@@ -408,29 +408,31 @@ extension MTPSpeculation {
     ///   ``MTPSpeculativeTokenIterator/init(input:mainModel:drafter:mainCache:mainState:mtpContinuation:parameters:blockSize:minimumDraftProbability:components:)``
     ///   takes them.
     /// - Returns: The iterator, after its prefill.
-    /// - Throws: The error of the iterator.
+    /// - Throws: The error of the iterator, or of an MLX operation in its prefill.
     package static func makeMTPIterator(
         input: LMInput, mainModel: any LanguageModel, drafter: any MTPDrafterModel,
         mainCache: [KVCache]?, mainState: LMOutput.State?,
         mtpContinuation: MTPDrafterContinuation?, parameters: GenerateParameters,
         blockSize: Int?, minimumDraftProbability: Float?, components: GenerationComponents
     ) throws -> any TokenIteratorProtocol {
-        guard let remoteDrafter = drafter as? RemoteMTPDrafter,
-            let cluster = mainModel as? ClusterLanguageModel
-        else {
-            return try MTPSpeculativeTokenIterator(
-                input: input, mainModel: mainModel, drafter: drafter, mainCache: mainCache,
-                mainState: mainState, mtpContinuation: mtpContinuation, parameters: parameters,
-                blockSize: blockSize, minimumDraftProbability: minimumDraftProbability,
-                components: components)
+        try MLXFailureScope.run {
+            guard let remoteDrafter = drafter as? RemoteMTPDrafter,
+                let cluster = mainModel as? ClusterLanguageModel
+            else {
+                return try MTPSpeculativeTokenIterator(
+                    input: input, mainModel: mainModel, drafter: drafter, mainCache: mainCache,
+                    mainState: mainState, mtpContinuation: mtpContinuation, parameters: parameters,
+                    blockSize: blockSize, minimumDraftProbability: minimumDraftProbability,
+                    components: components)
+            }
+            let storage = KVCacheStorage(
+                try mainCache ?? cluster.newCache(parameters: parameters),
+                plan: try parameters.kvCachePlan())
+            return try makeClusterIterator(
+                input: input, model: cluster, drafter: remoteDrafter, cacheStorage: storage,
+                parameters: parameters, blockSize: blockSize,
+                minimumDraftProbability: minimumDraftProbability, components: components)
         }
-        let storage = KVCacheStorage(
-            try mainCache ?? cluster.newCache(parameters: parameters),
-            plan: try parameters.kvCachePlan())
-        return try makeClusterIterator(
-            input: input, model: cluster, drafter: remoteDrafter, cacheStorage: storage,
-            parameters: parameters, blockSize: blockSize,
-            minimumDraftProbability: minimumDraftProbability, components: components)
     }
 
     /// The iterator of an MTP generation of `drafter`, which rank 0 of `model` holds: a

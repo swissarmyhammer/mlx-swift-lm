@@ -828,7 +828,7 @@ private enum Vision {
         }
 
         public func callAsFunction(_ x: MLXArray) -> MLXArray {
-            precondition(
+            preconditionOnResults(
                 x.ndim == 4,
                 "Input should be 4-dimensional (Batch x in_height x in_width x in_dim). Got: \(x.shape)"
             )

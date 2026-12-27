@@ -142,13 +142,13 @@ let container = try await loadModelContainer(
 )
 
 Task {
-    await container.perform { context in
+    try await container.perform { context in
         // Exclusive access to model
     }
 }
 
 Task {
-    await container.perform { context in
+    try await container.perform { context in
         // Waits for first task to complete
     }
 }
@@ -281,7 +281,7 @@ task.cancel()  // Stream terminates
 ### 1. Eval Before Returning
 
 ```swift
-await container.perform { context in
+try await container.perform { context in
     let result = context.model(input)
     eval(result)  // Evaluate before crossing boundary
     return result.item(Float.self)  // Return primitive
@@ -302,7 +302,7 @@ Task {
 
 ```swift
 // All array operations in same perform block
-await container.perform { context in
+try await container.perform { context in
     let a = model(input1)
     let b = model(input2)
     let combined = a + b

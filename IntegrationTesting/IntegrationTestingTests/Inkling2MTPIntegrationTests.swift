@@ -383,7 +383,7 @@ struct Inkling2MTPIntegrationTests {
             from: #hubDownloader(client), using: #huggingFaceTokenizerLoader(),
             configuration: inkling2MiniDrafter)
 
-        let snapshot: URL? = await container.perform { context in
+        let snapshot: URL? = try await container.perform { context in
             guard case .directory(let directory) = context.configuration.id else { return nil }
             return directory
         }
@@ -397,7 +397,7 @@ struct Inkling2MTPIntegrationTests {
                 + "\(formatted(Double(fetchedBytes) / Double(1 << 30), "%.2f")) GiB in the cache")
         #expect(Set(fetched) == [Inkling2DraftRegistration.weightFile, "config.json"])
         #expect(fetchedBytes < drafterDownloadByteCeiling)
-        #expect(await container.perform { $0.model is Inkling2DraftModel })
+        #expect(try await container.perform { $0.model is Inkling2DraftModel })
     }
 
     /// The cost of the parts of a round at a short context: one decode step, a verify pass of

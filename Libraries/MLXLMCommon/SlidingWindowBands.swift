@@ -90,7 +90,7 @@ package struct SlidingWindowBands {
     ///   - window: The number of keys each query reads; at least one.
     package init?(queryCount: Int, keyCount: Int, window: Int) {
         precondition(window > 0, "A sliding window reads at least one key")
-        precondition(keyCount >= queryCount, "The keys of the queries are cached keys")
+        preconditionOnResults(keyCount >= queryCount, "The keys of the queries are cached keys")
         let blockSize = Self.blockSize(window: window)
         let blockCount = (queryCount + blockSize - 1) / blockSize
         guard blockCount >= Self.minimumBlockCount else { return nil }
@@ -148,7 +148,7 @@ package struct SlidingWindowBands {
     package func attention(
         queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float, sinks: MLXArray?
     ) -> MLXArray {
-        precondition(
+        preconditionOnResults(
             queries.dim(HeadRowsAxis.row) == queryCount && keys.dim(HeadRowsAxis.row) == keyCount,
             "The bands were made for \(queryCount) queries over \(keyCount) keys")
         let batch = queries.dim(HeadRowsAxis.batch)

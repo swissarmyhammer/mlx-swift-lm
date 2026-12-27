@@ -31,7 +31,8 @@ public func loadClusterModelContext(
     var configuration = ResolvedModelConfiguration(directory: directory)
     configuration.weightFileSelection = .skipped
     let context = try await load { factory in
-        try await factory._load(configuration: configuration, tokenizerLoader: tokenizerLoader)
+        try await factory._load(
+            configuration: configuration, tokenizerLoader: tokenizerLoader, progress: .init())
     }
     let model = try ClusterLanguageModel.connect(over: transport)
     try model.expectModelType(of: directory)

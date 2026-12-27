@@ -230,7 +230,7 @@ func inkling2DepthAttention(
     let d = partial.dim(-1)
     let q = queries.dim(0)
     let perGroup = queriesPerGroup ?? q
-    precondition(q % perGroup == 0, "queriesPerGroup must divide the query count")
+    preconditionOnResults(q % perGroup == 0, "queriesPerGroup must divide the query count")
     let threads = rowThreads(d)
     let rows = partial.size / d
     return Inkling2Kernels.shared.depthAttention(

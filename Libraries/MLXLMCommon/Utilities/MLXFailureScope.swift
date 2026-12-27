@@ -3,7 +3,7 @@
 import Foundation
 import MLX
 
-/// The MLX errors of one generation.
+/// The MLX errors of one call: a generation, an embedding, a rerank, a decision or a load.
 ///
 /// An MLX operation cannot throw. It reports its error to a handler, and without a handler it ends
 /// the process. Inside a scope the first error is kept: the generation stops at the next token, and
@@ -12,6 +12,12 @@ import MLX
 /// The scope is task-local, thus it covers the prefill, the token loop on its worker, the drafting
 /// and the evaluations of the tasks that start inside it. A detached task and a dispatch queue need
 /// a scope of their own.
+///
+/// Between the failure and the throw the code goes on with arrays that have no contents; see
+/// `MLXArray`. Calls that cannot throw have no scope, so an MLX error there ends the process:
+/// `update(_:)` and `evict(_:)` of a container, and a direct call of a model. The public
+/// `withError(_:)` of MLX gives such a call a scope for its operations, but
+/// ``preconditionOnResults(_:_:file:line:)`` asks this scope alone.
 ///
 /// After an error the arrays, the KV caches and the drafter state of the generation can be half
 /// written. The owner of the scope drops them.
@@ -70,5 +76,33 @@ package final class MLXFailureScope: @unchecked Sendable {
                 }
             }
         }
+    }
+}
+
+/// A `precondition` on arrays that MLX operations made: their shape, their type, or a number taken
+/// from them.
+///
+/// After an operation failed the arrays state the shape of an array with no contents, so a false
+/// `condition` tells nothing then: the code goes on to the place where the scope throws the error.
+package func preconditionOnResults(
+    _ condition: @autoclosure () -> Bool, _ message: @autoclosure () -> String = "",
+    file: StaticString = #file, line: UInt = #line
+) {
+    precondition(
+        condition() || MLXFailureScope.failure != nil, message(), file: file, line: line)
+}
+
+extension MLXArray {
+    /// The values of an array that holds `count` of them.
+    ///
+    /// The result of a failed operation reads as one zero. Zeros fill up to `count` then, so the
+    /// code can index the values on its way to the place where the scope throws the error.
+    package func asArray<T: HasDType & ExpressibleByIntegerLiteral>(
+        _ type: T.Type, count: Int
+    ) -> [T] {
+        let values = asArray(type)
+        preconditionOnResults(values.count == count, "\(values.count) values, not \(count)")
+        return values.count == count
+            ? values : Array((values + repeatElement(0, count: count)).prefix(count))
     }
 }

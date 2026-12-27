@@ -170,7 +170,7 @@ struct ChatSessionDeferredMTPDrafterTests {
             vision ? try Qwen35VLMMTPFixture().target : try Qwen35MTPFixture().target
 
         let drafter = try await source.loader(for: target)()
-        let model = await drafter.perform { SendableBox($0.model) }.consume()
+        let model = try await drafter.perform { SendableBox($0.model) }.consume()
         #expect(
             vision
                 ? model is MLXVLM.Qwen35VLMNextNDraftModel : model is MLXLLM.Qwen35MTPDraftModel)

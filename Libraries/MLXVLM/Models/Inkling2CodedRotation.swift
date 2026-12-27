@@ -37,7 +37,7 @@ final class Inkling2CodedRotation: Module {
         _ x: MLXArray, by kernel: MLXFast.MLXFastKernel, outputDType: DType
     ) -> MLXArray {
         let (blocks, width) = (mix.dim(0), x.dim(-1))
-        precondition(
+        preconditionOnResults(
             width.isMultiple(of: blocks * metalSimdWidth)
                 && SignedBlockHadamard.isValidBlockSize(width / blocks),
             "a rotation takes a power of two inputs a block, at least one a lane")

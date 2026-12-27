@@ -140,7 +140,7 @@ let container = try await EmbedderModelFactory.shared.loadContainer(
     configuration: ModelConfiguration(id: "mlx-community/bge-small-en-v1.5-mlx")
 )
 
-let embeddings = await container.perform { context in
+let embeddings = try await container.perform { context in
     let tokens = context.tokenizer.encode(text: "Hello world")
     let input = MLXArray(tokens).expandedDimensions(axis: 0)
     let output = context.model(

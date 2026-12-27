@@ -310,7 +310,7 @@ public class VarianceNormalizedKVCache: BaseKVCache, KVCacheAttentionProtocol,
         rotatedKeys: MLXArray, rotatedValues: MLXArray
     ) -> VarianceNormalizedKVTile {
         let tileCount = rotatedKeys.dim(2) / tileSize
-        precondition(tileCount > 0 && rotatedKeys.dim(2).isMultiple(of: tileSize))
+        preconditionOnResults(tileCount > 0 && rotatedKeys.dim(2).isMultiple(of: tileSize))
 
         let keyTile = rotatedKeys.reshaped([
             rotatedKeys.dim(0), rotatedKeys.dim(1), tileCount, tileSize, rotatedKeys.dim(3),
@@ -350,7 +350,7 @@ public class VarianceNormalizedKVCache: BaseKVCache, KVCacheAttentionProtocol,
     private func compressedBatch(
         rotatedKeys: MLXArray, rotatedValues: MLXArray
     ) -> VarianceNormalizedKVTile {
-        precondition(rotatedKeys.dim(1) == rotatedValues.dim(1))
+        preconditionOnResults(rotatedKeys.dim(1) == rotatedValues.dim(1))
         guard rotatedKeys.dim(1) > Self.compressionBatchHeadCount else {
             return compressedHeadBatch(rotatedKeys: rotatedKeys, rotatedValues: rotatedValues)
         }
@@ -482,7 +482,7 @@ public class VarianceNormalizedKVCache: BaseKVCache, KVCacheAttentionProtocol,
     }
 
     private func appendCompressedBatch(_ records: VarianceNormalizedKVTile, count: Int) {
-        precondition(count > 0 && records.keyWeight.dim(2) == count)
+        preconditionOnResults(count > 0 && records.keyWeight.dim(2) == count)
         var index = 0
 
         while !pendingTiles.isEmpty && index < count {
@@ -609,12 +609,12 @@ public class VarianceNormalizedKVCache: BaseKVCache, KVCacheAttentionProtocol,
     }
 
     private func validatedValueGroupSize(_ valueHeadDim: Int) -> Int {
-        guard let groupSize = varianceNormalizedValueGroupSize(valueHeadDim: valueHeadDim) else {
-            fatalError(
-                "VarianceNormalizedKVCache requires value head dimension \(valueHeadDim) to be compatible with MLX quantization group sizes 32, 64, or 128."
-            )
-        }
-        return groupSize
+        let groupSize = varianceNormalizedValueGroupSize(valueHeadDim: valueHeadDim)
+        preconditionOnResults(
+            groupSize != nil,
+            "VarianceNormalizedKVCache requires value head dimension \(valueHeadDim) to be compatible with MLX quantization group sizes 32, 64, or 128."
+        )
+        return groupSize ?? valueHeadDim
     }
 
     private func quantizedTileScores(
@@ -957,17 +957,18 @@ public class VarianceNormalizedKVCache: BaseKVCache, KVCacheAttentionProtocol,
     }
 
     private func append(keys: MLXArray, values: MLXArray) {
-        precondition(
+        preconditionOnResults(
             isSupportedVarianceNormalizedDType(keys.dtype)
                 && isSupportedVarianceNormalizedDType(values.dtype),
             "VarianceNormalizedKVCache supports float16, bfloat16, and float32 K/V tensors")
         if let keyDType {
-            precondition(keyDType == keys.dtype, "VarianceNormalizedKVCache key dtype changed")
+            preconditionOnResults(
+                keyDType == keys.dtype, "VarianceNormalizedKVCache key dtype changed")
         } else {
             keyDType = keys.dtype
         }
         if let valueDType {
-            precondition(
+            preconditionOnResults(
                 valueDType == values.dtype, "VarianceNormalizedKVCache value dtype changed")
         } else {
             valueDType = values.dtype

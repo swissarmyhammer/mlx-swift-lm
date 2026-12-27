@@ -136,7 +136,7 @@ final class DeepSeekV4RowBuffer {
     ///
     /// - Parameter newCount: The number of leading rows to keep.
     func truncate(to newCount: Int) {
-        precondition(
+        preconditionOnResults(
             newCount >= 0 && newCount <= count,
             "a buffer of \(count) rows cannot keep \(newCount) rows")
         count = newCount
@@ -164,7 +164,7 @@ final class DeepSeekV4RowBuffer {
     ///
     /// - Parameter dropCount: The number of leading rows to forget.
     func dropLeading(_ dropCount: Int) {
-        precondition(
+        preconditionOnResults(
             dropCount >= 0 && dropCount <= count,
             "a buffer of \(count) rows cannot forget \(dropCount) rows")
         let keptCount = count - dropCount
@@ -436,7 +436,7 @@ final class DeepSeekV4ChunkCache {
         rope: DeepSeekV4RoPE, offset: Int
     ) -> MLXArray {
         let position = projectedEnd + unprojectedRows.count
-        precondition(
+        preconditionOnResults(
             position == offset,
             "the cache stands at position \(position) and the block starts at position \(offset)")
 

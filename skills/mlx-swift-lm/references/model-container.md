@@ -305,17 +305,17 @@ await container.update { context in
 
 ```swift
 // DEPRECATED: perform with (model, tokenizer)
-await container.perform { model, tokenizer in
+try await container.perform { model, tokenizer in
     // ...
 }
 
 // DEPRECATED: perform with (model, tokenizer, values)
-await container.perform(values: myData) { model, tokenizer, data in
+try await container.perform(values: myData) { model, tokenizer, data in
     // ...
 }
 
 // USE INSTEAD: perform with ModelContext
-await container.perform { context in
+try await container.perform { context in
     // context.model, context.tokenizer, context.processor, context.configuration
 }
 ```

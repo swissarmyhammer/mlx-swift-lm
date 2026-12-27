@@ -205,7 +205,7 @@ struct Inkling2DraftLoadingTests {
                     id: id, revision: revision,
                     patterns: [Inkling2DraftRegistration.weightFile, "config.json"])
             ])
-        #expect(await container.perform { $0.model is Inkling2DraftModel })
+        #expect(try await container.perform { $0.model is Inkling2DraftModel })
     }
 
     @Test("A target the drafter cannot draft for throws the drafter, the expectation and the type")

@@ -21,6 +21,7 @@
 
 import Foundation
 import MLX
+import MLXLMCommon
 
 /// One Metal kernel for the expand of one DeepSeek-V4 hyper-connection.
 ///
@@ -140,7 +141,7 @@ enum DeepSeekV4ExpandKernel {
     static func expand(
         blockOutput: MLXArray, residual: MLXArray, post: MLXArray, comb: MLXArray
     ) -> MLXArray {
-        precondition(
+        preconditionOnResults(
             blockOutput.shape == blockOutputShape(of: residual),
             "the block output must be shape \(blockOutputShape(of: residual)), "
                 + "and it is \(blockOutput.shape)")

@@ -646,8 +646,8 @@ extension NemotronLabsDiffusionModel {
                 }
                 eval(sampledTokens, scores)
 
-                let scoreArr = scores[0].asArray(Float.self)
-                let tokenArr = sampledTokens[0].asArray(Int32.self)
+                let scoreArr = scores[0].asArray(Float.self, count: blockLength)
+                let tokenArr = sampledTokens[0].asArray(Int32.self, count: blockLength)
                 var candidates: [(pos: Int, score: Float, token: Int32)] = []
                 for p in stillMasked {
                     candidates.append((pos: p, score: scoreArr[p], token: tokenArr[p]))
@@ -796,8 +796,8 @@ extension NemotronLabsDiffusionModel {
                     let (sampledTokens, confidences) =
                         Self.greedyTokensWithConfidence(logits: draftLogits)
                     eval(sampledTokens, confidences)
-                    let tokenArr = sampledTokens[0].asArray(Int32.self)
-                    let confArr = confidences[0].asArray(Float.self)
+                    let tokenArr = sampledTokens[0].asArray(Int32.self, count: blockLength)
+                    let confArr = confidences[0].asArray(Float.self, count: blockLength)
 
                     // Roll the cache back before the next iteration.
                     for c in cache { _ = c.trim(blockLength) }
@@ -821,7 +821,7 @@ extension NemotronLabsDiffusionModel {
                 } else {
                     let sampledTokens = Self.greedyTokens(logits: draftLogits)
                     eval(sampledTokens)
-                    let tokenArr = sampledTokens[0].asArray(Int32.self)
+                    let tokenArr = sampledTokens[0].asArray(Int32.self, count: blockLength)
 
                     for c in cache { _ = c.trim(blockLength) }
 
@@ -841,7 +841,7 @@ extension NemotronLabsDiffusionModel {
 
             let verifyTokens = Self.greedyTokens(logits: logits)
             eval(verifyTokens)
-            let arTokens = verifyTokens[0].asArray(Int32.self)
+            let arTokens = verifyTokens[0].asArray(Int32.self, count: blockLength)
 
             // Acceptance: longest prefix where verify_tokens[i] == draft_block[i+1],
             // plus one bonus AR token.

@@ -707,7 +707,7 @@ package enum PrefillAttentionKernel {
     static func attention(
         queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float, causal: Bool
     ) -> MLXArray {
-        precondition(
+        preconditionOnResults(
             canRun(queries: queries, keys: keys, values: values, mask: causal ? .causal : .none),
             "the prefill attention kernel cannot read queries \(queries.shape) "
                 + "over keys \(keys.shape)")

@@ -540,7 +540,7 @@ public final class DFlash2DraftModel: Module, ResumableMTPDrafterModel {
         state: inout MTPDrafterState, sampler _: any LogitSampler
     ) {
         let committed = acceptedCount + 1
-        precondition(
+        preconditionOnResults(
             targetHidden.dim(1) >= committed, "the target did not emit every committed feature")
         appendContext(targetHidden[0..., ..<committed], state: &state)
     }

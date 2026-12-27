@@ -64,14 +64,15 @@ public struct SignedBlockHadamard: Sendable, Equatable {
     /// `x` with its last axis split into blocks, the shape the kernel reads.
     private func blocks(_ x: MLXArray, signs: MLXArray) -> MLXArray {
         let width = x.dim(-1)
-        precondition(width % blockSize == 0, "last axis must be a multiple of blockSize")
-        precondition(
+        preconditionOnResults(width % blockSize == 0, "last axis must be a multiple of blockSize")
+        preconditionOnResults(
             signs.shape == [width], "signs must hold one value per element of the last axis")
         return x.reshaped(-1, width / blockSize, blockSize)
     }
 
     private func transform(_ x: MLXArray) -> MLXArray {
-        precondition(x.dim(-1) % blockSize == 0, "last axis must be a multiple of blockSize")
+        preconditionOnResults(
+            x.dim(-1) % blockSize == 0, "last axis must be a multiple of blockSize")
         let shape = x.shape
         let scale = 1 / Float(blockSize).squareRoot()
         return hadamardTransform(x.reshaped(-1, blockSize), scale: scale).reshaped(shape)

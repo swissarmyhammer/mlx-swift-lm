@@ -58,6 +58,7 @@
 
 import Foundation
 import MLX
+import MLXLMCommon
 import MLXNN
 
 // MARK: - The shape of a parallel residual stream
@@ -110,15 +111,15 @@ enum ManifoldStream {
     ///   - copyCount: The number of parallel copies the stream must carry.
     ///   - width: The width one copy must carry.
     static func checkShape(of stream: MLXArray, copyCount: Int, width: Int) {
-        precondition(
+        preconditionOnResults(
             stream.ndim == StreamAxis.count,
             "the residual stream must carry \(StreamAxis.count) axes, "
                 + "and it carries \(stream.ndim)")
-        precondition(
+        preconditionOnResults(
             stream.dim(StreamAxis.copy) == copyCount,
             "the copy axis must hold \(copyCount) copies, "
                 + "and it holds \(stream.dim(StreamAxis.copy))")
-        precondition(
+        preconditionOnResults(
             stream.dim(StreamAxis.width) == width,
             "one copy must hold \(width) numbers, "
                 + "and it holds \(stream.dim(StreamAxis.width))")

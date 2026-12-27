@@ -43,17 +43,15 @@ public struct Qwen3VLEmbedding: MultimodalEmbedding {
 
     public var supportedModalities: Set<EmbeddingModality> {
         get async {
-            await container.perform { context in
-                context.configuration.excludedComponents.contains(.vision)
-                    ? [.text] : [.text, .image]
-            }
+            await container.configuration.excludedComponents.contains(.vision)
+                ? [.text] : [.text, .image]
         }
     }
 
     /// The container must contain embedding-trained weights, rather than instruction-model weights.
     public init(container: ModelContainer) async throws {
         try Task.checkCancellation()
-        guard await container.perform({ $0.model is Qwen3VL }) else {
+        guard try await container.perform({ $0.model is Qwen3VL }) else {
             throw Error.unsupportedModel
         }
         try Task.checkCancellation()

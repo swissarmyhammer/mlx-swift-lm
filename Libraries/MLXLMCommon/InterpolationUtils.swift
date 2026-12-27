@@ -272,7 +272,7 @@ public func bicubicInterpolate(
     antialias: Bool = false
 ) -> MLXArray {
     // Get input dimensions
-    precondition(x.ndim == 4, "Input must be 4D tensor [B, C, H, W]")
+    preconditionOnResults(x.ndim == 4, "Input must be 4D tensor [B, C, H, W]")
     let batchSize = x.dim(0)
     let channels = x.dim(1)
     let inH = x.dim(2)
@@ -385,7 +385,7 @@ public func nearestInterpolate(
     scaleFactor: (Float, Float)? = nil
 ) -> MLXArray {
     // Get input dimensions
-    precondition(x.ndim == 4, "Input must be 4D tensor [B, C, H, W]")
+    preconditionOnResults(x.ndim == 4, "Input must be 4D tensor [B, C, H, W]")
     let batchSize = x.dim(0)
     let channels = x.dim(1)
     let inH = x.dim(2)

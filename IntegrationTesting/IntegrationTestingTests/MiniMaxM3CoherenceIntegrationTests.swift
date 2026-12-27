@@ -105,7 +105,7 @@ struct MiniMaxM3CoherenceIntegrationTests {
         // checkpoint's verified heterogeneous quantization actually took
         // effect -- MoE router/gate modules at 8-bit, routed-expert weights
         // at 4-bit affine.
-        let quantizedModules = await container.perform {
+        let quantizedModules = try await container.perform {
             (context: ModelContext) -> [String: (bits: Int, mode: QuantizationMode)] in
             var result: [String: (bits: Int, mode: QuantizationMode)] = [:]
             for (path, module) in context.model.leafModules().flattened() {

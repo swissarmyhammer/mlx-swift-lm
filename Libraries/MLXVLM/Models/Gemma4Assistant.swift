@@ -415,7 +415,7 @@ public final class Gemma4AssistantDraftModel: Module, MTPDistributionDrafterMode
         // that does not match the distance-from-`queryOffset` mask the
         // drafter actually needs. Catching the violation here is much louder
         // than a silently wrong attention pattern downstream.
-        precondition(
+        preconditionOnResults(
             slidingKvLen <= textCfg.slidingWindow,
             "sliding KV length \(slidingKvLen) exceeds slidingWindow \(textCfg.slidingWindow) — "
                 + "the production invariant that lets the bidirectional sliding-window "

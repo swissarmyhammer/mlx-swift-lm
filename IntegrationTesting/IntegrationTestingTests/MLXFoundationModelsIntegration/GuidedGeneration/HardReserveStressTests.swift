@@ -258,7 +258,7 @@ extension ModelLoadingSuite.HardReserveStressTests {
         guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
         let container = try await loadTestModelContainer(id: Self.modelID)
 
-        await container.perform { context in
+        try await container.perform { context in
             let schemas = [
                 ("tier1", Self.tier1Schema),
                 ("tier2", Self.tier2Schema),

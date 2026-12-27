@@ -337,7 +337,7 @@ public final class LFM2DSparkDraftModel: Module, StatefulMTPDrafterModel {
         sampler _: any LogitSampler
     ) {
         validateTarget(target)
-        precondition(
+        preconditionOnResults(
             targetHidden.dim(-1)
                 == configuration.hiddenSize * configuration.dflash.targetLayerIDs.count,
             "LFM2 DSpark target-feature width does not match dflash_config.target_layer_ids")
@@ -435,7 +435,7 @@ public final class LFM2DSparkDraftModel: Module, StatefulMTPDrafterModel {
     ) {
         validateTarget(target)
         let committedCount = acceptedCount + 1
-        precondition(
+        preconditionOnResults(
             targetHidden.dim(1) >= committedCount,
             "LFM2 target did not emit every committed DSpark context feature")
         appendTargetContext(

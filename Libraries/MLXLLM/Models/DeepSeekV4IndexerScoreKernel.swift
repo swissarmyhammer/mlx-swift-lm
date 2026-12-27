@@ -25,6 +25,7 @@
 
 import Foundation
 import MLX
+import MLXLMCommon
 
 /// One Metal kernel that gives the indexer score of each pooled chunk for
 /// each query, with the per-head scores kept in the threadgroup.
@@ -334,11 +335,11 @@ enum DeepSeekV4IndexerScoreKernel {
         let headDim = queries.dim(DeepSeekV4MetalKernel.widthAxis)
         let chunks = keys.dim(keyChunkAxis)
         let vectorWidth = DeepSeekV4MetalKernel.vectorWidth
-        precondition(
+        preconditionOnResults(
             headDim % vectorWidth == 0,
             "the kernel reads heads of a multiple of \(vectorWidth) floats, not \(headDim)")
-        precondition(chunks > 0, "the kernel scores one chunk or more")
-        precondition(
+        preconditionOnResults(chunks > 0, "the kernel scores one chunk or more")
+        preconditionOnResults(
             keys.shape == [batch, chunks, headDim] && headWeights.shape == [batch, tokens, heads],
             "keys \(keys.shape) and head weights \(headWeights.shape) do not fit queries \(queries.shape)"
         )

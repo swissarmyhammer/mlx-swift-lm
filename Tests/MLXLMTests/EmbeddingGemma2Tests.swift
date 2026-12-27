@@ -157,6 +157,18 @@ struct EmbeddingGemma2Tests {
         return directory
     }
 
+    @Test func anOperationThatFailsIsAnErrorOfTheEmbedding() async throws {
+        let directory = try Self.checkpointDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let actor = try await EmbeddingGemma2Embedding(
+            modelDirectory: directory, tokenizerLoader: TestTokenizerLoader())
+        await actor.widenEveryWeight()
+
+        await #expect(throws: MLXError.self) {
+            try await actor.embed(.init(text: "Swift"), task: .searchQuery)
+        }
+    }
+
     @Test(arguments: ["embedding_gemma2", "embedding_gemma2_text"])
     func embedderFactoryLoadsCheckpointAndUsesItsPooledOutput(modelType: String) async throws {
         let directory = try Self.checkpointDirectory(modelType: modelType)
@@ -1274,7 +1286,7 @@ extension EmbeddingGemma2Tests {
         let before = try await Self.mediaVectors(in: container)
 
         #expect(await container.evict([.vision]) == [.vision])
-        let loaded = await container.perform { context in
+        let loaded = try await container.perform { context in
             (context.model as? any ModelComponentsProviding)?.onDemandComponents
                 .filter(\.isLoaded).map(\.component)
         }
@@ -1418,5 +1430,15 @@ extension EmbeddingGemma2Tests {
         #expect(
             gate.withLock { queue.hasPrefix("com.apple.root.") && !queue.contains("cooperative") })
         #expect(model.onDemandComponents.first { $0.component == .vision }?.isLoaded == false)
+    }
+}
+
+extension EmbeddingGemma2Embedding {
+    /// Gives each weight one element more on its last axis than the model expects.
+    fileprivate func widenEveryWeight() {
+        model.update(
+            parameters: model.parameters().mapValues { weight in
+                MLXArray.zeros(weight.shape.dropLast() + [weight.dim(-1) + 1], dtype: weight.dtype)
+            })
     }
 }

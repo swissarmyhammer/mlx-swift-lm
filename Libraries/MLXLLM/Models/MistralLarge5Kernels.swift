@@ -979,7 +979,7 @@ enum MistralLarge5SparseKernel {
         let batch = q.dim(0)
         let rows = q.dim(1)
         let keyCount = offset + rows
-        precondition(
+        preconditionOnResults(
             keyCount <= keys.dim(2) + (tailKeys?.dim(2) ?? 0), "the scored keys are in the cache")
         let groups = (keyCount + scoreKeysPerGroup - 1) / scoreKeysPerGroup
         return scoreKernel(

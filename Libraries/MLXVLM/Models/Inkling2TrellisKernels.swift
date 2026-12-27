@@ -42,7 +42,7 @@ enum Inkling2TrellisFormat {
 /// - Returns: uint32 `[4096]`, where entry `turn * 1024 + row` holds `row` turned by `turn`.
 func inkling2TrellisCodewords(_ codebook: MLXArray) -> MLXArray {
     let width = Inkling2TrellisFormat.codewordWidth
-    precondition(
+    preconditionOnResults(
         codebook.shape == [Inkling2TrellisFormat.codebookRows, width] && codebook.dtype == .int8,
         "a codebook is int8 [1024, 4]")
     return concatenated((0 ..< width).map { roll(codebook, shift: -$0, axis: 1) })
@@ -326,7 +326,7 @@ private enum Inkling2TrellisKernels {
 
     /// Simdgroups that take one band of rows of `columns` weights, one a ring.
     static func rings(columns: Int) -> Int {
-        precondition(
+        preconditionOnResults(
             columns.isMultiple(of: Inkling2TrellisFormat.ringColumns),
             "a coded row is whole rings of tiles")
         return columns / Inkling2TrellisFormat.ringColumns

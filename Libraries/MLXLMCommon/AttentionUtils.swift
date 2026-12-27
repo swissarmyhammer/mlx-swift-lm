@@ -60,7 +60,7 @@ package enum AttentionKVState {
                 scale: scale, mask: mask, groupSize: groupSize, bits: bits, mode: mode)
         case .native(let cache, let sequenceLength):
             // Native storage must still describe the owner's presentation.
-            precondition(cache.offset == sequenceLength)
+            preconditionOnResults(cache.offset == sequenceLength)
             return cache.attend(queries: queries, scale: scale, mask: mask)
         }
     }

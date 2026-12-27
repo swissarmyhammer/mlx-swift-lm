@@ -319,7 +319,7 @@ final class DeepSeekV4RoPE: Module {
         guard let chunkWidth else {
             preconditionFailure("a layer with no compressor pools no chunk")
         }
-        precondition(
+        preconditionOnResults(
             firstPosition.isMultiple(of: chunkWidth),
             "a chunk starts at a multiple of \(chunkWidth), and \(firstPosition) is not one")
         return DeepSeekV4Math.applyRoPE(
@@ -1617,7 +1617,7 @@ final class DeepSeekV4Attention: Module {
                     + "which is "
                     + "an array, and this one is \(mask)")
         }
-        precondition(
+        preconditionOnResults(
             visible.ndim == Self.windowMaskAxisCount,
             "a window mask must hold one axis for the queries and one for the keys, and "
                 + "this one holds \(visible.ndim)")

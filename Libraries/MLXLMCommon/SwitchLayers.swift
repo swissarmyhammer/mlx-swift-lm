@@ -118,18 +118,18 @@ package func weightedExpertUnsort(
     weights: MLXArray
 ) -> MLXArray {
     let hidden = sortedOutputs.dim(1)
-    precondition(
+    preconditionOnResults(
         sortedOutputs.ndim == 2 && hidden.isMultiple(of: weightedExpertUnsortWidthMultiple)
             && sortedOutputs.dtype == .bfloat16,
         "weightedExpertUnsort requires bfloat16 [assignments, hidden], hidden % 64 == 0")
-    precondition(
+    preconditionOnResults(
         inverseOrder.ndim == 1 && inverseOrder.dtype == .uint32,
         "weightedExpertUnsort requires flat uint32 inverse order")
-    precondition(
+    preconditionOnResults(
         weights.ndim == 2 && weights.size >= weightedExpertUnsortFewestAssignments
             && weightedExpertUnsortWeightTypes.contains(weights.dtype),
         "weightedExpertUnsort requires sorted-prefill bfloat16 or float32 [tokens, k]")
-    precondition(
+    preconditionOnResults(
         sortedOutputs.dim(0) == weights.size && inverseOrder.size == weights.size,
         "weightedExpertUnsort assignment counts must match")
 

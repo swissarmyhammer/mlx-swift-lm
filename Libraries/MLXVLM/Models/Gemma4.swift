@@ -65,11 +65,10 @@ func gemma4MaskedScatter(
         return inputTensor
     }
 
-    guard flattenedSource.dim(0) == targetIndices.count else {
-        fatalError(
-            "Masked scatter shape mismatch. source=\(flattenedSource.dim(0)) mask=\(targetIndices.count)"
-        )
-    }
+    preconditionOnResults(
+        flattenedSource.dim(0) == targetIndices.count,
+        "Masked scatter shape mismatch. source=\(flattenedSource.dim(0)) mask=\(targetIndices.count)"
+    )
 
     let result = flattenedInput
     result[MLXArray(targetIndices, [targetIndices.count])] = flattenedSource

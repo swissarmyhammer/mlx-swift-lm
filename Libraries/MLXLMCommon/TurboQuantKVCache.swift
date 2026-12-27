@@ -710,15 +710,13 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
     /// dimension gets an actionable crash instead of an unhelpful failure
     /// deep inside MLX's `quantized(...)`.
     private func resolveAffineKeyGroupSize(headDim: Int) {
-        guard
-            let resolved = resolvedKVQuantizationGroupSize(
-                requested: keyGroupSize, keyHeadDim: headDim, valueHeadDim: headDim)
-        else {
-            fatalError(
-                "TurboQuant affine key quantization requires head dimensions divisible by one of the supported group sizes (32, 64, 128). Requested group size: \(keyGroupSize). Key head dim: \(headDim)."
-            )
-        }
-        keyGroupSize = resolved
+        let resolved = resolvedKVQuantizationGroupSize(
+            requested: keyGroupSize, keyHeadDim: headDim, valueHeadDim: headDim)
+        preconditionOnResults(
+            resolved != nil,
+            "TurboQuant affine key quantization requires head dimensions divisible by one of the supported group sizes (32, 64, 128). Requested group size: \(keyGroupSize). Key head dim: \(headDim)."
+        )
+        keyGroupSize = resolved ?? keyGroupSize
     }
 
     override public var isTrimmable: Bool { true }

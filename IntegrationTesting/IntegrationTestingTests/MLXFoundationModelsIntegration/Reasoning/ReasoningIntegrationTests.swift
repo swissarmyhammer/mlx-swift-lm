@@ -85,7 +85,7 @@ extension ModelLoadingSuite.ReasoningIntegrationTests {
 
         // Propagation: the resolved reasoningConfig must reach the loaded context.
         let container = try await loadTestModelContainer(id: ReasoningModels.qwen3)
-        await container.perform { context in
+        try await container.perform { context in
             #expect(context.configuration.reasoningConfig != nil)
         }
 

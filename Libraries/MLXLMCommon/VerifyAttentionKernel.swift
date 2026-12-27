@@ -345,7 +345,7 @@ package enum VerifyAttentionKernel {
         queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float, causal: Bool,
         blocks: Int? = nil
     ) -> [MLXArray] {
-        precondition(
+        preconditionOnResults(
             canRun(queries: queries, keys: keys, values: values, mask: causal ? .causal : .none),
             "the verify attention kernel cannot read queries \(queries.shape) "
                 + "over keys \(keys.shape)")

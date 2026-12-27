@@ -162,7 +162,7 @@ package enum CausalRerankerScorePolicy: Sendable, Equatable {
         switch self {
         case .binaryMargin(let positive, let negative):
             let pairs = logits.take(MLXArray([Int32(positive), Int32(negative)]), axis: 1)
-                .asType(.float32).asArray(Float.self)
+                .asType(.float32).asArray(Float.self, count: 2 * logits.dim(0))
             return stride(from: 0, to: pairs.count, by: 2).map {
                 RerankerScoreTransform.sigmoid(Double(pairs[$0]) - Double(pairs[$0 + 1]))
             }

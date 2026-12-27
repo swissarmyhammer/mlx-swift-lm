@@ -104,12 +104,15 @@ package func fusedRouterTopK(
     normalize: Bool,
     order: FusedRouterTopKOrder
 ) -> (indices: MLXArray, scores: MLXArray) {
-    precondition(selection.shape == values.shape, "router selection/value shapes must match")
-    precondition(selection.dtype == values.dtype, "router selection/value dtypes must match")
+    preconditionOnResults(
+        selection.shape == values.shape, "router selection/value shapes must match")
+    preconditionOnResults(
+        selection.dtype == values.dtype, "router selection/value dtypes must match")
 
     let e = selection.dim(-1)
-    precondition(e <= maxFusedRouterExperts, "fused router exceeds Metal threadgroup limit")
-    precondition(k > 0 && k <= e, "invalid fused router top-k")
+    preconditionOnResults(
+        e <= maxFusedRouterExperts, "fused router exceeds Metal threadgroup limit")
+    preconditionOnResults(k > 0 && k <= e, "invalid fused router top-k")
 
     let rows = selection.size / e
     let shape = Array(selection.shape.dropLast()) + [k]

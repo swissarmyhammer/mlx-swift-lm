@@ -536,12 +536,12 @@ public class EvalTests: XCTestCase {
                 tokenizer: processor.tokenizer))
 
         let numTasks = 3
-        let shapes = await withTaskGroup(of: [Int].self) { group in
+        let shapes = try await withThrowingTaskGroup(of: [Int].self) { group in
             var allResults: [[Int]] = []
 
             for taskId in 0 ..< numTasks {
                 group.addTask {
-                    await container.perform { context in
+                    try await container.perform { context in
                         let input = MLXArray([
                             1 + taskId, 2 + taskId, 3 + taskId, 4 + taskId, 5 + taskId,
                         ])[.newAxis, .ellipsis]
@@ -554,7 +554,7 @@ public class EvalTests: XCTestCase {
                 }
             }
 
-            for await result in group {
+            for try await result in group {
                 allResults.append(result)
             }
 

@@ -29,6 +29,7 @@
 
 import Foundation
 import MLX
+import MLXLMCommon
 
 /// One Metal kernel for the RMS reduction and the mixes projection of one
 /// DeepSeek-V4 hyper-connection collapse.
@@ -231,7 +232,7 @@ enum DeepSeekV4MixesKernel {
         let leading = DeepSeekV4MetalKernel.tokenShape(of: stream)
         let features = Self.features(of: stream)
         let mixWidth = projection.dim(0)
-        precondition(
+        preconditionOnResults(
             projection.shape == [mixWidth, features],
             "the projection must be shape \([mixWidth, features]), and it is \(projection.shape)")
         let tokens = leading.reduce(1, *)

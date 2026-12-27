@@ -481,7 +481,7 @@ struct Qwen4ExpSanitizeTests {
         let container = try await loadModelContainer(
             from: directory, using: PseudoWordTokenizerLoader())
 
-        let isTextModel = await container.perform { context in
+        let isTextModel = try await container.perform { context in
             context.model is Qwen4ExpModel
         }
         #expect(isTextModel)
@@ -501,7 +501,7 @@ struct Qwen4ExpSanitizeTests {
         let container = try await loadModelContainer(
             from: Qwen4ExpTinyFixture.directory(), using: PseudoWordTokenizerLoader())
 
-        let isTextModel = await container.perform { context in
+        let isTextModel = try await container.perform { context in
             context.model is Qwen4ExpModel
         }
 

@@ -239,7 +239,7 @@ final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache, PromptCacheR
     /// - Returns: Every pooled block of the cache, shape `[batch, blocks, headDim]`.
     func appendBlocks(_ blocks: MLXArray, tokensPerBlock: Int) -> MLXArray {
         precondition(storesKeys, "a windowed indexer cache keeps no blocks")
-        precondition(
+        preconditionOnResults(
             (blockCount + blocks.dim(1)) * tokensPerBlock <= offset,
             "an indexer cache keeps only complete blocks")
         self.tokensPerBlock = tokensPerBlock
@@ -785,7 +785,8 @@ final class Qwen4ExpIndexer: Module {
         guard positions.leftPadding == nil else { return pooledBlocks(keys, positions: positions) }
         let blockCount = keys.dim(1) / compressRatio
         let cachedCount = cache.blockCount
-        precondition(cachedCount <= blockCount, "the indexer cache keeps only complete blocks")
+        preconditionOnResults(
+            cachedCount <= blockCount, "the indexer cache keeps only complete blocks")
         if cachedCount == blockCount, let blocks = cache.blocks {
             return blocks
         }

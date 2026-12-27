@@ -1727,7 +1727,7 @@ public final class ChatSession {
                     // are distinct.  In particular the KVCache cannot
                     // be shared and that is the lock that is held here.
 
-                    let model = await model.perform { context in
+                    let model = try await model.perform { context in
                         SendableBox(context.model)
                     }.consume()
                     let kvCachePlan = try generateParameters.kvCachePlan()
@@ -2542,7 +2542,7 @@ public final class ChatSession {
                                     draftContainer = try await loadDraftModel()
                                 }
 
-                                let draftModel = await draftContainer.perform { context in
+                                let draftModel = try await draftContainer.perform { context in
                                     SendableBox(context.model)
                                 }.consume()
 
@@ -3160,7 +3160,7 @@ extension ChatSession {
             stored = loaded
             return loaded
         }
-        return await container.perform { context in
+        return try await container.perform { context in
             SendableBox(context.model)
         }.consume()
     }
