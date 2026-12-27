@@ -3,6 +3,7 @@
 import CoreImage
 import Foundation
 import MLX
+import MLXLMTestSupport
 import MLXNN
 import Testing
 
@@ -826,46 +827,10 @@ struct MuseGlimmerPreprocessingTests {
 @Suite("MuseGlimmer forward shapes")
 struct MuseGlimmerForwardTests {
 
-    /// A tiny randomly-initialized model: enough layers to cover one full
-    /// sliding/full cycle plus a full final layer, small enough to run in a unit
-    /// test without downloading weights.
-    static let tinyJSON = """
-        {
-          "model_type": "muse_glimmer",
-          "image_token_id": 7,
-          "video_token_id": 8,
-          "out_hidden_size": 64,
-          "projector_hidden_size": 32,
-          "text_config": {
-            "hidden_size": 32,
-            "num_hidden_layers": 5,
-            "num_attention_heads": 4,
-            "num_key_value_heads": 2,
-            "head_dim": 8,
-            "intermediate_size": 64,
-            "sliding_window": 8,
-            "vocab_size": 64,
-            "rope_parameters": { "rope_theta": 500000.0 }
-          },
-          "vision_config": {
-            "hidden_size": 16,
-            "intermediate_size": 32,
-            "num_attention_heads": 2,
-            "num_hidden_layers": 2,
-            "patch_size": 14,
-            "patch_temporal": 2,
-            "merge_size": 2,
-            "pos_emb_height": 32,
-            "pos_emb_width": 32
-          }
-        }
-        """
+    /// The `config.json` of the tiny model of ``MuseGlimmerTinyModels``.
+    static let tinyJSON = MuseGlimmerTinyModels.json
 
-    static func model() throws -> MuseGlimmer {
-        let configuration = try JSONDecoder().decode(
-            MuseGlimmerConfiguration.self, from: Data(tinyJSON.utf8))
-        return MuseGlimmer(configuration)
-    }
+    static func model() throws -> MuseGlimmer { try MuseGlimmerTinyModels.target() }
 
     /// Regression test: the text-only path once returned 2-D embeddings, so the
     /// prefill chunked along the hidden dimension instead of the sequence and

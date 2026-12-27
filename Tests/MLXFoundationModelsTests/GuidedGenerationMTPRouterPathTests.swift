@@ -30,46 +30,15 @@ struct GuidedGenerationMTPRouterPathTests {
     /// A prefill step shorter than ``prompt``, which takes the target's windowed forward.
     private static let shortPrefillStep = 3
 
-    /// One generation without speculation and one with it, of one prompt on one target.
-    private struct Comparison {
-        let plain: GuidedFixtureRun
-        let speculative: GuidedFixtureRun
-
-        /// Runs `schema` after `prompt` on `vision`, plainly and with its drafter.
-        init(
-            schema: String, blockSize: Int, vision: Qwen35VLMMTPFixture,
-            prompt: [Int] = GuidedGenerationMTPRouterPathTests.prompt,
-            prefill: PrefillParameters = .init(),
-            image: LMInput.ProcessedImage? = nil
-        ) throws {
-            let fixture = try Qwen35MTPFixture()
-            plain = try GuidedFixtureRun.generate(
-                schema: schema, prompt: prompt, fixture: fixture, blockSize: nil,
-                target: vision.target, prefill: prefill, image: image)
-            speculative = try GuidedFixtureRun.generate(
-                schema: schema, prompt: prompt, fixture: fixture, blockSize: blockSize,
-                drafter: vision.drafter, target: vision.target, prefill: prefill, image: image)
-        }
-
-        /// Whether the speculative generation drafted, wrote the plain output and fell back
-        /// from nothing.
-        var speculatedToThePlainOutput: Bool {
-            !plain.text.isEmpty && speculative.text == plain.text
-                && speculative.tokenCount == plain.tokenCount
-                && speculative.incomplete == plain.incomplete
-                && speculative.sink.draftedTokenCount > 0
-                && speculative.sink.speculationFallbacks.isEmpty
-        }
-    }
-
     /// A prompt within one prefill step takes the target's single forward.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     @Test(arguments: GuidedFixtureSchema.allCases, Self.blockSizes)
     func aPromptOfOneForwardSpeculatesToThePlainOutput(
         schema: GuidedFixtureSchema, blockSize: Int
     ) throws {
-        let comparison = try Comparison(
-            schema: schema.json, blockSize: blockSize, vision: try Qwen35VLMMTPFixture())
+        let comparison = try GuidedFixtureComparison(
+            schema: schema.json, prompt: Self.prompt, blockSize: blockSize,
+            vision: try Qwen35VLMMTPFixture())
 
         #expect(comparison.speculatedToThePlainOutput)
     }
@@ -81,8 +50,9 @@ struct GuidedGenerationMTPRouterPathTests {
     func aChunkedPromptSpeculatesToThePlainOutput(
         schema: GuidedFixtureSchema, blockSize: Int
     ) throws {
-        let comparison = try Comparison(
-            schema: schema.json, blockSize: blockSize, vision: try Qwen35VLMMTPFixture(),
+        let comparison = try GuidedFixtureComparison(
+            schema: schema.json, prompt: Self.prompt, blockSize: blockSize,
+            vision: try Qwen35VLMMTPFixture(),
             prefill: PrefillParameters(stepSize: Self.shortPrefillStep))
 
         #expect(comparison.speculatedToThePlainOutput)
@@ -96,10 +66,10 @@ struct GuidedGenerationMTPRouterPathTests {
         let imageTokens = Qwen35VLMMTPFixture.imageTokens
         let placeholders = [Int](repeating: imageTokens.image, count: grid.t * grid.h * grid.w)
 
-        let comparison = try Comparison(
-            schema: GuidedFixtureSchema.activity.json, blockSize: blockSize,
+        let comparison = try GuidedFixtureComparison(
+            schema: GuidedFixtureSchema.activity.json,
+            prompt: Self.prompt + [imageTokens.visionStart] + placeholders, blockSize: blockSize,
             vision: try Qwen35VLMMTPFixture(readsImages: true),
-            prompt: Self.prompt + [imageTokens.visionStart] + placeholders,
             image: Qwen35VLMMTPFixture.makeImage())
 
         #expect(comparison.speculatedToThePlainOutput)

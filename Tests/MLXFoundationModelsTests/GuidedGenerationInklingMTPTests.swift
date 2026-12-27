@@ -52,24 +52,14 @@ struct GuidedGenerationInklingMTPTests {
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     @Test(arguments: Self.blockSizes, Self.prefillSteps)
     func aGuidedGenerationSpeculatesToThePlainOutput(blockSize: Int, prefillStep: Int?) throws {
-        let fixture = try Qwen35MTPFixture()
         let target = try Inkling2TinyModels.target(json: Self.json)
         let drafter = try Inkling2TinyModels.drafter(json: Self.json)
-        let prefill = PrefillParameters(stepSize: prefillStep)
         for schema in GuidedFixtureSchema.allCases {
-            let plain = try GuidedFixtureRun.generate(
-                schema: schema.json, prompt: Self.prompt, fixture: fixture, blockSize: nil,
-                target: target, prefill: prefill)
-            let speculative = try GuidedFixtureRun.generate(
-                schema: schema.json, prompt: Self.prompt, fixture: fixture,
-                blockSize: blockSize, drafter: drafter, target: target, prefill: prefill)
+            let comparison = try GuidedFixtureComparison(
+                schema: schema.json, prompt: Self.prompt, blockSize: blockSize, target: target,
+                drafter: drafter, prefill: PrefillParameters(stepSize: prefillStep))
 
-            #expect(!plain.text.isEmpty, "\(schema)")
-            #expect(speculative.text == plain.text, "\(schema)")
-            #expect(speculative.tokenCount == plain.tokenCount, "\(schema)")
-            #expect(speculative.incomplete == plain.incomplete, "\(schema)")
-            #expect(speculative.sink.draftedTokenCount > 0, "\(schema)")
-            #expect(speculative.sink.speculationFallbacks.isEmpty, "\(schema)")
+            #expect(comparison.speculatedToThePlainOutput, "\(schema)")
         }
     }
 

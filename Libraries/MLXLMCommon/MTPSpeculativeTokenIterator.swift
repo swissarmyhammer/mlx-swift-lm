@@ -666,15 +666,16 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProcessing {
         "main model did not report which cache entries its shared K/V came from; continuing "
         + "without speculation"
 
-    /// Whether a round of `drafts` drafts verifies in place on a hybrid target and rewinds its
+    /// Whether a round of `drafts` drafts can verify in the main cache itself and rewind its
     /// rejected drafts there, rather than through a staged round.
     ///
-    /// The target must keep a recurrent snapshot slot for each draft (Qwen's Gated DeltaNet
-    /// layers), and every attention entry must rewind the drafts after the verify wrote them:
-    /// see ``canRewindSpeculativeVerify(_:positions:)``. A rotating ring that has wrapped, from
-    /// `maxKVSize`, still rewinds them, and each verify query attends as plain decode does, kept
-    /// prefix included (``RotatingKVCache/makeMask(n:windowSize:returnArray:)``); thus such a
-    /// stream keeps speculating past its window.
+    /// Every attention entry must rewind the drafts after the verify wrote them: see
+    /// ``canRewindSpeculativeVerify(_:positions:)``. A rotating ring that has wrapped, from
+    /// `maxKVSize` or from a sliding layer, still rewinds them, and each verify query attends as
+    /// plain decode does, kept prefix included
+    /// (``RotatingKVCache/makeMask(n:windowSize:returnArray:)``); thus such a stream keeps
+    /// speculating past its window. A hybrid target must also keep a recurrent snapshot slot for
+    /// each draft (Qwen's Gated DeltaNet layers).
     ///
     /// - Parameters:
     ///   - mainModel: The target model.
@@ -686,18 +687,24 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProcessing {
     ) -> Bool {
         let nativeRewindDepth =
             (mainModel as? any SpeculativeCacheRewindModel)?.maximumNativeTargetCacheRewind ?? 0
-        return nativeRewindDepth >= drafts
-            && KVCacheTree.leaves(in: mainCache).contains { !$0.isAttentionCache }
+        return (nativeRewindDepth >= drafts || !holdsRecurrentState(mainCache))
             && canRewindSpeculativeVerify(mainCache, positions: drafts + 1)
     }
 
+    /// Whether a layer of the cache is recurrent, as in a hybrid target.
+    private static func holdsRecurrentState(_ cache: [KVCache]) -> Bool {
+        KVCacheTree.leaves(in: cache).contains { !$0.isAttentionCache }
+    }
+
     /// Whether a round of `drafts` drafts of this stream verifies in place, as the main cache
-    /// stands now: see ``verifiesInPlace(mainModel:mainCache:drafts:)``.
+    /// stands now: see ``verifiesInPlace(mainModel:mainCache:drafts:)``. Only a hybrid target
+    /// does: a staged round also takes back tokens of a round the stream already committed.
     ///
     /// - Parameter drafts: The most drafts of the round.
     /// - Returns: `true` when the round verifies in place.
     private func verifiesInPlace(drafts: Int) -> Bool {
-        Self.verifiesInPlace(mainModel: mainModel, mainCache: mainCache, drafts: drafts)
+        Self.holdsRecurrentState(mainCache)
+            && Self.verifiesInPlace(mainModel: mainModel, mainCache: mainCache, drafts: drafts)
     }
 
     /// The tightest sliding window among the cache's layers, or `nil` when no layer slides.
@@ -716,11 +723,15 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProcessing {
     ///
     /// A drafter can state a longer block than such a target rewinds: a DFlash 2 draft trained on
     /// 8 positions still drafts for a target that rewinds fewer.
-    static func maximumBlockSize(for cache: [KVCache], of target: any LanguageModel) -> Int {
+    package static func maximumBlockSize(
+        for cache: [KVCache], of target: any LanguageModel
+    ) -> Int {
         let nativeRewindDepth =
             (target as? any SpeculativeCacheRewindModel)?.maximumNativeTargetCacheRewind
-        let isHybrid = KVCacheTree.leaves(in: cache).contains { !$0.isAttentionCache }
-        let limits = [narrowestSlidingWindow(in: cache), isHybrid ? nativeRewindDepth : nil]
+        let limits = [
+            narrowestSlidingWindow(in: cache),
+            holdsRecurrentState(cache) ? nativeRewindDepth : nil,
+        ]
         guard let drafts = limits.compactMap({ $0 }).min() else { return .max }
         return Swift.max(minimumBlockSize, drafts + 1)
     }

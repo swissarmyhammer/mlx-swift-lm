@@ -1,6 +1,7 @@
 // Copyright © 2026 Apple Inc.
 
 import MLX
+import MLXLMTestSupport
 import MLXNN
 import Testing
 

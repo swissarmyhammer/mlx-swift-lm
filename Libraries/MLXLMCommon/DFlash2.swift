@@ -380,22 +380,26 @@ final class DFlash2CandidateSelector: Module {
         _hiddenProjection.wrappedValue = Linear(configuration.hiddenSize, rank, bias: false)
     }
 
-    /// `[B, slots, K, K]` scores: `unary[e, c] + <A[pred] * project(h[e]), B[candidate[e, c]]>`,
-    /// where `pred` is candidate `p` of slot `e - 1`, or the anchor at slot 0.
-    func lattice(
-        candidates: MLXArray, unary: MLXArray, hidden: MLXArray, anchor: MLXArray
-    ) -> MLXArray {
-        let (b, slots, k) = (candidates.dim(0), candidates.dim(1), candidates.dim(2))
-        let predecessorIDs = concatenated(
-            [
-                broadcast(anchor.reshaped(b, 1, 1).asType(candidates.dtype), to: [b, 1, k]),
-                candidates[0..., ..<(slots - 1)],
-            ], axis: 1)
-        let context =
-            predecessorCodebook[predecessorIDs].asType(.float32)
-            * hiddenProjection(hidden).asType(.float32).expandedDimensions(axis: 2)
+    /// The scores of the candidates of each slot, given the token before the slot.
+    ///
+    /// - Parameters:
+    ///   - candidates: The candidates `c` of each slot `e`, `[B, slots, K]`.
+    ///   - unary: Their logits, `[B, slots, K]`.
+    ///   - hidden: The hidden row `h` of each slot, `[B, slots, D]`.
+    /// - Returns: For a slot and the token `t` before it, `[B, 1]`, the scores `[B, K]`:
+    ///   `unary[e, c] + <A[t] * project(h[e]), B[c]>`.
+    func scores(candidates: MLXArray, unary: MLXArray, hidden: MLXArray)
+        -> (_ slot: Int, _ previous: MLXArray) -> MLXArray
+    {
+        let projected = hiddenProjection(hidden).asType(.float32)
         let successors = successorCodebook[candidates].asType(.float32)
-        return unary.expandedDimensions(axis: 2) + matmul(context, successors.swappedAxes(-1, -2))
+        return { slot, previous in
+            let context =
+                self.predecessorCodebook[previous].asType(.float32)
+                * projected[0..., slot ..< (slot + 1)]
+            return unary[0..., slot]
+                + matmul(context, successors[0..., slot].swappedAxes(-1, -2)).squeezed(axis: 1)
+        }
     }
 }
 
@@ -406,7 +410,9 @@ final class DFlash2CandidateSelector: Module {
 /// information between nearby block positions, and a candidate selector walks one coherent path
 /// through the top candidates of each slot. The token embeddings and the vocabulary head are the
 /// target's.
-public final class DFlash2DraftModel: Module, ResumableMTPDrafterModel {
+public final class DFlash2DraftModel: Module, ResumableMTPDrafterModel,
+    StatefulMTPDistributionDrafterModel
+{
     public let configuration: DFlash2Configuration
     public var maximumBlockSize: Int? { configuration.blockSize }
     /// The block Muse Glimmer 1.5 oQ4e decodes fastest with on real agent turns (M5, 5k-28k
@@ -466,6 +472,19 @@ public final class DFlash2DraftModel: Module, ResumableMTPDrafterModel {
             sampler: sampler)
     }
 
+    public func draftBlock(
+        target: any LanguageModel, lastToken: MLXArray, lastHidden: MLXArray,
+        sharedKV: [String: (MLXArray, MLXArray)], positionDeltas: MLXArray?,
+        queryOffset: Int, blockSize: Int, state: inout MTPDrafterState,
+        sampler: any LogitSampler
+    ) -> MLXArray {
+        draftBlockWithLogits(
+            target: target, lastToken: lastToken, lastHidden: lastHidden, sharedKV: sharedKV,
+            positionDeltas: positionDeltas, queryOffset: queryOffset, blockSize: blockSize,
+            state: &state, processor: nil, sampler: sampler
+        ).tokens
+    }
+
     /// Runs the whole trained block and keeps the first `blockSize - 1` drafts: the block positions
     /// attend to each other, so a shorter block would change every draft. Fork: in a causal draft
     /// no position reads a later one, so only the positions of the kept drafts run.
@@ -473,12 +492,12 @@ public final class DFlash2DraftModel: Module, ResumableMTPDrafterModel {
     /// With a ``MTPDrafterState/minimumDraftProbability`` it keeps the drafts before the first one
     /// below the floor, as a chain that stops there, and always the first draft. The block is
     /// drafted by then, so the floor shortens only the verify pass.
-    public func draftBlock(
+    public func draftBlockWithLogits(
         target: any LanguageModel, lastToken: MLXArray, lastHidden _: MLXArray,
         sharedKV _: [String: (MLXArray, MLXArray)], positionDeltas _: MLXArray?,
         queryOffset _: Int, blockSize: Int, state: inout MTPDrafterState,
-        sampler: any LogitSampler
-    ) -> MLXArray {
+        processor: (any LogitProcessor)?, sampler: any LogitSampler
+    ) -> MTPDraftBlockOutput {
         let target = dflashTarget(target)
         let drafts = blockSize - 1
         precondition(
@@ -499,54 +518,80 @@ public final class DFlash2DraftModel: Module, ResumableMTPDrafterModel {
         let hidden = norm(x)[0..., 1 ... drafts]
         let logits = target.draftLogits(hidden).asType(.float32)
         let candidates = Self.topIndices(logits, count: configuration.dflash.selectorTopK)
-        let scores = selector.lattice(
-            candidates: candidates, unary: takeAlong(logits, candidates, axis: -1),
-            hidden: hidden, anchor: anchor)
-        let (tokens, confidences) = Self.walk(
-            candidates: candidates, scores: scores, vocabularySize: target.vocabularySize,
-            sampler: sampler)
-        guard state.minimumDraftProbability > 0, drafts > 1 else { return tokens }
-        let confidence = stacked(confidences)
-        eval(tokens, confidence)
-        let kept = Self.confidentDrafts(
-            confidence.asArray(Float.self), floor: state.minimumDraftProbability)
-        return tokens[0..., ..<kept]
+        return Self.walk(
+            anchor: anchor, logits: logits, candidates: candidates,
+            scores: selector.scores(
+                candidates: candidates, unary: takeAlong(logits, candidates, axis: -1),
+                hidden: hidden),
+            floor: state.minimumDraftProbability, processor: processor, sampler: sampler)
     }
 
-    /// The drafts before the first one whose confidence is below `floor`, and at least one.
-    static func confidentDrafts(_ confidences: [Float], floor: Float) -> Int {
-        Swift.max(1, confidences.prefix { $0 >= floor }.count)
-    }
-
-    /// Walks one path through the lattice: each slot draws among its candidates, scored after
-    /// the previous draw. `candidates` is `[B, slots, K]` and `scores` `[B, slots, K, K]`.
+    /// Walks one path through the candidates: each slot draws among its own, scored after the
+    /// draw before it.
     ///
-    /// - Returns: The drafts, shape `[B, slots]`, and for each slot the probability of its best
-    ///   candidate, the lowest over the batch, as a lazy scalar.
+    /// Where `processor` refuses every candidate of a slot, as a grammar can, the slot draws from
+    /// the other tokens by their plain logits.
+    ///
+    /// Without a processor the walk reads the GPU once, for all the slots, and drops the drafts
+    /// after the floor. A processor sees no draft that the floor drops, thus the walk with one
+    /// reads each slot before it goes on.
+    ///
+    /// - Parameters:
+    ///   - anchor: The token before the first slot, `[B, 1]`.
+    ///   - logits: The logits of each slot, `[B, slots, vocabulary]`.
+    ///   - candidates: The candidates of each slot, `[B, slots, K]`.
+    ///   - scores: The scores `[B, K]` of the candidates of a slot after a token.
+    ///   - floor: The probability of its best token below which a slot ends the walk. Zero walks
+    ///     every slot, and the first slot never ends it.
+    ///   - processor: The processor that shapes the logits of each slot, or `nil`.
+    ///   - sampler: The sampler that draws each draft.
+    /// - Returns: The drafts and the logits each was drawn from.
     static func walk(
-        candidates: MLXArray, scores: MLXArray, vocabularySize: Int, sampler: any LogitSampler
-    ) -> (tokens: MLXArray, confidences: [MLXArray]) {
-        let (rows, slots, k) = (candidates.dim(0), candidates.dim(1), candidates.dim(2))
-        let empty = MLXArray.full([rows, vocabularySize], values: MLXArray(-Float.infinity))
-        var previous = MLXArray.zeros([rows, 1, 1, 1], dtype: .int32)
-        var proposals = [MLXArray]()
+        anchor: MLXArray, logits: MLXArray, candidates: MLXArray,
+        scores: (_ slot: Int, _ previous: MLXArray) -> MLXArray, floor: Float,
+        processor: (any LogitProcessor)?, sampler: any LogitSampler
+    ) -> MTPDraftBlockOutput {
+        var processor = processor
+        let nothing = MLXArray.full(logits[0..., 0].shape, values: MLXArray(-Float.infinity))
+        var tokens = [MLXArray]()
+        var drawnFrom = [MLXArray]()
         var confidences = [MLXArray]()
-        for slot in 0 ..< slots {
-            let slotScores = takeAlong(
-                scores[0..., slot ..< (slot + 1)], broadcast(previous, to: [rows, 1, 1, k]),
-                axis: 2
-            ).reshaped(rows, k)
+        for slot in 0 ..< candidates.dim(1) {
             let slotCandidates = candidates[0..., slot]
-            let token = normalizedMTPColumn(
-                sampler.sample(
-                    logits: putAlong(empty, slotCandidates, values: slotScores, axis: -1))
-            ).asType(.int32)
-            proposals.append(token)
-            confidences.append(MTPDraftBlockOutput.lowestTopProbability(of: slotScores))
-            previous = argMax(slotCandidates .== token, axis: -1).asType(.int32)
-                .reshaped(rows, 1, 1, 1)
+            let slotScores = scores(slot, tokens.last ?? anchor)
+            var row = nothing
+            if processor != nil {
+                // The other tokens keep their order, and the best of them stands no higher than
+                // the last candidate.
+                let slotLogits = logits[0..., slot]
+                let lowest = takeAlong(slotLogits, slotCandidates, axis: -1)
+                    .min(axis: -1, keepDims: true)
+                row = slotLogits - lowest + slotScores.min(axis: -1, keepDims: true)
+            }
+            row = putAlong(row, slotCandidates, values: slotScores, axis: -1)
+            row = processor?.process(logits: row) ?? row
+            if floor > 0, slot > 0 {
+                if processor == nil {
+                    confidences.append(MTPDraftBlockOutput.lowestTopProbability(of: slotScores))
+                } else if MTPDraftBlockOutput.lowestTopProbability(of: row).item(Float.self) < floor
+                {
+                    break
+                }
+            }
+            let token = normalizedMTPColumn(sampler.sample(logits: row)).asType(.int32)
+            processor?.didSample(token: token)
+            tokens.append(token)
+            drawnFrom.append(row)
         }
-        return (concatenated(proposals, axis: 1), confidences)
+        let drafts = concatenated(tokens, axis: 1)
+        guard !confidences.isEmpty else {
+            return MTPDraftBlockOutput(tokens: drafts, processedLogits: stacked(drawnFrom, axis: 1))
+        }
+        let confidence = stacked(confidences)
+        eval(drafts, confidence)
+        let kept = 1 + confidence.asArray(Float.self).prefix { $0 >= floor }.count
+        return MTPDraftBlockOutput(
+            tokens: drafts[0..., ..<kept], processedLogits: stacked(drawnFrom[..<kept], axis: 1))
     }
 
     public func commitDrafterState(

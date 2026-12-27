@@ -135,9 +135,8 @@ struct GuidedTarget {
 
     /// Feeds `tokens` one forward at a time, as plain guided decoding feeds them.
     ///
-    /// One-token forwards take the optimized single-query attention kernel. A forward of several
-    /// tokens on a populated cache is proven against them on the Qwen 3.5 and Inkling 2 targets
-    /// only, which an MTP round verifies in place.
+    /// One-token forwards take the optimized single-query attention kernel. Only a target that a
+    /// drafter drafts for takes several tokens in one forward: see ``verifiesInPlace(tokens:)``.
     ///
     /// - Parameter tokens: The tokens, at least one.
     /// - Returns: The logits of the last token, unevaluated.
@@ -261,10 +260,11 @@ struct GuidedTarget {
     /// The logger of the target.
     private static let logger = MLXLogger(label: "GuidedTarget")
 
-    /// The most tokens one forward of the target's verify holds: its in-place rewind depth and
-    /// the token at its head.
+    /// The most tokens one forward of the target's verify holds: the token at its head, and the
+    /// drafts its recurrent layers rewind and its narrowest sliding layer shows. Unbounded for a
+    /// target with neither.
     var mostVerifiedTokens: Int {
-        ((model as? any SpeculativeCacheRewindModel)?.maximumNativeTargetCacheRewind ?? 0) + 1
+        MTPSpeculativeTokenIterator.maximumBlockSize(for: cache, of: model)
     }
 
     /// Whether a verify of `count` tokens runs in place: each query attends as a one-token

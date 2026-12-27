@@ -2,6 +2,7 @@
 
 import Foundation
 import MLX
+import MLXLMTestSupport
 import MLXNN
 import Testing
 
@@ -151,24 +152,38 @@ struct Qwen4ExpDFlash2Tests {
         #expect(model.model.compiledDecodeSegmentCount > 0)
     }
 
-    @Test("Each draft carries the probability of the best candidate of its slot")
-    func walkGivesTheConfidenceOfEachDraft() {
-        // Two slots of two candidates, scored after each candidate of the slot before. The first
-        // slot takes token 5 at 3 to 1; after it, the second slot takes token 7 at 9 to 1.
-        let candidates = MLXArray([Int32(4), 5, 7, 6]).reshaped(1, 2, 2)
-        let scores = MLXArray([0, log(3), 0, log(3), 0, 0, log(9), 0] as [Float])
-            .reshaped(1, 2, 2, 2)
-        let (tokens, confidences) = DFlash2DraftModel.walk(
-            candidates: candidates, scores: scores, vocabularySize: 8, sampler: ArgMaxSampler())
-        #expect(tokens.flattened().asArray(Int32.self) == [5, 7])
-        #expect(confidences.map { ($0.item(Float.self) * 100).rounded() } == [75, 90])
+    /// Two slots of two candidates over 8 tokens. The first slot takes token 5 at 3 to 1; after
+    /// it, the second slot takes token 7 at 9 to 1, and after token 4 it takes token 6.
+    private static func walk(
+        floor: Float = 0, processor: (any LogitProcessor)? = nil
+    ) -> [Int32] {
+        let logits = MLXArray([0, 1, 2, 3, 9, 9, 0, 0, 0, 3, 2, 1, 0, 0, 9, 9] as [Float])
+        return DFlash2DraftModel.walk(
+            anchor: MLXArray([Int32(0)]).reshaped(1, 1), logits: logits.reshaped(1, 2, 8),
+            candidates: MLXArray([Int32(4), 5, 7, 6]).reshaped(1, 2, 2),
+            scores: { slot, previous in
+                let after5 = previous.item(Int32.self) == 5
+                let scores: [Float] = slot == 0 ? [0, log(3)] : after5 ? [log(9), 0] : [0, 1]
+                return MLXArray(scores).reshaped(1, 2)
+            },
+            floor: floor, processor: processor, sampler: ArgMaxSampler()
+        ).tokens.flattened().asArray(Int32.self)
     }
 
     @Test(
         "A confidence floor keeps the drafts before the first one below it, and at least one",
-        arguments: [(Float(0.4), 4), (0.6, 2), (0.61, 1), (0.95, 1)])
-    func floorKeepsTheConfidentDrafts(floor: Float, kept: Int) {
-        #expect(DFlash2DraftModel.confidentDrafts([0.9, 0.6, 0.4, 0.8], floor: floor) == kept)
+        arguments: [(0, [5, 7]), (0.8, [5, 7]), (0.95, [5])] as [(Float, [Int32])])
+    func floorKeepsTheConfidentDrafts(floor: Float, drafts: [Int32]) {
+        #expect(Self.walk(floor: floor) == drafts)
+    }
+
+    @Test("A slot whose candidates a processor refuses drafts the best token it allows")
+    func walkFollowsAProcessor() {
+        // Without token 5 the second slot follows token 4, and without both candidates of a slot
+        // its other tokens stand in the order of their logits.
+        #expect(Self.walk(processor: SuppressTokensProcessor(tokenIds: [5])) == [4, 6])
+        #expect(Self.walk(processor: SuppressTokensProcessor(tokenIds: [4, 5])) == [3, 6])
+        #expect(Self.walk(processor: SuppressTokensProcessor(tokenIds: [6, 7])) == [5, 1])
     }
 
     /// The greedy drafts of one block after token 4, without context.

@@ -280,6 +280,49 @@ struct GuidedFixtureRun {
     }
 }
 
+/// One guided generation without speculation and one with it, of one prompt on one target.
+struct GuidedFixtureComparison {
+    let plain: GuidedFixtureRun
+    let speculative: GuidedFixtureRun
+
+    /// Runs `schema` after `prompt` on `target`, plainly and with `drafter` in rounds of
+    /// `blockSize` tokens.
+    init(
+        schema: String, prompt: [Int], blockSize: Int,
+        target: any MLXLMCommon.LanguageModel, drafter: any MTPDrafterModel,
+        prefill: PrefillParameters = .init(), image: LMInput.ProcessedImage? = nil
+    ) throws {
+        let fixture = try Qwen35MTPFixture()
+        func run(blockSize: Int?) throws -> GuidedFixtureRun {
+            try GuidedFixtureRun.generate(
+                schema: schema, prompt: prompt, fixture: fixture, blockSize: blockSize,
+                drafter: drafter, target: target, prefill: prefill, image: image)
+        }
+        plain = try run(blockSize: nil)
+        speculative = try run(blockSize: blockSize)
+    }
+
+    /// The comparison on the target and the drafter of `vision`.
+    init(
+        schema: String, prompt: [Int], blockSize: Int, vision: Qwen35VLMMTPFixture,
+        prefill: PrefillParameters = .init(), image: LMInput.ProcessedImage? = nil
+    ) throws {
+        try self.init(
+            schema: schema, prompt: prompt, blockSize: blockSize, target: vision.target,
+            drafter: vision.drafter, prefill: prefill, image: image)
+    }
+
+    /// Whether the speculative generation drafted, wrote the plain output and fell back from
+    /// nothing.
+    var speculatedToThePlainOutput: Bool {
+        !plain.text.isEmpty && speculative.text == plain.text
+            && speculative.tokenCount == plain.tokenCount
+            && speculative.incomplete == plain.incomplete
+            && speculative.sink.draftedTokenCount > 0
+            && speculative.sink.speculationFallbacks.isEmpty
+    }
+}
+
 /// The fixture's target as two FoundationModels models over ``ToolCallAlphabetTokenizer``: one
 /// that decodes plainly, and one with the fixture's MTP drafter.
 @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)

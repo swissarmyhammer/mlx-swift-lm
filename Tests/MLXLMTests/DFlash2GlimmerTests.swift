@@ -2,6 +2,7 @@
 
 import Foundation
 import MLX
+import MLXLMTestSupport
 import MLXNN
 import Testing
 
@@ -45,10 +46,6 @@ private let glimmerDraftJSON = """
     }
     """
 
-/// The draft of the tiny Muse Glimmer target of `MuseGlimmerForwardTests`: 5 layers of width 32.
-private let tinyDraftJSON = TinyDFlash2Draft.json(
-    hiddenSize: 32, targetLayers: 5, taps: [1, 3], isCausal: false)
-
 @Suite("DFlash 2 draft for Muse Glimmer", .serialized)
 struct DFlash2GlimmerTests {
 
@@ -78,13 +75,15 @@ struct DFlash2GlimmerTests {
 
     @Test("A draft trained on blocks smaller than 8 prefers its whole trained block")
     func smallDraftPrefersItsTrainedBlock() throws {
-        let model = DFlash2DraftModel(try TinyDFlash2Draft.configuration(tinyDraftJSON))
+        let model = DFlash2DraftModel(
+            try TinyDFlash2Draft.configuration(MuseGlimmerTinyModels.draftJSON))
         #expect(model.preferredBlockSize == 4)
     }
 
     @Test("A sliding-window draft without a window is refused")
     func slidingDraftNeedsWindow() throws {
-        let json = tinyDraftJSON.replacingOccurrences(of: "\"sliding_window\": 8,", with: "")
+        let json = MuseGlimmerTinyModels.draftJSON.replacingOccurrences(
+            of: "\"sliding_window\": 8,", with: "")
         let configuration = try TinyDFlash2Draft.configuration(json)
         #expect(configuration.slidingWindow == nil)
         #expect(throws: ModelFactoryError.self) {
@@ -125,7 +124,7 @@ struct DFlash2GlimmerTests {
         await DFlash2DraftRegistration.register()
         let registry = MTPDrafterTypeRegistry.shared
         let model = try await registry.createModel(
-            configuration: Data(tinyDraftJSON.utf8), modelType: "qwen3")
+            configuration: Data(MuseGlimmerTinyModels.draftJSON.utf8), modelType: "qwen3")
         #expect(model is DFlash2DraftModel)
         let target = try MuseGlimmerForwardTests.model()
         #expect(MTPDrafterRegistration.dflash2.drafts(for: target))
@@ -166,7 +165,7 @@ struct DFlash2GlimmerTests {
     func greedySpeculationMatchesPlainDecoding(promptLength: Int, maxTokens: Int) throws {
         MLXRandom.seed(29)
         let target = try MuseGlimmerForwardTests.model()
-        let drafter = try TinyDFlash2Draft.model(tinyDraftJSON)
+        let drafter = try TinyDFlash2Draft.model(MuseGlimmerTinyModels.draftJSON)
         eval(target)
         try drafter.validateCompatibility(with: target)
 
@@ -201,7 +200,7 @@ struct DFlash2GlimmerTests {
     func aWarmTurnStartsTheDraftCold(suffixLength: Int, stepSize: Int) throws {
         MLXRandom.seed(29)
         let target = try MuseGlimmerForwardTests.model()
-        let drafter = try TinyDFlash2Draft.model(tinyDraftJSON)
+        let drafter = try TinyDFlash2Draft.model(MuseGlimmerTinyModels.draftJSON)
         eval(target)
         let tokens = (0 ..< (12 + suffixLength)).map { Int32(($0 * 7 + 3) % 60) }
         var parameters = GenerateParameters(maxTokens: 20, temperature: 0)
@@ -237,7 +236,7 @@ struct DFlash2GlimmerTests {
     func chunkedPrefillKeepsEveryContextRow(stepSize: Int) throws {
         MLXRandom.seed(29)
         let target = try MuseGlimmerForwardTests.model()
-        let drafter = try TinyDFlash2Draft.model(tinyDraftJSON)
+        let drafter = try TinyDFlash2Draft.model(MuseGlimmerTinyModels.draftJSON)
         eval(target)
         try TinyDFlash2Draft.expectChunkedPrefillGivesEveryRow(
             to: drafter, target: target, prompt: (0 ..< 23).map { Int32(($0 * 7 + 3) % 60) },
@@ -253,7 +252,7 @@ struct DFlash2GlimmerTests {
     func checkpointPrefillFeedsTheTargetLayers(stepSize: Int) throws {
         MLXRandom.seed(29)
         let target = try MuseGlimmerForwardTests.model()
-        let drafter = try TinyDFlash2Draft.model(tinyDraftJSON)
+        let drafter = try TinyDFlash2Draft.model(MuseGlimmerTinyModels.draftJSON)
         eval(target)
         let prompt = (0 ..< 23).map { ($0 * 7 + 3) % 60 }
         let boundary = 16
