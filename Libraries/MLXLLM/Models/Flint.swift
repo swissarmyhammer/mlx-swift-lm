@@ -1109,7 +1109,7 @@ public class FlintModel: Module, LLMModel, KVCacheDimensionProvider {
     public func prepare(
         _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
     ) throws -> PrepareResult {
-        let text = input.text
+        let text = try input.text.promptRow()
         let layerCaches = cache.isEmpty ? nil : cache
         let processed = try withPreparedCache(cache, lengths: text.sequenceLengths) {
             // asyncEval lets the CPU build the graph of the next chunk while

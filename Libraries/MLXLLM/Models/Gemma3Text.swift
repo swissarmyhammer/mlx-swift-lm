@@ -505,10 +505,9 @@ public class Gemma3TextModel: Module, LLMModel {
         _ input: LMInput, cache: [KVCache], state _: LMOutput.State? = nil,
         prefill: PrefillParameters = .init()
     ) throws -> PrepareResult {
-        let promptTokens = input.text.tokens
-        let promptCount = promptTokens.dim(0)
+        let y = try input.text.promptRow()
 
-        guard promptCount > 0 else {
+        guard y.tokens.size > 0 else {
             print("Warning: Preparing with empty prompt tokens.")
             let emptyToken = MLXArray(Int32(0))[0 ..< 0]
             return .tokens(.init(tokens: emptyToken))
@@ -517,7 +516,6 @@ public class Gemma3TextModel: Module, LLMModel {
         // Prefill through the inner model (no lm_head) to fill the KV cache, handing only
         // the last token to the TokenIterator — skipping the 262k-vocab lm_head over every
         // prompt position is the speedup. Tuned 128 default, capped at the sliding window.
-        let y = input.text
         let processed = try prefill.forEachChunk(
             total: y.tokens.size,
             defaultStepSize: defaultPrefillStepSize,

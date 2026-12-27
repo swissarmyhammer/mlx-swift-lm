@@ -88,7 +88,7 @@ extension LLMModel {
     ) throws -> PrepareResult {
         let stepSize = prefill.resolvedStepSize(
             defaultStepSize: defaultStepSize, maximumStepSize: maximumStepSize)
-        let y = input.text
+        let y = try input.text.promptRow()
         let total = y.tokens.size
 
         // A prompt that fits in one chunk is handed to the iterator whole,

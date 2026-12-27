@@ -2598,7 +2598,7 @@ extension MiniMaxM3Model: VLMModel {
     ) throws -> PrepareResult {
         guard let image = input.image else {
             let stepSize = prefill.resolvedStepSize()
-            let y = input.text
+            let y = try input.text.promptRow()
             let total = y.tokens.size
 
             // A prompt that fits in one chunk goes to the iterator whole, which

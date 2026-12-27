@@ -533,6 +533,7 @@ public enum GenerateError: LocalizedError {
     case unsupportedBatchSize(modelName: String, batchSize: Int)
     case invalidAttentionMask(String)
     case invalidDiffusionConfiguration(String)
+    case unsupportedPromptShape([Int])
 
     public var errorDescription: String? {
         switch self {
@@ -552,6 +553,9 @@ public enum GenerateError: LocalizedError {
             return "Invalid block-diffusion attention mask: \(reason)"
         case .invalidDiffusionConfiguration(let reason):
             return "Invalid block-diffusion configuration: \(reason)"
+        case .unsupportedPromptShape(let shape):
+            return
+                "A prompt is one row of tokens, of shape [N] or [1, N], but this one has shape \(shape)."
         }
     }
 }

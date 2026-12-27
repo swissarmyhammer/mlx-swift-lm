@@ -178,6 +178,40 @@ struct PrefillParametersTests {
         #expect(short.cacheOffsets.allSatisfy { $0 == 5 })
     }
 
+    // MARK: - the shape of a prompt
+
+    /// The first tokens of a greedy decode of `prompt`, and the positions its caches then hold.
+    private static func decode(
+        _ prompt: MLXArray, of model: LlamaModel
+    ) throws -> (tokens: [Int], cacheOffsets: [Int]) {
+        var parameters = GenerateParameters(maxTokens: 4, temperature: 0)
+        parameters.prefill = .init(stepSize: 8)
+        let cache = try model.newCache(parameters: parameters)
+        let iterator = try TokenIterator(
+            input: LMInput(tokens: prompt), model: model, cache: cache, parameters: parameters)
+        return (Array(iterator), cache.map(\.offset))
+    }
+
+    @Test("a prompt with a batch axis of one decodes as the prompt without it", arguments: [5, 25])
+    func promptWithABatchAxis(count: Int) throws {
+        let model = Self.makeModel()
+        let prompt = Self.prompt(count).text.tokens
+        let plain = try Self.decode(prompt, of: model)
+        let batched = try Self.decode(prompt[.newAxis], of: model)
+        #expect(plain.tokens.count == 4)
+        #expect(batched.tokens == plain.tokens)
+        #expect(batched.cacheOffsets == plain.cacheOffsets)
+    }
+
+    @Test("a prompt of two rows is refused, and the error names its shape")
+    func promptOfTwoRows() throws {
+        let rows = Self.prompt(24).text.tokens.reshaped([2, 12])
+        let error = try #require(throws: GenerateError.self) {
+            try Self.decode(rows, of: Self.makeModel())
+        }
+        #expect(error.localizedDescription.contains("[2, 12]"))
+    }
+
     // MARK: - prefix through a real TokenIterator
 
     private static func prompt(_ count: Int) -> LMInput {

@@ -209,6 +209,19 @@ public struct LMInput {
             return Array(repeating: tokens.dim(1), count: tokens.dim(0))
         }
 
+        /// The prompt without a batch axis, which each chunk of a prefill and each forward of
+        /// an iterator adds for itself.
+        ///
+        /// - Returns: The one row of the prompt, of shape `[N]`.
+        /// - Throws: ``GenerateError/unsupportedPromptShape(_:)`` for more than one row.
+        package func promptRow() throws -> Text {
+            guard tokens.ndim != 1 else { return self }
+            guard tokens.ndim == 2, tokens.dim(0) == 1 else {
+                throw GenerateError.unsupportedPromptShape(tokens.shape)
+            }
+            return self[0]
+        }
+
         /// Number of logical sequence positions consumed by one model call.
         /// Batch dimensions do not duplicate the shared cache timeline.
         @inline(__always)
