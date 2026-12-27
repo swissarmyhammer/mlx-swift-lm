@@ -64,9 +64,6 @@ struct Qwen4ExpMappedNGramTables {
     /// - Returns: the concatenated head embeddings, `[B, S, embeddingDimensions]`.
     func lookup(rows: MLXArray) -> MLXArray {
         let parts = storedRows(rows)
-        if rows.dim(1) > GatedDeltaDecodeKernel.mostTokens {
-            eval(parts)
-        }
         let heads =
             quantization.map {
                 dequantized(
@@ -76,17 +73,26 @@ struct Qwen4ExpMappedNGramTables {
         return heads.flattened(start: -2)
     }
 
-    /// The parts of the head-local `rows` as stored, read on the CPU.
+    /// The parts of the head-local `rows` as stored, read on the CPU: at once for a prompt pass,
+    /// and in the graph for a decode step or a verify.
     private func storedRows(_ rows: MLXArray) -> [MLXArray] {
+        let (shards, shardRows) = shardRows(of: rows)
+        return rows.dim(1) > GatedDeltaDecodeKernel.mostTokens
+            ? table.read(shards: shards, rows: shardRows)
+            : table(shards: shards, rows: shardRows)
+    }
+
+    /// The shard of ``table`` that holds each head-local row, and the row in it.
+    private func shardRows(of rows: MLXArray) -> (shards: MLXArray, rows: MLXArray) {
         switch place {
         case .rowShards(let rowsPerShard, let headOffsets):
             Device.withDefaultDevice(.cpu) {
                 let tableRows = rows + headOffsets
                 let shards = floorDivide(tableRows, rowsPerShard)
-                return table(shards: shards, rows: tableRows - shards * rowsPerShard)
+                return (shards, tableRows - shards * rowsPerShard)
             }
         case .heads(let heads):
-            table(shards: heads, rows: rows)
+            (heads, rows)
         }
     }
 }

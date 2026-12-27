@@ -99,6 +99,11 @@ public final class MappedRowTable {
 
         /// The type of the elements of a row.
         let dtype: DType
+
+        /// The address of the first byte of each row, int64.
+        func addresses(shards: MLXArray, rows: MLXArray) -> MLXArray {
+            shardAddresses[shards] + rows * MLXArray(Int64(rowBytes))
+        }
     }
 
     /// The bytes of a shard, in its file and in the region.
@@ -173,10 +178,65 @@ public final class MappedRowTable {
         Device.withDefaultDevice(.cpu) {
             let pageSize = MLXArray(Int64(FilePages.size))
             return parts.map { part in
-                let address = part.shardAddresses[shards] + rows * MLXArray(Int64(part.rowBytes))
+                let address = part.addresses(shards: shards, rows: rows)
                 let page = floorDivide(address, pageSize)
                 return part.runs[page, address - page * pageSize].view(dtype: part.dtype)
             }
+        }
+    }
+
+    /// The rows of each part at `rows` of `shards`, read by several threads before this returns.
+    ///
+    /// A row whose page is not in memory waits for the disk, which serves many reads at a time.
+    /// The threads copy the rows themselves, so rows in memory cost no more than one gather.
+    ///
+    /// The caller keeps the numbers in range: a read past the mapping stops the process.
+    ///
+    /// - Parameters:
+    ///   - shards: The shard of each row, int64, of a shape that broadcasts with `rows`.
+    ///   - rows: The rows in their shards, int64.
+    /// - Returns: The arrays of ``callAsFunction(shards:rows:)``, evaluated.
+    public func read(shards: MLXArray, rows: MLXArray) -> [MLXArray] {
+        let addresses = Device.withDefaultDevice(.cpu) {
+            parts.map { $0.addresses(shards: shards, rows: rows) }
+        }
+        eval(addresses)
+        return zip(parts, addresses).map { part, addresses in
+            copyRows(at: addresses.asArray(Int64.self), of: part, shape: addresses.shape)
+        }
+    }
+
+    /// The threads of a ``read(shards:rows:)``: half of the cores, so that the app and the thread
+    /// that feeds the GPU keep the others. On the 30 cores of an M5 Ultra this also reads a prompt
+    /// pass from the disk faster than 8 threads or 30 do.
+    private static let readerCount = max(1, ProcessInfo.processInfo.activeProcessorCount / 2)
+
+    /// The rows of `part` that start at `addresses` of the region, as an array of `shape` and one
+    /// more axis with the elements of a row.
+    private func copyRows(at addresses: [Int64], of part: Part, shape: [Int]) -> MLXArray {
+        let rowBytes = part.rowBytes
+        // Whole pages, which the GPU takes without a copy.
+        let byteCount =
+            (addresses.count * rowBytes + FilePages.size - 1)
+            / FilePages.size * FilePages.size
+        nonisolated(unsafe) let copy = UnsafeMutableRawBufferPointer.allocate(
+            byteCount: byteCount, alignment: FilePages.size)
+        nonisolated(unsafe) let table = UnsafeRawBufferPointer(mapping.bytes)
+        // Each thread writes rows of its own, and `concurrentPerform` returns when all are done.
+        DispatchQueue.concurrentPerform(iterations: Self.readerCount) { reader in
+            let first = addresses.count * reader / Self.readerCount
+            let end = addresses.count * (reader + 1) / Self.readerCount
+            for row in first ..< end {
+                let start = Int(addresses[row])
+                UnsafeMutableRawBufferPointer(rebasing: copy[(row * rowBytes)...])
+                    .copyMemory(
+                        from: UnsafeRawBufferPointer(rebasing: table[start ..< start + rowBytes]))
+            }
+        }
+        return MLXArray(
+            rawPointer: copy.baseAddress!, shape + [rowBytes / part.dtype.size], dtype: part.dtype
+        ) {
+            copy.deallocate()
         }
     }
 

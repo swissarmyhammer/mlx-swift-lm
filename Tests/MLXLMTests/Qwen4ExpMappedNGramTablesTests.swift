@@ -255,12 +255,15 @@ struct MappedRowTableTests {
                 .reshaped(2, 3)
             let rows = shards * MLXArray(Int64(Self.rowsPerShard)) + rowsInShards
 
-            let found = table(shards: shards, rows: rowsInShards)
-
-            #expect(found.map(\.shape) == [[2, 3, 16], [2, 3, 1]])
-            for (actual, expected) in zip(found, [wide, narrow]) {
-                #expect(actual.dtype == expected.dtype)
-                #expect(arrayEqual(actual, expected[rows]).item(Bool.self))
+            for found in [
+                table(shards: shards, rows: rowsInShards),
+                table.read(shards: shards, rows: rowsInShards),
+            ] {
+                #expect(found.map(\.shape) == [[2, 3, 16], [2, 3, 1]])
+                for (actual, expected) in zip(found, [wide, narrow]) {
+                    #expect(actual.dtype == expected.dtype)
+                    #expect(arrayEqual(actual, expected[rows]).item(Bool.self))
+                }
             }
         }
     }
