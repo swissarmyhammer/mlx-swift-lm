@@ -172,18 +172,8 @@ public enum ParoQuantPreparedCheckpoint {
         let tmpURL = directory.appendingPathComponent(temporaryFileName, isDirectory: false)
         do {
             let estimatedBytes = weights.values.reduce(Int64(0)) { $0 + Int64($1.nbytes) }
-            // The quota-aware importantUsage capacity resolves through the
-            // system's cache-management machinery, which some hosts (CI
-            // runners, VMs) don't provide — it reports nil or 0 there. Fall
-            // back to the statfs-backed value; the guard is advisory, so an
-            // unknown capacity must never veto the write.
-            let capacity = try? directory.resourceValues(forKeys: [
-                .volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey,
-            ])
-            let importantUsage = capacity?.volumeAvailableCapacityForImportantUsage ?? 0
-            let free =
-                importantUsage > 0
-                ? importantUsage : Int64(capacity?.volumeAvailableCapacity ?? 0)
+            // The guard is advisory, so an unknown capacity must never veto the write.
+            let free = Int64(VolumeCapacity.usableFreeSpace(at: directory)?.bytes ?? 0)
             if free > 0, free < estimatedBytes * freeSpaceSafetyFactor {
                 logger.info(
                     "Prepared Checkpoint write skipped — free space \(free)B < \(freeSpaceSafetyFactor)× estimated \(estimatedBytes)B"

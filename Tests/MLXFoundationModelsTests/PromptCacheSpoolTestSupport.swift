@@ -48,8 +48,8 @@ enum PromptCacheSpoolFixtureVolume {
     ///
     /// - Parameter folder: The folder whose volume the store reads. The fixed volume ignores it.
     /// - Returns: ``freeSpace`` under both keys.
-    static func capacity(ofVolumeOf folder: URL) -> ExecutorPromptCacheVolumeCapacity {
-        ExecutorPromptCacheVolumeCapacity(
+    static func capacity(ofVolumeOf folder: URL) -> VolumeCapacity {
+        VolumeCapacity(
             importantUsage: Int64(freeSpace), available: freeSpace)
     }
 }

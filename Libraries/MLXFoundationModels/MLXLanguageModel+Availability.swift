@@ -139,12 +139,12 @@ extension MLXLanguageModel {
     /// distinguish "low" from "unknown". Synchronous because it's just an
     /// `URLResourceValues` lookup -- no I/O.
     public var freeDiskSpaceBytes: Int64? {
-        freeDiskSpaceBytes(reading: ExecutorPromptCacheVolumeCapacity.read(of:))
+        freeDiskSpaceBytes(reading: VolumeCapacity.read(of:))
     }
 
     /// Free bytes on the volume hosting this model's configured weights
     /// location, as `reader` reports them: the
-    /// ``ExecutorPromptCacheVolumeCapacity/usableFreeSpace`` of its reading.
+    /// ``VolumeCapacity/usableFreeSpace`` of its reading.
     ///
     /// The per-model location won't exist until after a download, thus the
     /// reader reads the first extant ancestor (usually the caches directory,
@@ -154,13 +154,9 @@ extension MLXLanguageModel {
     ///   exists. Tests give a reader that reports a fixed volume.
     /// - Returns: the free bytes, or `nil` when the reader throws or reports no
     ///   value under either key.
-    func freeDiskSpaceBytes(reading reader: ExecutorPromptCacheVolumeCapacityReader) -> Int64? {
-        let folder = ExecutorPromptCacheVolumeCapacity.nearestExistingFolder(
-            to: weightsLocation(configuration.name))
-        guard let freeSpace = try? reader(folder).usableFreeSpace else {
-            return nil
-        }
-        return Int64(freeSpace.bytes)
+    func freeDiskSpaceBytes(reading reader: VolumeCapacity.Reader) -> Int64? {
+        VolumeCapacity.usableFreeSpace(at: weightsLocation(configuration.name), reading: reader)
+            .map { Int64($0.bytes) }
     }
 
     // MARK: - Internals

@@ -55,7 +55,7 @@ struct ExecutorPromptCacheSpoolTests: PromptCacheSpoolFixtures, PromptCacheKeyFi
     struct VolumeCapacityCase: Sendable, CustomTestStringConvertible {
 
         /// What the file system reports for the volume.
-        let capacity: ExecutorPromptCacheVolumeCapacity
+        let capacity: VolumeCapacity
 
         /// The free space that the store must take, in bytes.
         let freeSpace: Int
@@ -69,26 +69,26 @@ struct ExecutorPromptCacheSpoolTests: PromptCacheSpoolFixtures, PromptCacheKeyFi
     /// purgeable space unaccounted, the plain value counts.
     static let volumeCapacityCases: [VolumeCapacityCase] = [
         VolumeCapacityCase(
-            capacity: ExecutorPromptCacheVolumeCapacity(
+            capacity: VolumeCapacity(
                 importantUsage: Int64(availableCapacity), available: otherAvailableCapacity),
             freeSpace: availableCapacity,
             testDescription: "a positive important-usage value"),
         VolumeCapacityCase(
-            capacity: ExecutorPromptCacheVolumeCapacity(
+            capacity: VolumeCapacity(
                 importantUsage: 0, available: availableCapacity),
             freeSpace: availableCapacity,
             testDescription: "an important-usage value of zero"),
         VolumeCapacityCase(
-            capacity: ExecutorPromptCacheVolumeCapacity(
+            capacity: VolumeCapacity(
                 importantUsage: nil, available: availableCapacity),
             freeSpace: availableCapacity,
             testDescription: "no important-usage value"),
         VolumeCapacityCase(
-            capacity: ExecutorPromptCacheVolumeCapacity(importantUsage: 0, available: nil),
+            capacity: VolumeCapacity(importantUsage: 0, available: nil),
             freeSpace: 0,
             testDescription: "an important-usage value of zero and no plain value"),
         VolumeCapacityCase(
-            capacity: ExecutorPromptCacheVolumeCapacity(importantUsage: nil, available: nil),
+            capacity: VolumeCapacity(importantUsage: nil, available: nil),
             freeSpace: 0,
             testDescription: "no value under either key"),
     ]

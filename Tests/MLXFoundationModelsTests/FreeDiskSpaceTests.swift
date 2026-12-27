@@ -26,7 +26,7 @@ struct FreeDiskSpaceTests {
             load: { _, _ in throw CocoaError(.featureUnsupported) })
 
         let freeBytes = model.freeDiskSpaceBytes(reading: { _ in
-            ExecutorPromptCacheVolumeCapacity(importantUsage: 0, available: Self.plainFreeSpace)
+            VolumeCapacity(importantUsage: 0, available: Self.plainFreeSpace)
         })
 
         #expect(freeBytes == Int64(Self.plainFreeSpace))

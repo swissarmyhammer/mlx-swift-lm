@@ -157,7 +157,7 @@ actor ExecutorPromptCacheStore {
 
     /// Reads the free space of the volume of the spool folder, for the default
     /// ``diskBudgetBytes``.
-    private let capacityReader: ExecutorPromptCacheVolumeCapacityReader
+    private let capacityReader: VolumeCapacity.Reader
 
     /// One entry whose write to disk has not ended.
     private struct SpillingEntry: ExecutorPromptCacheTierRecord {
@@ -262,8 +262,7 @@ actor ExecutorPromptCacheStore {
         directory: URL,
         writer: @escaping ExecutorPromptCacheFileWriter = ExecutorPromptCacheStore.writeSpillFile,
         staleFolderRoot: URL? = nil,
-        capacityReader: @escaping ExecutorPromptCacheVolumeCapacityReader =
-            ExecutorPromptCacheVolumeCapacity.read(of:)
+        capacityReader: @escaping VolumeCapacity.Reader = VolumeCapacity.read(of:)
     ) {
         self.directory = directory
         self.spoolWriter = ExecutorPromptCacheSpoolWriter(write: writer)
@@ -321,8 +320,8 @@ actor ExecutorPromptCacheStore {
     }
 
     /// The free space of the volume that holds `url`, in bytes: the
-    /// ``ExecutorPromptCacheVolumeCapacity/usableFreeSpace`` of what the
-    /// capacity reader reports. The store logs the key the value comes from.
+    /// ``VolumeCapacity/usableFreeSpace`` of what the capacity reader
+    /// reports. The store logs the key the value comes from.
     ///
     /// The spool folder is not made before the first write, thus the store
     /// reads the nearest folder above `url` that exists. When the value cannot
@@ -332,7 +331,7 @@ actor ExecutorPromptCacheStore {
     /// - Parameter url: the spool folder.
     /// - Returns: the free space in bytes, or zero when it cannot be read.
     private func availableCapacity(ofVolumeOf url: URL) -> Int {
-        let folder = ExecutorPromptCacheVolumeCapacity.nearestExistingFolder(to: url)
+        let folder = VolumeCapacity.nearestExistingFolder(to: url)
         let path = folder.path(percentEncoded: false)
         return Self.byteCountOrZero(of: "the free space of \(path)") {
             guard let freeSpace = try capacityReader(folder).usableFreeSpace else { return nil }
