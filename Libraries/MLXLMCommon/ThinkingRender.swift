@@ -31,6 +31,9 @@ public struct ThinkingRender: Sendable {
     /// The reasoning protocol of the model, or nil when the caller names none.
     private let config: ReasoningConfig?
 
+    /// Whether the render asks the model not to think.
+    private let turnsThinkingOff: Bool
+
     /// The closed block that ends the prompt, or nil when the render closes
     /// none.
     private let closedBlock: String?
@@ -48,6 +51,7 @@ public struct ThinkingRender: Sendable {
     private init(unstatedUnder config: ReasoningConfig?) {
         additionalContext = nil
         closedBlock = nil
+        turnsThinkingOff = false
         self.config = config
     }
 
@@ -76,7 +80,31 @@ public struct ThinkingRender: Sendable {
         }
         additionalContext = context
         self.closedBlock = closedBlock
+        turnsThinkingOff = strategy.turnsThinkingOff(forThinkingEnabled: thinkingEnabled)
         self.config = config
+    }
+
+    /// The components that hold a generation from this render to the
+    /// ``ReasoningConfig/thinkingOffTokenLimit`` of the model.
+    ///
+    /// The limit is an upper bound for a model that thinks although the render
+    /// asked it not to. It reserves no room in `maxTokens`: a generation with a
+    /// smaller token limit ends there.
+    ///
+    /// - Parameter tokenizer: the tokenizer of the model.
+    /// - Returns: the components with the thinking budget, or empty components
+    ///   when thinking is on or the model declares no limit.
+    /// - Throws: ``ThinkingBudgetError`` when the protocol of the model cannot
+    ///   close its reasoning.
+    public func limitingThinking(tokenizer: any Tokenizer) throws -> GenerationComponents {
+        guard turnsThinkingOff, let config, let limit = config.thinkingOffTokenLimit else {
+            return GenerationComponents()
+        }
+        let plan = try ThinkingBudgetPlan(
+            configuration: ThinkingBudgetConfiguration(
+                maximumTokenCount: limit, coversLaterSpans: true),
+            reasoning: config, tokenizer: tokenizer)
+        return GenerationComponents(logitProcessorFactory: { ThinkingBudgetProcessor(plan: plan) })
     }
 
     /// The render of a thinking switch that a caller can leave unset.

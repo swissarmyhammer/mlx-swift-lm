@@ -173,7 +173,8 @@ struct ChatConventionsTests {
     /// protocol it derives from, so the wire syntax cannot drift per family.
     /// Qwen 3.5 also replays reasoning into history, renders thinking off as
     /// a closed block, and sends a named effort level, which change the render
-    /// and not the delimiters.
+    /// and not the delimiters. Inkling 2 also limits its thinking in a turn with
+    /// thinking off, which changes no delimiter.
     @Test func budgetTransitionsAreTheOnlyFamilyDelta() {
         for derived in [QwenReasoningProtocol.qwen3, QwenReasoningProtocol.qwen35] {
             var withoutTransition = derived
@@ -194,6 +195,7 @@ struct ChatConventionsTests {
 
         var inklingWithoutTransition = InklingReasoningProtocol.inkling2
         inklingWithoutTransition.budgetTransition = nil
+        inklingWithoutTransition.thinkingOffTokenLimit = nil
         #expect(inklingWithoutTransition == InklingReasoningProtocol.frames)
         #expect(InklingReasoningProtocol.inkling2.budgetTransition == .immediate)
         #expect(InklingReasoningProtocol.frames.budgetTransition == nil)

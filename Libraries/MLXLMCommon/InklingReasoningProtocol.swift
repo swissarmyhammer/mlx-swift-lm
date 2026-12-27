@@ -49,5 +49,13 @@ public enum InklingReasoningProtocol {
     /// opens its own `<|content_text|>` frame next and closing the frame is the
     /// whole transition. Measured on `Inkling-2-Mini-4bit`: over 20 forced cuts
     /// the model always answered the user and never resumed reasoning.
-    public static let inkling2 = frames.declaringBudgetTransition(.immediate)
+    ///
+    /// The effort `none` is only a hint: in a turn with tools a model of the
+    /// family can still open a thinking frame, and then repeat itself up to the
+    /// token limit. The model thus declares the limit of such a turn.
+    public static let inkling2: ReasoningConfig = {
+        var config = frames.declaringBudgetTransition(.immediate)
+        config.thinkingOffTokenLimit = 1024
+        return config
+    }()
 }

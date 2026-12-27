@@ -140,6 +140,72 @@ struct MTPExecutorTests {
         #expect(turns.speculative.speculated)
     }
 
+    /// The position in the greedy decode of ``prompt`` of the token that opens the reasoning
+    /// of the thinking-off test.
+    private static let openedReasoningIndex = 2
+
+    /// The most tokens the model can think in the thinking-off test.
+    private static let thinkingOffTokenLimit = 4
+
+    /// A tool turn with thinking off whose model opens its reasoning and does not close it.
+    ///
+    /// A model that declares a limit has its reasoning closed there, and a draft past the limit
+    /// is refused. A model that declares none writes its greedy decode.
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    @Test(arguments: [nil, thinkingOffTokenLimit])
+    func aToolTurnWithThinkingOffWritesThePlainTokens(limit: Int?) async throws {
+        let weights = try makeScriptedWeightsDirectory()
+        defer { try? FileManager.default.removeItem(at: weights) }
+        let decode = try await Qwen35MTPFixture().decodeGreedily(
+            prompt: Self.prompt, maxTokens: Self.generatedTokenCount, speculative: false
+        ).tokens
+        let start = decode[Self.openedReasoningIndex]
+        try #require(decode.firstIndex(of: start) == Self.openedReasoningIndex)
+        let end = try #require(
+            (0 ..< Qwen35MTPFixture.vocabularySize).first { !decode.contains($0) })
+        let tokenizer = ScalarTokenizer(vocabularySize: Qwen35MTPFixture.vocabularySize)
+        var config = FixtureReasoningResolver(start: start, end: end, tokenizer: tokenizer)
+            .reasoningConfig.declaringBudgetTransition(.immediate)
+        config.thinkingOffTokenLimit = limit
+        let models = try Qwen35MTPFixture.makeLanguageModels(
+            weights: weights, capabilities: [.reasoning, .toolCalling],
+            resolver: FixtureReasoningResolver(reasoningConfig: config))
+        let request = makeExecutorRequest(
+            transcript: Transcript(entries: [
+                .prompt(
+                    Transcript.Prompt(
+                        segments: [
+                            .text(
+                                Transcript.TextSegment(
+                                    content: models.fixture.text(for: Self.prompt)))
+                        ],
+                        responseFormat: nil))
+            ]),
+            enabledTools: [
+                Transcript.ToolDefinition(
+                    name: "lookup", description: "Looks up text.",
+                    parameters: String.generationSchema)
+            ],
+            generationOptions: Self.greedy,
+            contextOptions: ContextOptions(reasoningLevel: .custom("no_think")))
+
+        let plain = try await MTPExecutorTurns.respond(to: request, model: models.plain)
+        let speculative = try await MTPExecutorTurns.respond(
+            to: request, model: models.speculative)
+
+        let thoughtStart = Self.openedReasoningIndex + 1
+        let thought = decode[thoughtStart...].prefix(limit ?? decode.count)
+        #expect(plain.failure == nil)
+        #expect(speculative.failure == nil)
+        #expect(
+            plain.reasoningText
+                == tokenizer.decode(tokenIds: Array(thought), skipSpecialTokens: false))
+        #expect(speculative.reasoningText == plain.reasoningText)
+        #expect(speculative.responseText == plain.responseText)
+        #expect(speculative.usage == plain.usage)
+        #expect(speculative.speculated)
+    }
+
     /// Phase 1 of think-then-call speculates; phase 2, the grammar pass, starts from the
     /// prompt and the reasoning tokens alone, so the drafter state of phase 1 does not reach
     /// it: the grammar pass primes a new drafter state, and writes what it writes after plain

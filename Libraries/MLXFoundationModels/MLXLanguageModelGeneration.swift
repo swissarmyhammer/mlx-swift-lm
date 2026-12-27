@@ -391,6 +391,7 @@ extension MLXLanguageModel.Executor {
             reasoningEntryID: reasoningEntryID,
             promptCache: promptCache,
             speculation: speculation,
+            components: try toolAwareRender.limitingThinking(tokenizer: context.tokenizer),
             context: context,
             channel: channel)
 
@@ -454,7 +455,7 @@ extension MLXLanguageModel.Executor {
     /// its own ledger in (see ``runGuidedLoop(input:checkpointBoundaries:grammar:maxTokens:promptCache:speculation:sampling:context:onText:)``).
     /// The think-then-call phase before it plans from the cache of the
     /// session and checks its own ledger in, as a plain pass does (see
-    /// ``runToolCallReasoningPhase(input:checkpointBoundaries:config:primedInside:maxTokens:requestedTemperature:samplingConfiguration:reasoningEntryID:responseEntryID:promptCache:speculation:context:channel:)``).
+    /// ``runToolCallReasoningPhase(input:checkpointBoundaries:config:primedInside:maxTokens:requestedTemperature:samplingConfiguration:reasoningEntryID:responseEntryID:promptCache:speculation:components:context:channel:)``).
     /// The prompt of the grammar phase is the prompt of the reasoning phase
     /// and its reasoning -- the tokens the model wrote in the place of the
     /// render when the plan of the reasoning phase spliced past a committed
@@ -571,6 +572,7 @@ extension MLXLanguageModel.Executor {
                 responseEntryID: entryID,
                 promptCache: promptCache,
                 speculation: speculation,
+                components: try toolAwareRender.limitingThinking(tokenizer: context.tokenizer),
                 context: context, channel: channel)
             reasoningTokenIDs = phase1.tokenIDs
             splicedPrompt = phase1.splicedPrompt
@@ -981,6 +983,8 @@ extension MLXLanguageModel.Executor {
     ///     takes its checkpoints.
     ///   - promptCache: the slot of the session.
     ///   - speculation: the MTP drafter of the pass, or nil.
+    ///   - components: the logit processors of the pass beside those of
+    ///     `parameters`.
     ///   - context: the loaded model context.
     ///   - consume: reads the token stream of the generation. It takes the
     ///     task as well, to stop the generation when the pass needs no more
@@ -992,7 +996,7 @@ extension MLXLanguageModel.Executor {
         input: LMInput, parameters: GenerateParameters, decoder: (any TokenStreamDecoder)?,
         checkpointBoundaries: ExecutorCheckpointBoundaries,
         promptCache: ExecutorPromptCacheSlot, speculation: MTPSpeculation?,
-        context: ModelContext,
+        components: GenerationComponents = .init(), context: ModelContext,
         consume: (
             _ stream: AsyncStream<TokenGeneration>, _ task: Task<[Int], Never>
         ) async throws -> Void
@@ -1012,6 +1016,7 @@ extension MLXLanguageModel.Executor {
                 decoder: decoder,
                 speculation: speculation,
                 mtpContinuation: plan?.drafterState,
+                components: components,
                 preparedState: preparedState,
                 handOff: handOff)
         } consume: { stream, task in
@@ -1031,6 +1036,7 @@ extension MLXLanguageModel.Executor {
         reasoningEntryID: ReasoningEntryID,
         promptCache: ExecutorPromptCacheSlot,
         speculation: MTPSpeculation?,
+        components: GenerationComponents,
         context: ModelContext,
         channel: LanguageModelExecutorGenerationChannel
     ) async throws -> AllowedToolGenerationResult {
@@ -1052,7 +1058,7 @@ extension MLXLanguageModel.Executor {
         try await runProtocolPass(
             input: input, parameters: parameters, decoder: protocolDecoder,
             checkpointBoundaries: checkpointBoundaries, promptCache: promptCache,
-            speculation: speculation, context: context
+            speculation: speculation, components: components, context: context
         ) { stream, task in
             var passStop = ProtocolPassStop()
             for await generation in stream {
@@ -2273,6 +2279,7 @@ extension MLXLanguageModel.Executor {
     ///   - responseEntryID: The transcript entry id for response events
     ///   - promptCache: The session's prompt-cache slot
     ///   - speculation: The MTP drafter the phase speculates with, or nil
+    ///   - components: The logit processors that limit the reasoning
     ///   - context: The loaded model context
     ///   - channel: The channel to send reasoning events into
     /// - Returns: The reasoning tokens, whether the reasoning closed, and the prompt tokens the
@@ -2290,6 +2297,7 @@ extension MLXLanguageModel.Executor {
         responseEntryID: ResponseEntryID,
         promptCache: ExecutorPromptCacheSlot,
         speculation: MTPSpeculation?,
+        components: GenerationComponents,
         context: ModelContext,
         channel: LanguageModelExecutorGenerationChannel
     ) async throws -> ToolCallReasoningPhaseOutcome {
@@ -2308,7 +2316,7 @@ extension MLXLanguageModel.Executor {
         let plan = try await runProtocolPass(
             input: input, parameters: parameters, decoder: nil,
             checkpointBoundaries: checkpointBoundaries, promptCache: promptCache,
-            speculation: speculation, context: context
+            speculation: speculation, components: components, context: context
         ) { stream, task in
             for await generation in stream {
                 try Task.checkCancellation()

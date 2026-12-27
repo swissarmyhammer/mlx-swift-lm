@@ -262,6 +262,28 @@ final class ThinkingBudgetTests: XCTestCase {
         XCTAssertEqual(sample(&processor, modelToken: ascii("Z")), ascii("\n"))
     }
 
+    func testALaterSpanGetsWhatTheFirstOneLeft() throws {
+        var processor = try makeProcessorOfAllSpans(budget: 3)
+        processor.prompt(tokens("assistant\n"))
+
+        XCTAssertEqual(write("<think>A</think>", with: &processor), "<think>A</think>")
+        // Two tokens are left, thus the end replaces the rest of the thought.
+        XCTAssertEqual(write("text<think>BCDDDDDDDD", with: &processor), "text<think>BC</think>")
+        XCTAssertEqual(write("text", with: &processor), "text")
+        XCTAssertFalse(processor.didStandDown)
+    }
+
+    func testALaterSpanOfAnExhaustedBudgetClosesAtOnce() throws {
+        var processor = try makeProcessorOfAllSpans(budget: 1)
+        processor.prompt(tokens("assistant\n<think>"))
+
+        XCTAssertEqual(write("ABBBBBBBB", with: &processor), "A</think>")
+        for _ in 0 ..< 3 {
+            XCTAssertEqual(write("text<think>CCCCCCCC", with: &processor), "text<think></think>")
+        }
+        XCTAssertFalse(processor.didStandDown)
+    }
+
     func testComponentsProduceFreshBudgetStateForEveryGeneration() throws {
         let components = try GenerationComponents().applyingThinkingBudget(
             ThinkingBudgetConfiguration(maximumTokenCount: 1),
@@ -692,6 +714,24 @@ final class ThinkingBudgetTests: XCTestCase {
             configuration: ThinkingBudgetConfiguration(maximumTokenCount: budget),
             reasoning: reasoning,
             tokenizer: tokenizer)
+    }
+
+    /// A processor whose budget covers every reasoning span together and closes a span with
+    /// its end delimiter alone.
+    private func makeProcessorOfAllSpans(budget: Int) throws -> ThinkingBudgetProcessor {
+        try ThinkingBudgetProcessor(
+            configuration: ThinkingBudgetConfiguration(
+                maximumTokenCount: budget, transitionOverride: .immediate,
+                coversLaterSpans: true),
+            reasoning: reasoning, tokenizer: tokenizer)
+    }
+
+    /// The text the processor lets through when the model wants to write `text`.
+    private func write(_ text: String, with processor: inout ThinkingBudgetProcessor) -> String {
+        let written = tokenizer.encode(text: text, addSpecialTokens: false).map {
+            sample(&processor, modelToken: $0)
+        }
+        return tokenizer.decode(tokenIds: written, skipSpecialTokens: false)
     }
 
     private func tokens(_ text: String) -> MLXArray {

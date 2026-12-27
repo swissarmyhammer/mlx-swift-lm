@@ -360,24 +360,86 @@ struct InklingExecutorToolLoopTests {
             second.reusedTokenCount == first.promptTokenCount + Self.written(turn).count)
     }
 
+    /// The most tokens the model can think in a turn with thinking off.
+    private static let thinkingOffTokenLimit =
+        InklingReasoningProtocol.inkling2.thinkingOffTokenLimit ?? 0
+
+    /// `count` tokens of the reasoning of ``loop``.
+    private static func thought(_ count: Int) -> [Int] {
+        Array(repeating: tokenizer.token(loop.reasoning), count: count)
+    }
+
+    @Test(
+        "with thinking off a thought that does not end is closed, and the model calls the tool",
+        arguments: [false, true])
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    func withThinkingOffAThoughtWithoutEndIsClosed(thinksAgain: Bool) async throws {
+        let limit = Self.thinkingOffTokenLimit
+        // The script goes on by its position, thus the frame end the limit forces takes the
+        // place of the last token of each thought.
+        let opening = Self.loop.tokens(.messageModel, .contentThinking)
+        let script =
+            opening + Self.thought(limit + 1) + (thinksAgain ? opening + Self.thought(1) : [])
+            + Self.loop.callFrame("Rome") + Self.loop.tokens(.endSampling)
+
+        let pass = try await Self.respondOnce(
+            rounds: [script], reasoningLevel: .custom("no_think"))
+
+        #expect(pass.reasoningText == String(repeating: Self.loop.reasoning, count: limit))
+        #expect(pass.toolCallNames == [InklingWeatherToolLoop.toolName])
+        #expect(pass.responseText.isEmpty)
+    }
+
+    @Test("with thinking on the model thinks as long as it wants")
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    func withThinkingOnTheModelThinksAsLongAsItWants() async throws {
+        let count = Self.thinkingOffTokenLimit * 2
+        let script =
+            Self.loop.tokens(.messageModel, .contentThinking) + Self.thought(count)
+            + Self.loop.tokens(.endMessage) + Self.loop.callFrame("Rome")
+            + Self.loop.tokens(.endSampling)
+
+        let pass = try await Self.respondOnce(rounds: [script], reasoningLevel: .moderate)
+
+        #expect(pass.reasoningText == String(repeating: Self.loop.reasoning, count: count))
+        #expect(pass.toolCallNames == [InklingWeatherToolLoop.toolName])
+    }
+
+    @Test("with thinking off a required pass closes a thought that does not end, then calls")
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    func withThinkingOffARequiredPassClosesAThoughtWithoutEnd() async throws {
+        let limit = Self.thinkingOffTokenLimit
+        let call = Self.loop.callFrame("Rome") + Self.loop.tokens(.endSampling)
+
+        let pass = try await Self.respondOnce(
+            rounds: [Self.thought(limit * 2), call], reasoningLevel: .custom("no_think"),
+            toolCallingMode: .required)
+
+        #expect(pass.reasoningText == String(repeating: Self.loop.reasoning, count: limit))
+        #expect(pass.toolCallNames == [InklingWeatherToolLoop.toolName])
+    }
+
     // MARK: - Required tool mode
 
     /// The arguments of the weather call for Rome, as the executor streams them.
     private static let romeArguments = #"{"\#(InklingWeatherToolLoop.cityArgument)":"Rome"}"#
 
-    /// A required pass of a fresh session of a model that writes `rounds`.
+    /// One pass of a fresh session of a model that writes `rounds`.
     ///
     /// - Parameters:
     ///   - rounds: the tokens each generation of the pass writes, in order.
     ///   - capabilities: the capabilities the model declares.
     ///   - reasoningLevel: the reasoning level of the request.
     ///   - toolCallFormat: the tool-call format of the model.
+    ///   - toolCallingMode: the tool mode of the request.
     /// - Returns: what the pass streamed.
     /// - Throws: the error of the executor.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    private static func respondRequired(
-        rounds: [[Int]], capabilities: [LanguageModelCapabilities.Capability],
-        reasoningLevel: ContextOptions.ReasoningLevel?, toolCallFormat: ToolCallFormat = .inkling
+    private static func respondOnce(
+        rounds: [[Int]],
+        capabilities: [LanguageModelCapabilities.Capability] = [.reasoning, .toolCalling],
+        reasoningLevel: ContextOptions.ReasoningLevel?, toolCallFormat: ToolCallFormat = .inkling,
+        toolCallingMode: GenerationOptions.ToolCallingMode = .allowed
     ) async throws -> ScriptedPassResult {
         let weights = try makeScriptedWeightsDirectory()
         defer { try? FileManager.default.removeItem(at: weights) }
@@ -387,8 +449,8 @@ struct InklingExecutorToolLoopTests {
         let store = PromptCacheTestStore.withoutWrites(folderNamed: "InklingExecutorToolLoop")
         return try await ScriptedExecutorPass.respond(
             to: request(
-                firstEntries(sessionID: "inkling-required-\(UUID().uuidString)"),
-                reasoningLevel: reasoningLevel, toolCallingMode: .required),
+                firstEntries(sessionID: "inkling-one-pass-\(UUID().uuidString)"),
+                reasoningLevel: reasoningLevel, toolCallingMode: toolCallingMode),
             model: model, inside: store)
     }
 
@@ -404,9 +466,8 @@ struct InklingExecutorToolLoopTests {
             + Self.loop.tokens(.endMessage)
         let call = Self.loop.callFrame("Rome") + Self.loop.tokens(.endSampling)
 
-        let pass = try await Self.respondRequired(
-            rounds: [thinking, call], capabilities: [.reasoning, .toolCalling],
-            reasoningLevel: .moderate)
+        let pass = try await Self.respondOnce(
+            rounds: [thinking, call], reasoningLevel: .moderate, toolCallingMode: .required)
 
         #expect(pass.reasoningText == Self.loop.reasoning)
         #expect(pass.toolCallNames == [InklingWeatherToolLoop.toolName])
@@ -424,8 +485,9 @@ struct InklingExecutorToolLoopTests {
             + Self.loop.tokens(.endMessage)
         let call = Self.loop.callFrame("Rome") + Self.loop.tokens(.endSampling)
 
-        let pass = try await Self.respondRequired(
-            rounds: [thinking, call], capabilities: [.toolCalling], reasoningLevel: nil)
+        let pass = try await Self.respondOnce(
+            rounds: [thinking, call], capabilities: [.toolCalling], reasoningLevel: nil,
+            toolCallingMode: .required)
 
         #expect(pass.reasoningText == Self.loop.reasoning)
         #expect(pass.toolCallNames == [InklingWeatherToolLoop.toolName])
@@ -439,9 +501,9 @@ struct InklingExecutorToolLoopTests {
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     func aRequiredPassOfAnUnsupportedFrameProtocolThrows(format: ToolCallFormat) async throws {
         do {
-            let pass = try await Self.respondRequired(
+            let pass = try await Self.respondOnce(
                 rounds: [Self.loop.callFrame("Rome")], capabilities: [.toolCalling],
-                reasoningLevel: nil, toolCallFormat: format)
+                reasoningLevel: nil, toolCallFormat: format, toolCallingMode: .required)
             Issue.record("expected a refusal, the pass called \(pass.toolCallNames)")
         } catch let error as LanguageModelError {
             guard case .unsupportedCapability(let unsupported) = error else {

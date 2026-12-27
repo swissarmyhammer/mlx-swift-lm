@@ -104,7 +104,8 @@ public enum ThinkingBudgetDiagnostic: Sendable, Equatable {
 /// ``GenerateParameters/maxTokens``; callers must leave room for the transition
 /// and the final answer in their overall generation limit.
 public struct ThinkingBudgetConfiguration: Sendable, Equatable {
-    /// Maximum number of model-selected tokens allowed inside a reasoning span.
+    /// Maximum number of model-selected tokens allowed inside a reasoning span,
+    /// or inside all of them together with ``coversLaterSpans``.
     /// Zero closes a prompt-primed reasoning span before it generates content.
     public let maximumTokenCount: Int
 
@@ -128,10 +129,19 @@ public struct ThinkingBudgetConfiguration: Sendable, Equatable {
     /// closes the span with the model's own end delimiter and adds nothing else.
     public let transitionOverride: ReasoningBudgetTransition?
 
+    /// Whether the budget covers every reasoning span of a generation together.
+    ///
+    /// A model whose messages are frames can open a second reasoning span after
+    /// the first one closed. With `true`, that span gets only what the spans
+    /// before it left of the budget, and closes at once when nothing is left.
+    /// With `false`, the default, the budget ends with the first span.
+    public let coversLaterSpans: Bool
+
     public init(
         maximumTokenCount: Int,
         minimumAnswerTokenCount: Int = 1,
-        transitionOverride: ReasoningBudgetTransition? = nil
+        transitionOverride: ReasoningBudgetTransition? = nil,
+        coversLaterSpans: Bool = false
     ) throws {
         guard maximumTokenCount >= 0 else {
             throw ThinkingBudgetError.invalidMaximumTokenCount(maximumTokenCount)
@@ -142,6 +152,7 @@ public struct ThinkingBudgetConfiguration: Sendable, Equatable {
         self.maximumTokenCount = maximumTokenCount
         self.minimumAnswerTokenCount = minimumAnswerTokenCount
         self.transitionOverride = transitionOverride
+        self.coversLaterSpans = coversLaterSpans
     }
 }
 
@@ -247,7 +258,7 @@ public struct ThinkingBudgetProcessor: LogitProcessor {
         emittedReasoningTokenCount = 0
         finalizedEmittedTokens = false
         state =
-            boundaries.isInsideReasoning && plan.configuration.maximumTokenCount == 0
+            boundaries.isInsideReasoning && remainingTokenCount == 0
             ? .forcing(index: 0)
             : .observing
     }
@@ -258,10 +269,9 @@ public struct ThinkingBudgetProcessor: LogitProcessor {
             return constrain(logits, to: [plan.forcedTransitionTokenIDs[index]])
 
         case .observing:
-            let remaining = plan.configuration.maximumTokenCount - reasoningTokenCount
             guard
                 let continuation = boundaries.requiredEndContinuation(
-                    remainingReasoningTokens: remaining)
+                    remainingReasoningTokens: remainingTokenCount)
             else { return logits }
             return constrain(logits, to: continuation, preservingAllowedLogits: true)
 
@@ -279,8 +289,8 @@ public struct ThinkingBudgetProcessor: LogitProcessor {
     /// inside the lag window. Once the budget comes within
     /// `ThinkingBudgetPlan.exactTrackingWindow` tokens the processor drains
     /// completely, accepting one stall per token, and stays exact through the
-    /// forced transition. After the reasoning span closes it stops reading
-    /// tokens altogether.
+    /// forced transition. After the last reasoning span of the budget closes it
+    /// stops reading tokens altogether.
     public mutating func didSample(token: MLXArray) {
         if case .finished = state { return }
 
@@ -309,14 +319,23 @@ public struct ThinkingBudgetProcessor: LogitProcessor {
         finalizedEmittedTokens = true
     }
 
+    /// The reasoning tokens the model can still write.
+    private var remainingTokenCount: Int {
+        plan.configuration.maximumTokenCount - reasoningTokenCount
+    }
+
+    /// The state after a reasoning span closed.
+    private var stateAfterSpan: State {
+        plan.configuration.coversLaterSpans ? .observing : .finished
+    }
+
     /// Whether the state machine must see every sampled token immediately.
     ///
     /// True whenever a transition is in progress, and once the remaining budget
     /// is small enough that a decision could fall inside the deferred window.
     private var needsExactTracking: Bool {
         guard case .observing = state, !boundaries.awaitsPayload else { return true }
-        let remaining = plan.configuration.maximumTokenCount - reasoningTokenCount
-        return remaining <= deferredTokens.count + plan.exactTrackingWindow
+        return remainingTokenCount <= deferredTokens.count + plan.exactTrackingWindow
     }
 
     /// Whether the boundary detokenizer is being fed.
@@ -329,8 +348,7 @@ public struct ThinkingBudgetProcessor: LogitProcessor {
     /// boundary it answers exactly as a stream-long detokenizer would.
     private var tracksTextBoundaries: Bool {
         guard case .observing = state else { return true }
-        return plan.configuration.maximumTokenCount - reasoningTokenCount
-            <= plan.exactTrackingWindow
+        return remainingTokenCount <= plan.exactTrackingWindow
     }
 
     private mutating func consume(_ tokenID: Int) {
@@ -347,15 +365,17 @@ public struct ThinkingBudgetProcessor: LogitProcessor {
             }
 
             let nextIndex = index + 1
-            state =
-                nextIndex == plan.forcedTransitionTokenIDs.count
-                ? .finished
-                : .forcing(index: nextIndex)
+            guard nextIndex == plan.forcedTransitionTokenIDs.count else {
+                state = .forcing(index: nextIndex)
+                return
+            }
+            // The tracker did not see the forced tokens, which closed the span.
+            boundaries.reset(with: [])
+            state = stateAfterSpan
 
         case .observing:
             if let required = boundaries.requiredEndContinuation(
-                remainingReasoningTokens:
-                    plan.configuration.maximumTokenCount - reasoningTokenCount),
+                remainingReasoningTokens: remainingTokenCount),
                 !required.contains(tokenID)
             {
                 standDown(expectedTokenIDs: required, sampledTokenID: tokenID)
@@ -365,25 +385,21 @@ public struct ThinkingBudgetProcessor: LogitProcessor {
             let wasInsideReasoning = boundaries.isInsideReasoning
             let observation = boundaries.observe(tokenID)
             let completesText = trackTextBoundary(tokenID)
+            reasoningTokenCount += observation.committedReasoningTokenCount
 
             guard !observation.endedReasoning else {
-                state = .finished
+                state = stateAfterSpan
                 return
             }
 
             guard wasInsideReasoning else {
-                if observation.startedReasoning
-                    && plan.configuration.maximumTokenCount == 0
-                {
+                if observation.startedReasoning && remainingTokenCount <= 0 {
                     state = .forcing(index: 0)
                 }
                 return
             }
 
-            reasoningTokenCount += observation.committedReasoningTokenCount
-            guard reasoningTokenCount >= plan.configuration.maximumTokenCount else {
-                return
-            }
+            guard remainingTokenCount <= 0 else { return }
 
             // A proper prefix of a natural end has reached the boundary. Leave
             // the processor observing: process(logits:) now constrains sampling
@@ -398,7 +414,7 @@ public struct ThinkingBudgetProcessor: LogitProcessor {
             let observation = boundaries.observe(tokenID)
             let completesText = trackTextBoundary(tokenID)
             guard !observation.endedReasoning else {
-                state = .finished
+                state = stateAfterSpan
                 return
             }
             if completesText {

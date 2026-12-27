@@ -123,12 +123,22 @@ public enum ReasoningPromptStrategy: Sendable, Equatable {
     /// - Returns: the block of ``ThinkingOffRender/closedBlock(_:)`` when the
     ///   preference turns thinking off, else `nil`.
     public func closedBlock(forThinkingEnabled thinkingEnabled: Bool?) -> String? {
-        guard case .templateFlag(_, let defaultOn, .closedBlock(let block)) = self,
-            !(thinkingEnabled ?? defaultOn)
+        guard case .templateFlag(_, _, .closedBlock(let block)) = self,
+            turnsThinkingOff(forThinkingEnabled: thinkingEnabled)
         else {
             return nil
         }
         return block
+    }
+
+    /// Whether a "thinking enabled" preference turns thinking off.
+    ///
+    /// - Parameter thinkingEnabled: `true` / `false` to force thinking on / off,
+    ///   `nil` when the caller expressed no preference.
+    /// - Returns: `true` when the prompt asks the model not to think.
+    func turnsThinkingOff(forThinkingEnabled thinkingEnabled: Bool?) -> Bool {
+        guard case .templateFlag(_, let defaultOn, _) = self else { return false }
+        return !(thinkingEnabled ?? defaultOn)
     }
 }
 
@@ -230,6 +240,18 @@ public struct ReasoningConfig: Sendable, Equatable {
     /// How this model safely transitions to its answer when a reasoning budget
     /// is exhausted, or `nil` when hard budget enforcement is unsupported.
     public var budgetTransition: ReasoningBudgetTransition?
+
+    /// The most tokens the model can think in one turn that asked for no
+    /// thinking, or `nil` when its template keeps thinking off.
+    ///
+    /// Some templates state "off" only as a hint: the prompt names an effort,
+    /// and the model can still open a reasoning span and not leave it. Declare
+    /// the limit for such a model, together with a ``budgetTransition``. A turn
+    /// with thinking off then closes its reasoning when the limit is reached
+    /// (``ThinkingRender/limitingThinking(tokenizer:)``). The limit covers all
+    /// the reasoning spans of the turn together. The default `nil` leaves the
+    /// generation of every other protocol unchanged.
+    public var thinkingOffTokenLimit: Int?
 
     /// Diagnostic only: whether ``startDelimiter`` is a registered special token
     /// for this model's tokenizer. Budget enforcement compiles every boundary

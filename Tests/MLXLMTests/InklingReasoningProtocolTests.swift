@@ -191,4 +191,39 @@ struct InklingReasoningProtocolTests {
 
         #expect(opened == prompt)
     }
+
+    // MARK: - The limit of a turn with thinking off
+
+    /// The components that limit the thinking of a render under `config`.
+    private static func components(
+        _ config: ReasoningConfig, thinkingEnabled: Bool?
+    ) throws -> GenerationComponents {
+        try ThinkingRender(config: config, thinkingEnabled: thinkingEnabled)
+            .limitingThinking(tokenizer: tokenizer)
+    }
+
+    @Test func `only a render with thinking off limits the thinking`() throws {
+        let inkling = InklingReasoningProtocol.inkling2
+
+        #expect(
+            try Self.components(inkling, thinkingEnabled: false).logitProcessorFactory != nil)
+        #expect(try Self.components(inkling, thinkingEnabled: true).logitProcessorFactory == nil)
+        #expect(try Self.components(inkling, thinkingEnabled: nil).logitProcessorFactory == nil)
+    }
+
+    @Test(arguments: [QwenReasoningProtocol.qwen3, QwenReasoningProtocol.qwen35])
+    func `a model whose template keeps thinking off gets no limit`(config: ReasoningConfig)
+        throws
+    {
+        #expect(try Self.components(config, thinkingEnabled: false).logitProcessorFactory == nil)
+    }
+
+    @Test func `the limit leaves a smaller token limit of the caller alone`() throws {
+        let components = try Self.components(
+            InklingReasoningProtocol.inkling2, thinkingEnabled: false)
+
+        #expect(throws: Never.self) {
+            try components.validate(parameters: GenerateParameters(maxTokens: 1))
+        }
+    }
 }
