@@ -54,10 +54,19 @@ struct Qwen4ExpMappedNGramTables {
 
     /// Reads one row of each head table on the CPU, and dequantizes the rows on the GPU.
     ///
+    /// The rows of a prompt pass are read when this returns. A pass reads thousands of pages, and
+    /// after a load, or when memory is short, each can wait for the disk. The GPU ends a command
+    /// buffer that waits for seconds, so none is submitted before its rows are in memory; the GPU
+    /// runs the pass before it in the meantime. A decode step or a verify reads a few rows of
+    /// tokens that the GPU may still be computing, so its rows stay part of its graph.
+    ///
     /// - Parameter rows: the head-local rows, `[B, S, headCount]`, int64.
     /// - Returns: the concatenated head embeddings, `[B, S, embeddingDimensions]`.
     func lookup(rows: MLXArray) -> MLXArray {
         let parts = storedRows(rows)
+        if rows.dim(1) > GatedDeltaDecodeKernel.mostTokens {
+            eval(parts)
+        }
         let heads =
             quantization.map {
                 dequantized(

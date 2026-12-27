@@ -107,7 +107,9 @@ extension LLMModel {
                 total: total, reserving: prefill.chunking == .remainder ? stepSize : 1,
                 defaultStepSize: defaultStepSize, maximumStepSize: maximumStepSize
             ) { range in
-                let input = y[.newAxis, range]
+                // The CPU cuts the chunk out of the prompt. The GPU would do so only after the
+                // chunk before, and a model that reads rows by token on the CPU would wait.
+                let input = Device.withDefaultDevice(.cpu) { y[.newAxis, range] }
                 let output = self(input, cache: cache.isEmpty ? nil : cache, state: chunkState)
                 chunkState = output.state
                 state?.feedMTPPrefillChunk(tokens: input.tokens, output: output)

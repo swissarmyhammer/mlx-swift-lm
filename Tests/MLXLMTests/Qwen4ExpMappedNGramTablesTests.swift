@@ -86,6 +86,46 @@ struct Qwen4ExpMappedNGramTablesTests {
         #expect(arrayEqual(actual, expected).item(Bool.self))
     }
 
+    @Test(
+        "a prompt pass has read its rows before the GPU gets it, and a verify leaves them to its graph",
+        arguments: [
+            (tokens: GatedDeltaDecodeKernel.mostTokens + 1, isPrompt: true),
+            (tokens: GatedDeltaDecodeKernel.mostTokens, isPrompt: false),
+        ])
+    func aPromptPassReadsItsRowsFirst(tokens: Int, isPrompt: Bool) async throws {
+        try await Qwen4ExpTinyFixture.withCheckpoint(.perHeadTables) { directory in
+            let model = try await Qwen4ExpTinyFixture.loadModel(from: directory)
+            let tables = try Self.embedding(of: model)
+            let rows =
+                MLXArray(0 ..< Int64(tokens)).reshaped(1, -1, 1)
+                + MLXArray.zeros([1, 1, tables.hasher.configuration.headCount], dtype: .int64)
+            let stored = tables.lookup(rows: rows)
+            eval(stored)
+
+            let embedding = tables.lookup(rows: rows)
+            try Self.clearTensors(in: directory)
+
+            #expect(arrayEqual(embedding, stored).item(Bool.self) == isPrompt)
+        }
+    }
+
+    /// Writes zeros over the tensors of each weights file in `directory`, in place, so that a
+    /// mapping of the file shows them.
+    private static func clearTensors(in directory: URL) throws {
+        let files = try FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: nil)
+        for url in files where url.pathExtension == "safetensors" {
+            let file = try FileHandle(forUpdating: url)
+            defer { try? file.close() }
+            // The header follows its byte count, a little-endian UInt64.
+            let count = try #require(try file.read(upToCount: MemoryLayout<UInt64>.size))
+            let start = UInt64(count.count) + count.reversed().reduce(0) { $0 << 8 | UInt64($1) }
+            let end = try file.seekToEnd()
+            try file.seek(toOffset: start)
+            try file.write(contentsOf: Data(count: Int(end - start)))
+        }
+    }
+
     @Test("a prefill and a compiled decode give the bits of the tables in memory")
     func theLogitsAreTheSame() async throws {
         let mapped = try Self.logits(of: await Qwen4ExpTinyFixture.loadModel())
