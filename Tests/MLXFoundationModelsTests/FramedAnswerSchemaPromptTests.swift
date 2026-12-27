@@ -15,7 +15,8 @@ import Testing
 /// generation prompt before the header of the answer, which the model then writes itself. A
 /// grammar that starts there forbids the header, the JSON stands where the header belongs, and
 /// the model loses its place: Muse Glimmer wrote one order line five times, and numbers of
-/// hundreds of digits. The prompt of the pass must thus hold the header.
+/// hundreds of digits. The prompt of the pass must thus hold the header. For the same reason it
+/// must not end inside a think block that the template opened.
 @Suite("The grammar of a schema pass starts after the header of the answer frame")
 struct FramedAnswerSchemaPromptTests {
 
@@ -71,7 +72,8 @@ struct FramedAnswerSchemaPromptTests {
     func thePromptEndsWithTheAnswerHeader(format: ToolCallFormat) async throws {
         let framing = try #require(Self.framing(of: format))
 
-        let pass = try await Self.schemaPass(framing)
+        let pass = try await Self.schemaPass(
+            generationPrompt: framing.generationPrompt, reasoningConfig: framing.reasoningConfig)
 
         withKnownIssue("GPT-OSS declares no answer header (^3jkz0sb)") {
             #expect(
@@ -83,23 +85,47 @@ struct FramedAnswerSchemaPromptTests {
         #expect(pass.response == Self.answerScript)
     }
 
+    /// The generation prompts of the models that always think and whose chat templates open the
+    /// think block: DeepSeek-R1 and its distills, and LFM2.5-2.6B.
+    private static let openThinkBlocks = [
+        "<｜Assistant｜><think>\n", "<|im_start|>assistant\n<think>",
+    ]
+
+    @Test("the prompt of the pass ends outside the thinking", arguments: openThinkBlocks)
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    func thePromptEndsOutsideTheThinking(generationPrompt: String) async throws {
+        let config = ReasoningConfig.alwaysOnThinking
+
+        let pass = try await Self.schemaPass(
+            generationPrompt: generationPrompt, reasoningConfig: config)
+
+        let endsInside = ReasoningEventEmitter.promptEndsInsideReasoning(
+            promptTokens: Array(pass.prompt.utf8).map(Int.init), config: config,
+            tokenizer: ScriptedByteTokenizer())
+        withKnownIssue("The grammar starts inside the open think block (^tee6w0v)") {
+            #expect(!endsInside, "Prompt: <<<\(pass.prompt)>>>")
+        }
+        #expect(pass.response == Self.answerScript)
+    }
+
     /// Runs one schema pass of a new session on a scripted model.
     ///
-    /// - Parameter framing: how the model starts its answer.
+    /// - Parameters:
+    ///   - generationPrompt: what the chat template writes after the last message.
+    ///   - reasoningConfig: the reasoning protocol that the model declares.
     /// - Returns: The text of the prompt the pass fed, as the ledger of the prompt cache holds
     ///   it, and the answer it streamed.
     /// - Throws: The error of the executor, or an issue when the store holds no entry.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    private static func schemaPass(_ framing: Framing) async throws -> (
-        prompt: String, response: String
-    ) {
+    private static func schemaPass(
+        generationPrompt: String, reasoningConfig: ReasoningConfig?
+    ) async throws -> (prompt: String, response: String) {
         let weights = try makeScriptedWeightsDirectory()
         defer { try? FileManager.default.removeItem(at: weights) }
         let model = ScriptedSessionModel.make(
             weights: weights, scripts: [answerScript],
-            processor: GenerationPromptBytesInputProcessor(
-                generationPrompt: framing.generationPrompt),
-            reasoningConfig: framing.reasoningConfig)
+            processor: GenerationPromptBytesInputProcessor(generationPrompt: generationPrompt),
+            reasoningConfig: reasoningConfig)
         let store = PromptCacheTestStore.withoutWrites(folderNamed: "FramedAnswerSchemaPromptTests")
         let request = makeExecutorRequest(
             transcript: ScriptedSessionModel.transcript(firstEntryID: sessionID),
