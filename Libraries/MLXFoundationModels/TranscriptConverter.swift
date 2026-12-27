@@ -140,7 +140,7 @@ struct TranscriptConverter {
     /// - Returns: an assistant message with an empty content, or `nil` when
     ///   `entry` is not a response entry with no text.
     private static func reasoningOnlyTurn(of entry: Transcript.Entry) -> Chat.Message? {
-        guard case .response(let response) = entry, extractText(from: response.segments) == nil
+        guard case .response(let response) = entry, extractAnswer(from: response.segments) == nil
         else {
             return nil
         }
@@ -251,8 +251,8 @@ struct TranscriptConverter {
             return Chat.Message.user(content, images: images)
 
         case .response(let response):
-            // Assistant message for previous responses
-            guard let text = extractText(from: response.segments) else {
+            // Assistant message for previous responses.
+            guard let text = extractAnswer(from: response.segments) else {
                 logger.warning("Skipping response entry with no text content")
                 return nil
             }
@@ -316,6 +316,17 @@ struct TranscriptConverter {
             logger.warning("Skipping a transcript entry of a kind this SDK adapter predates")
             return nil
         }
+    }
+
+    /// Extracts the answer of a response in transcript segment order.
+    ///
+    /// The framework stores a typed answer as a `.structure` segment. The model wrote it as
+    /// JSON, thus the history holds it as JSON.
+    ///
+    /// - Parameter segments: The segments of a response entry.
+    /// - Returns: The answer, or nil when the segments hold none.
+    private static func extractAnswer(from segments: [Transcript.Segment]) -> String? {
+        extractText(from: segments, structure: { $0.content.jsonString })
     }
 
     /// Extracts supported tool-output content in transcript segment order.

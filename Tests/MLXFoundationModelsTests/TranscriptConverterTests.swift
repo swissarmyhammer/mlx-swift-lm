@@ -364,6 +364,23 @@ struct TranscriptConverterTests {
     }
 
     @Test
+    func testTypedAnswerStaysInTheHistoryAsJSON() throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+
+        let content = try GeneratedContent(json: #"{"passed":true}"#)
+        let response = Transcript.Response(
+            assetIDs: [],
+            segments: [
+                .structure(Transcript.StructuredSegment(schemaName: "Verdict", content: content))
+            ])
+
+        let messages = try TranscriptConverter.mlxMessages(for: [.response(response)])
+
+        #expect(messages.map(\.role) == [.assistant])
+        #expect(messages.first?.content == content.jsonString)
+    }
+
+    @Test
     func testMixedTextAndStructuredToolOutputPreservesSegmentOrder() throws {
         guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
 
