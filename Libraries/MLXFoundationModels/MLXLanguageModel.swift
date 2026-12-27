@@ -439,6 +439,10 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
     /// recommended working set of the device that is not active at its first
     /// use.
     ///
+    /// Whatever the budget, the entries in memory hold at most half of the
+    /// Metal buffers the device gives a process. A reply that finds no GPU
+    /// memory releases them all and runs once more.
+    ///
     /// - Parameter memoryBudgetBytes: the most bytes the entries in memory may
     ///   hold. Zero or less keeps no entry in memory.
     public static func configurePromptCache(memoryBudgetBytes: Int) async {
@@ -918,6 +922,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             text: String, entryID: String?, destination: GenerationEvent.Destination,
             into channel: LanguageModelExecutorGenerationChannel
         ) async {
+            RespondEntries.current?.addContent()
             generationObserver?(.appendText(text, entryID: entryID, destination: destination))
             RespondedTurn.current?.append(text, to: destination)
             switch destination {
@@ -932,7 +937,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
 
         /// Sends `values` to the metadata of the entry `entryID`, with every value the call
         /// sent to that entry before: the SDK replaces the metadata of an entry with each event
-        /// (``RespondMetadata``).
+        /// (``RespondEntries``).
         ///
         /// - Parameters:
         ///   - values: the new values.
@@ -942,7 +947,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             _ values: [String: any ConvertibleToGeneratedContent & Sendable], entryID: String?,
             into channel: LanguageModelExecutorGenerationChannel
         ) async {
-            let sent = RespondMetadata.current?.merging(values, entryID: entryID) ?? values
+            let sent = RespondEntries.current?.merging(values, entryID: entryID) ?? values
             generationObserver?(.updateMetadata(sent, entryID: entryID))
             // The channel takes the plain `ConvertibleToGeneratedContent`
             // existential. We add `Sendable` to it, because the observer event
@@ -1071,6 +1076,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             entryID: String?,
             into channel: LanguageModelExecutorGenerationChannel
         ) async {
+            RespondEntries.current?.addContent()
             generationObserver?(.updateUsage(input: input, output: output, entryID: entryID))
 
             // This send was removed for a time, because the FM-27 beta
@@ -1108,6 +1114,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             id: String, name: String, arguments: String, entryID: String,
             into channel: LanguageModelExecutorGenerationChannel
         ) async {
+            RespondEntries.current?.addContent()
             generationObserver?(.toolCall(id: id, name: name, arguments: arguments))
             RespondedTurn.current?.appendCall(id: id, name: name, arguments: arguments)
             await channel.send(
@@ -1436,37 +1443,17 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             streamingInto channel: LanguageModelExecutorGenerationChannel
         ) async throws {
             let coordinator = GenerationDrainCoordinator()
-            // Each pass of a call of a model that speculates reports its MTP
-            // outcome here, and the response entry reports the whole call. Each
-            // pass of every call reports its step times the same way. Each
-            // metadata event of the call carries every key the call sent before. The prompt
-            // cache keeps what the call said, thus the next call sees an edit of it.
-            let speculationOutcome = model.speculativeDecoding.map { _ in
-                SpeculativeDecodingOutcome()
-            }
+            // Each metadata event of the call carries every key the call sent before.
+            let entries = RespondEntries()
             try await withTaskCancellationHandler {
                 try await Self.$drainCoordinator.withValue(coordinator) {
                     try await Self.$prefillStepSize.withValue(model.prefillStepSize) {
                         try await Self.$kvCache.withValue(model.kvCache) {
-                            try await SpeculativeDecodingOutcome.$current.withValue(
-                                speculationOutcome
-                            ) {
-                                try await RespondStepTimes.$current.withValue(
-                                    RespondStepTimes()
-                                ) {
-                                    try await RespondMetadata.$current.withValue(
-                                        RespondMetadata()
-                                    ) {
-                                        try await RespondedTurn.$current.withValue(
-                                            RespondedTurn()
-                                        ) {
-                                            try await MLXFailureScope.run {
-                                                try await runRespond(
-                                                    to: request, model: model,
-                                                    streamingInto: channel)
-                                            }
-                                        }
-                                    }
+                            try await RespondEntries.$current.withValue(entries) {
+                                try await Self.tryingAgainWithFreedMemory(entries: entries) {
+                                    try await respondOnce(
+                                        to: request, model: model, entries: entries,
+                                        streamingInto: channel)
                                 }
                             }
                         }
@@ -1474,6 +1461,58 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                 }
             } onCancel: {
                 coordinator.cancelActiveAndAwaitQuiescence()
+            }
+        }
+
+        /// Runs `reply`, and a second time when the GPU had no memory or no more buffers for it.
+        ///
+        /// The prompt cache of the other sessions is what a process can give up: each reply can
+        /// be made without it. It goes whatever happens next, so the next reply finds the memory
+        /// free. A reply whose content the app already has cannot start again, and throws.
+        ///
+        /// - Parameters:
+        ///   - entries: The transcript entries of the reply.
+        ///   - reply: Makes the reply, and throws the MLX error that stopped it.
+        /// - Throws: The error of `reply`: of the second run, when there is one.
+        private static func tryingAgainWithFreedMemory(
+            entries: RespondEntries, _ reply: () async throws -> Void
+        ) async throws {
+            do {
+                try await reply()
+            } catch let error as MLXError where error.isOutOfMemory {
+                await ExecutorPromptCacheStore.current.releaseMemory()
+                guard !entries.haveContent else { throw error }
+                try Task.checkCancellation()
+                Self.logger.info("No GPU memory for the reply, trying again: \(error)")
+                try await reply()
+            }
+        }
+
+        /// Runs one try of a generation turn, with records of its own: each pass reports its MTP
+        /// outcome, when the model speculates, and its step times, and the response entry reports
+        /// the whole try. The prompt cache keeps what the try said, thus the next call sees an
+        /// edit of it.
+        ///
+        /// - Throws: The first MLX error of the try, or else the error of the turn.
+        private func respondOnce(
+            to request: LanguageModelExecutorGenerationRequest,
+            model: MLXLanguageModel,
+            entries: RespondEntries,
+            streamingInto channel: LanguageModelExecutorGenerationChannel
+        ) async throws {
+            let speculationOutcome = model.speculativeDecoding.map { _ in
+                SpeculativeDecodingOutcome()
+            }
+            try await SpeculativeDecodingOutcome.$current.withValue(speculationOutcome) {
+                try await RespondStepTimes.$current.withValue(RespondStepTimes()) {
+                    try await RespondedTurn.$current.withValue(RespondedTurn()) {
+                        try await MLXFailureScope.run {
+                            try await runRespond(
+                                to: request, model: model, entries: entries,
+                                streamingInto: channel)
+                        }
+                    }
+                }
             }
         }
 
@@ -1489,10 +1528,12 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
         /// - Parameters:
         ///   - request: The generation request containing transcript, tools, and options
         ///   - model: The model instance for this request
+        ///   - entries: The transcript entries of the reply
         ///   - channel: The channel to send response events into
         func runRespond(
             to request: LanguageModelExecutorGenerationRequest,
             model: MLXLanguageModel,
+            entries: RespondEntries,
             streamingInto channel: LanguageModelExecutorGenerationChannel
         ) async throws {
             var collected = try TranscriptConverter.mlxMessages(for: request.transcript)
@@ -1540,13 +1581,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             // real-sampler path so they honor it identically.
             let requestedSamplingConfiguration = Self.samplingConfiguration(
                 from: request.generationOptions.samplingMode)
-            // Per SKILL.md: response and tool-calls entries each need a fresh
-            // UUID — they live in separate transcript entries. We preserve the
-            // framework-supplied `request.id` for tracing by stamping it into
-            // the response metadata below, rather than reusing it as an entry id.
-            let entryID = ResponseEntryID()
-            let toolCallsEntryID = ToolCallsEntryID()
-            let reasoningEntryID = ReasoningEntryID()
+            let entryID = entries.responseID
             // Captured before the actor hop so the perform closure doesn't
             // capture `model`. Reasoning is gated strictly on the declared
             // capability; the resolver-patched configuration supplies the
@@ -1582,7 +1617,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                 requestedMaxTokens: requestedMaxTokens,
                 samplingConfiguration: requestedSamplingConfiguration,
                 declaresReasoning: declaresReasoning, entryID: entryID,
-                toolCallsEntryID: toolCallsEntryID, reasoningEntryID: reasoningEntryID,
+                toolCallsEntryID: entries.toolCallsID, reasoningEntryID: entries.reasoningID,
                 promptCache: promptCache, channel: channel)
 
             let outcome: Result<Void, any Error>

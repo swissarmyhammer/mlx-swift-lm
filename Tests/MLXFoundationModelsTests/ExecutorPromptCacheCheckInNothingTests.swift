@@ -80,7 +80,7 @@ struct ExecutorPromptCacheCheckInNothingTests {
 /// A scripted session whose first turn checked a prompt cache in. A later pass of the session
 /// must check in nothing.
 @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-private struct CheckedInNothingSession {
+struct CheckedInNothingSession {
 
     /// The folders, the store and the model of the session.
     let session: ScriptedSpoolSession

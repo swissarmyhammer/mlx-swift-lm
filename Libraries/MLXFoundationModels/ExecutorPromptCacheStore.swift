@@ -104,6 +104,22 @@ actor ExecutorPromptCacheStore {
         workingSet: Int(clamping: GPU.deviceInfo().maxRecommendedWorkingSetSize),
         active: Memory.activeMemory)
 
+    /// The most Metal buffers the checked-in entries may hold.
+    ///
+    /// Metal gives a process a limited number of buffers, whatever their size: 499,000 on the Macs
+    /// of 2026. A Mac with much memory would reach that number with many short sessions long before
+    /// ``memoryBudgetBytes``, and every allocation of the process then fails.
+    private(set) lazy var bufferBudget: Int = Self.defaultBufferBudget(
+        deviceLimit: GPU.deviceInfo().maxBufferCount)
+
+    /// The buffers the entries may take of those the device gives a process: one half. The rest
+    /// is for the weights, for the replies that run, and for the buffers MLX keeps for reuse.
+    ///
+    /// - Parameter deviceLimit: The buffers of a process, or zero when the device names no limit.
+    static func defaultBufferBudget(deviceLimit: Int) -> Int {
+        deviceLimit > 0 ? deviceLimit / 2 : .max
+    }
+
     /// The most bytes the spill files may hold on disk.
     ///
     /// ``configure(diskBudgetBytes:)`` sets it. When nothing sets one, the
@@ -138,6 +154,11 @@ actor ExecutorPromptCacheStore {
     /// The sum of ``ExecutorPromptCacheEntry/byteCount`` over the checked-in
     /// entries.
     var retainedByteCount: Int { entries.byteCount }
+
+    /// The sum of ``ExecutorPromptCacheEntry/bufferCount`` over the checked-in entries.
+    var retainedBufferCount: Int {
+        entries.keys.reduce(0) { $0 + (entries[$1]?.bufferCount ?? 0) }
+    }
 
     /// The sum of ``ExecutorPromptCacheEntry/workerByteCount`` over the
     /// checked-in entries: the bytes their caches hold on the workers.
@@ -371,6 +392,14 @@ actor ExecutorPromptCacheStore {
     ///   keeps no entry in memory but the entries that hold a remote cache.
     func configure(memoryBudgetBytes budget: Int) {
         memoryBudgetBytes = budget
+        evictToBudget()
+    }
+
+    /// Sets the buffer budget and applies it at once, as ``configure(memoryBudgetBytes:)`` does.
+    ///
+    /// - Parameter budget: the most Metal buffers the entries may hold.
+    func configure(bufferBudget budget: Int) {
+        bufferBudget = budget
         evictToBudget()
     }
 
@@ -789,6 +818,17 @@ actor ExecutorPromptCacheStore {
         removeAll { $0.modelID == modelID && $0.sessionID == sessionID }
     }
 
+    /// Frees the memory the store holds in this process, for a reply that found none.
+    ///
+    /// The entries in memory go, and none of them is written: a write needs memory too. Their
+    /// sessions start cold. The writes that run already end first, thus their arrays are free as
+    /// well. The files on disk stay, and so do the entries on a worker, which hold no memory here.
+    func releaseMemory() async {
+        while entries.removeLeastRecentlyUsed(where: { !$0.holdsRemoteCache }) != nil {}
+        await waitForSpills()
+        Memory.clearCache()
+    }
+
     /// Removes `key` from every tier of the store: the entry in memory, the
     /// spill whose write has not ended, and the file on disk. A key that the
     /// store does not hold changes nothing.
@@ -813,13 +853,18 @@ actor ExecutorPromptCacheStore {
         }
     }
 
-    /// Removes the least recently used entries until the total is at or below
-    /// ``memoryBudgetBytes``, and gives each one to ``spill(_:_:)``. An entry
+    /// Whether the checked-in entries hold more bytes or more buffers than they may.
+    private var isOverMemoryBudget: Bool {
+        retainedByteCount > memoryBudgetBytes || retainedBufferCount > bufferBudget
+    }
+
+    /// Removes the least recently used entries until the totals are at or below
+    /// ``memoryBudgetBytes`` and ``bufferBudget``, and gives each one to ``spill(_:_:)``. An entry
     /// that holds a remote cache never leaves: a spill would drop it, and it
     /// frees no byte of this process.
     private func evictToBudget() {
-        while let oldest = entries.removeLeastRecentlyUsed(
-            whileOver: memoryBudgetBytes, where: { !$0.holdsRemoteCache })
+        while isOverMemoryBudget,
+            let oldest = entries.removeLeastRecentlyUsed(where: { !$0.holdsRemoteCache })
         {
             spill(oldest.key, oldest.record)
         }

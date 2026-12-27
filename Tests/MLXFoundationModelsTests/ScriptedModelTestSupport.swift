@@ -248,8 +248,11 @@ final class ScriptedLanguageModel: Module, MLXLMCommon.LanguageModel,
     /// of `InklingFrameTokenizer`, which a script can name directly.
     static let faultCharacter = "\u{7F}"
 
-    /// The token of ``faultCharacter``.
-    private static let faultByte = 0x7F
+    /// The character of a script whose forward pass finds no GPU memory.
+    static let outOfMemoryCharacter = "\u{7E}"
+
+    /// The fault of the token of each such character.
+    private static let faults: [Int: MLXFault.Kind] = [0x7F: .brokenKernel, 0x7E: .outOfMemory]
 
     /// Logit of the scripted token. The value only has to win `argmax`, so any
     /// pair with a clear gap works.
@@ -357,7 +360,8 @@ final class ScriptedLanguageModel: Module, MLXLMCommon.LanguageModel,
         let token = nextToken()
         logits[(positions - 1) * Self.vocabularySize + token] = Self.selectedLogit
         let output = MLXArray(logits, [1, positions, Self.vocabularySize])
-        return token == Self.faultByte ? MLXFault.failingEvaluation(of: output) : output
+        return Self.faults[token].map { MLXFault.failingEvaluation(of: output, kind: $0) }
+            ?? output
     }
 
     /// The token this round emits next, or end-of-text once the script is spent.
@@ -769,8 +773,11 @@ enum ScriptedExecutorPass {
                     $0.promptTokenCount += input.totalTokenCount
                     $0.generatedTokenCount += output.totalTokenCount
                 }
-            case .appendText(let text, _, .response):
-                collected.withLock { $0.responseText += text }
+            case .appendText(let text, let entryID, .response):
+                collected.withLock {
+                    $0.responseText += text
+                    $0.responseEntryIDs.insert(entryID)
+                }
             case .appendText(let text, _, .reasoning):
                 collected.withLock { $0.reasoningText += text }
             case .toolCall(_, let name, let arguments):
@@ -784,8 +791,11 @@ enum ScriptedExecutorPass {
                     $0.completedTokenCount += MLXLanguageModel.Executor.generatedTokenCount(
                         of: info)
                 }
-            case .updateMetadata(let values, _):
-                collected.withLock { $0.metadata.merge(values.mapValues { $0 }) { $1 } }
+            case .updateMetadata(let values, let entryID):
+                collected.withLock {
+                    $0.metadata.merge(values.mapValues { $0 }) { $1 }
+                    $0.responseEntryIDs.insert(entryID)
+                }
             }
         }
 
@@ -831,6 +841,9 @@ struct ScriptedPassResult: Sendable {
     /// The response metadata the pass sent, merged in the order the pass sent
     /// it: a later value of a key replaces an earlier one.
     var metadata: [String: any Sendable] = [:]
+
+    /// The transcript entries that the response text and the metadata of the pass went to.
+    var responseEntryIDs: Set<String?> = []
 }
 
 #endif  // FoundationModelsIntegration && canImport(FoundationModels)

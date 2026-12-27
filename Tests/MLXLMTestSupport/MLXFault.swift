@@ -7,18 +7,36 @@ import MLXScriptedLM
 /// An MLX error that a test puts into a forward pass.
 public enum MLXFault {
 
-    /// A kernel that Metal cannot build.
-    private static let brokenKernel = MLXFast.metalKernel(
-        name: "mlx_fault", inputNames: ["input"], outputNames: ["output"],
-        source: "this is not a kernel;")
+    /// What the error of a fault says.
+    public enum Kind: String, Sendable {
+        /// That Metal cannot build a kernel.
+        case brokenKernel = "this is not a kernel"
+        /// The words of the MLX allocator when the GPU has no memory for a buffer.
+        case outOfMemory = "[malloc] Unable to allocate 4096 bytes"
+    }
+
+    /// Kernels that Metal cannot build. The error holds the source, thus the source says the kind.
+    private static let kernels: [Kind: MLXFast.MLXFastKernel] = [
+        .brokenKernel: kernel(.brokenKernel), .outOfMemory: kernel(.outOfMemory),
+    ]
+
+    private static func kernel(_ kind: Kind) -> MLXFast.MLXFastKernel {
+        MLXFast.metalKernel(
+            name: "mlx_fault_\(kind)", inputNames: ["input"], outputNames: ["output"],
+            source: kind.rawValue + ";")
+    }
 
     /// `array` after a kernel that cannot be built. The graph is correct, and its evaluation
     /// reports the error.
     ///
-    /// - Parameter array: The array that the evaluation fails to give.
+    /// - Parameters:
+    ///   - array: The array that the evaluation fails to give.
+    ///   - kind: What the error says.
     /// - Returns: The array to evaluate, with the shape and the type of `array`.
-    public static func failingEvaluation(of array: MLXArray) -> MLXArray {
-        brokenKernel(
+    public static func failingEvaluation(
+        of array: MLXArray, kind: Kind = .brokenKernel
+    ) -> MLXArray {
+        kernels[kind]!(
             [array], grid: (1, 1, 1), threadGroup: (1, 1, 1), outputShapes: [array.shape],
             outputDTypes: [array.dtype])[0]
     }

@@ -376,6 +376,24 @@ struct ExecutorPromptCachePlanTests: PromptCacheKeyFixtures, PromptCachePlanFixt
         #expect(entry.heldArrays.allSatisfy { $0.isAvailable })
     }
 
+    @Test("a commit whose arrays cannot be evaluated is an error of the call")
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    func aCommitThatCannotEvaluateIsAnErrorOfTheCall() {
+        let caches: [KVCache] = [KVCacheSimple()]
+        let promptTokens = [1, 2, 3]
+        feed(caches, tokenCount: promptTokens.count)
+        var state = LMOutput.State()
+        state[LMOutput.Key<MLXArray>("rows")] = MLXFault.failingEvaluation(of: .ones([4]))
+
+        #expect(throws: MLXError.self) {
+            try MLXFailureScope.run {
+                ExecutorPromptCacheSlot(nil).commit(
+                    plan(caches: caches, promptTokens: promptTokens), generatedTokens: [],
+                    state: state)
+            }
+        }
+    }
+
     @Test("a pass that continues a turn commits the render of the turn beside its own tokens")
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     func aContinuingPassCommitsTheRenderOfItsTurn() throws {

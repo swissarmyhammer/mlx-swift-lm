@@ -315,6 +315,28 @@ struct ExecutorPromptCacheTests: PromptCacheKeyFixtures, PromptCachePlanFixtures
         #expect(await store.retainedByteCount <= smallEntry().byteCount)
     }
 
+    @Test("the oldest sessions leave when the entries hold more buffers than they may")
+    func theOldestSessionsLeaveForTheBufferBudget() async {
+        let small = smallEntry()
+        let store = await store(budget: .max)
+        await store.configure(bufferBudget: Self.smallSessionsInBudget * small.bufferCount)
+
+        for name in ["a", "b", "c", "d"] {
+            await store.checkIn(key(name), smallEntry())
+        }
+
+        #expect(small.bufferCount == small.heldArrays.count)
+        #expect(await store.retainedBufferCount == Self.smallSessionsInBudget * small.bufferCount)
+        #expect(await store.peek(key("a")) == nil)
+        #expect(await store.peek(key("d")) != nil)
+    }
+
+    @Test("the entries take half of the buffers of the device, and all when it names no limit")
+    func theBufferBudgetIsHalfOfTheLimitOfTheDevice() {
+        #expect(ExecutorPromptCacheStore.defaultBufferBudget(deviceLimit: 499_000) == 249_500)
+        #expect(ExecutorPromptCacheStore.defaultBufferBudget(deviceLimit: 0) == .max)
+    }
+
     @Test("a higher budget evicts nothing")
     func aHigherBudgetEvictsNothing() async {
         let budget = Self.smallSessionsInBudget * smallEntry().byteCount

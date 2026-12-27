@@ -159,8 +159,23 @@ final class ExecutorPromptCacheEntry: @unchecked Sendable {
     /// store controls them too.
     let byteCount: Int
 
+    /// The Metal buffers this entry holds in this process: one for each of ``heldArrays``. Two
+    /// arrays can share a buffer, thus it holds at most this many.
+    ///
+    /// Metal gives a process a limited number of buffers, whatever their size, and a short session
+    /// takes as many of them as a long one. It is computed one time, as ``byteCount`` is.
+    let bufferCount: Int
+
     /// The arrays this entry holds in the memory of this process: those ``byteCount`` counts.
     var heldArrays: [MLXArray] {
+        Self.heldArrays(
+            caches: caches, state: state, checkpoints: checkpoints, drafterState: drafterState)
+    }
+
+    private static func heldArrays(
+        caches: [KVCache], state: LMOutput.State?, checkpoints: [PromptCacheCheckpoint],
+        drafterState: MTPDrafterContinuation?
+    ) -> [MLXArray] {
         caches.flatMap { $0.innerState() } + (state?.arrays ?? [])
             + checkpoints.flatMap(\.heldArrays) + (drafterState?.heldArrays ?? [])
     }
@@ -224,6 +239,10 @@ final class ExecutorPromptCacheEntry: @unchecked Sendable {
         self.workerByteCount =
             caches.reduce(0) { $0 + $1.residentByteCount(onWorker: true) }
             + checkpoints.reduce(0) { $0 + $1.workerByteCount }
+        self.bufferCount =
+            Self.heldArrays(
+                caches: caches, state: state, checkpoints: checkpoints, drafterState: drafterState
+            ).count
         self.byteCount = max(
             minimumByteCount,
             caches.reduce(0) { $0 + $1.residentByteCount(onWorker: false) }
