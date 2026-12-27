@@ -74,6 +74,10 @@ enum ExecutorPromptCacheFile {
         /// The whole prompt that the last pass rendered.
         static let renderTokens = "renderTokens"
 
+        /// What the model said in the last turn, as JSON. A file without it reads back with no
+        /// turn on record.
+        static let committedTurn = "committedTurn"
+
         /// The tokens the last pass generated that the caches do not hold.
         static let uncommittedTokens = "uncommittedTokens"
 
@@ -100,7 +104,7 @@ enum ExecutorPromptCacheFile {
         _ entry: ExecutorPromptCacheEntry, key: ExecutorPromptCacheKey,
         report: (String) -> Void = ExecutorPromptCacheLog.info
     ) throws -> PromptCacheSaveInput {
-        let metadata = [
+        var metadata = [
             MetadataKey.format: format,
             MetadataKey.modelID: key.modelID.rawValue,
             MetadataKey.sessionID: key.sessionID.rawValue,
@@ -109,6 +113,10 @@ enum ExecutorPromptCacheFile {
             MetadataKey.uncommittedTokens: try TokenLedger.encode(entry.uncommittedTokens),
             MetadataKey.byteCount: String(entry.byteCount),
         ]
+        if let committedTurn = entry.committedTurn {
+            metadata[MetadataKey.committedTurn] = String(
+                decoding: try JSONEncoder().encode(committedTurn), as: UTF8.self)
+        }
         return try preparePromptCacheSave(
             cache: entry.caches, metadata: metadata, state: entry.state,
             drafterContinuation: serializedDrafterState(of: entry, key: key, report: report))
@@ -201,6 +209,9 @@ enum ExecutorPromptCacheFile {
         let renderTokens = try TokenLedger.decode(metadata, key: MetadataKey.renderTokens)
         let uncommittedTokens = try TokenLedger.decodeIfPresent(
             metadata, key: MetadataKey.uncommittedTokens)
+        let committedTurn = try metadata[MetadataKey.committedTurn].map {
+            try JSONDecoder().decode(ExecutorCommittedTurn.self, from: Data($0.utf8))
+        }
         let offsets = snapshot.cache.map(\.offset)
         guard offsets.allSatisfy({ $0 == tokens.count }) else {
             throw ExecutorPromptCacheFileError.offsetMismatch(
@@ -208,6 +219,7 @@ enum ExecutorPromptCacheFile {
         }
         return ExecutorPromptCacheEntry(
             caches: snapshot.cache, tokens: tokens, renderTokens: renderTokens,
+            committedTurn: committedTurn,
             uncommittedTokens: uncommittedTokens, state: snapshot.state,
             drafterState: restoredDrafterState(
                 snapshot.drafterContinuation, at: tokens.count, drafter: drafter,

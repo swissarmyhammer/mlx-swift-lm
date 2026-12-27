@@ -1,6 +1,7 @@
 // Copyright © 2026 Apple Inc.
 
 import Foundation
+import MLXLMTestSupport
 import Testing
 
 @testable import MLXLMCommon
@@ -82,7 +83,7 @@ struct CommittedTurnUncommittedTokenTests {
     /// - Returns: The cache state.
     private static func alignedCache(_ cached: [Int]) -> PromptCacheState {
         PromptCacheState(
-            cachedTokens: cached, previousRenderTokens: previousRender,
+            cachedTokens: cached, previousRenderTokens: previousRender, writtenTurn: .unchanged,
             processedTokenCount: cached.count, mainCacheIsAligned: true,
             speculativeReuseCapability: .restartsOnRewind)
     }
@@ -100,6 +101,7 @@ struct CommittedTurnUncommittedTokenTests {
     ) -> PromptCacheTurn {
         PromptCacheTurn(
             promptTokens: prompt, previousGenerationUncommittedTokens: uncommitted,
+            transcriptTurn: .unchanged,
             usesSpeculativeDecoding: speculates)
     }
 
@@ -223,7 +225,8 @@ struct CommittedTurnUncommittedTokenTests {
                 promptTokens: Self.followUpRender, cachedTokens: ledger,
                 previousRenderTokens: Self.previousRender, caches: caches,
                 protocolRules: [try Self.made(rule)],
-                previousGenerationUncommittedTokens: [Self.unfed]))
+                previousGenerationUncommittedTokens: [Self.unfed],
+                writtenTurn: .unchanged, transcriptTurn: .unchanged))
 
         #expect(reuse.kind == .splice)
         #expect(reuse.uncommittedTokens == [Self.unfed])

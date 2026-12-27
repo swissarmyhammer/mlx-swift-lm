@@ -120,6 +120,12 @@ package struct PromptCacheTurn: Sendable {
     /// sample in this state.
     package var previousGenerationUncommittedTokens: [Int] = []
 
+    /// What the transcript of this turn holds in the place of the turn the
+    /// caches hold, or nil when it holds no assistant turn there. A host can
+    /// change it between two turns. ``CommittedTurnSplice`` compares it with
+    /// ``PromptCacheState/writtenTurn``.
+    package var transcriptTurn: CommittedTurn? = nil
+
     /// Number of structured assistant tool-call messages represented by the
     /// rendered prompt. A protocol can compare this with raw control-token
     /// occurrences to reject ambiguous boundaries introduced by message text.
@@ -183,10 +189,15 @@ package struct PromptCacheState: Sendable {
     ///
     /// A protocol rule compares this with the new render to prove that the
     /// template rewrote no already-cached rendered region. Once that holds, the
-    /// only region the two can differ in is the one the model generated, and the
-    /// cache holds the true version of it. Empty means no render is on record,
+    /// only region the two can differ in is the one the model generated. The
+    /// cache holds the true version of it as long as the transcript still says
+    /// ``writtenTurn``. Empty means no render is on record,
     /// thus no rule may splice.
     package var previousRenderTokens: [Int] = []
+
+    /// What the model said after ``previousRenderTokens``, or nil when it is
+    /// not on record, thus no committed-turn rule may splice.
+    package var writtenTurn: CommittedTurn? = nil
 
     /// Authoritative logical position of the main cache — the model-wide
     /// timeline maintained by ``KVCacheStorage``, not a per-entry offset.
@@ -566,6 +577,10 @@ package struct PromptCacheReuse: Equatable, Sendable {
 ///   - previousGenerationUncommittedTokens: the tokens the previous
 ///     generation returned that `caches` does not hold, as
 ///     ``PromptCacheTurn/previousGenerationUncommittedTokens`` states.
+///   - writtenTurn: what the model said after `previousRenderTokens`, or nil
+///     when it is not on record.
+///   - transcriptTurn: what the transcript of the new prompt holds in the
+///     place of `writtenTurn`, or nil when it holds no assistant turn there.
 /// - Returns: what the caches hold and represent when this function returns.
 ///   `nil` when the caches cannot serve this prompt at all, and the caller must
 ///   build new ones.
@@ -576,16 +591,20 @@ package func reconcilePromptCache(
     caches: [KVCache],
     protocolRules: [any PromptCacheReuseRule] = [],
     carriesModelState: Bool = false,
-    previousGenerationUncommittedTokens: [Int] = []
+    previousGenerationUncommittedTokens: [Int] = [],
+    writtenTurn: CommittedTurn? = nil,
+    transcriptTurn: CommittedTurn? = nil
 ) -> PromptCacheReuse? {
     guard !caches.isEmpty else { return nil }
 
     let turn = PromptCacheTurn(
         promptTokens: promptTokens, carriesModelState: carriesModelState,
-        previousGenerationUncommittedTokens: previousGenerationUncommittedTokens)
+        previousGenerationUncommittedTokens: previousGenerationUncommittedTokens,
+        transcriptTurn: transcriptTurn)
     let cacheState = PromptCacheState(
         cachedTokens: cachedTokens,
         previousRenderTokens: previousRenderTokens,
+        writtenTurn: writtenTurn,
         processedTokenCount: caches.first?.offset ?? 0,
         mainCacheIsAligned: caches.allSatisfy { $0.offset == cachedTokens.count },
         maxTrimCount: caches.map(\.maxTrimCount).min() ?? 0)
@@ -636,7 +655,7 @@ package func reconcilePromptCache(
 /// Reconciles live caches with a newly rendered prompt through the standard
 /// rules alone, and reports how much of that prompt the caches already hold.
 ///
-/// This is ``reconcilePromptCache(promptTokens:cachedTokens:previousRenderTokens:caches:protocolRules:carriesModelState:previousGenerationUncommittedTokens:)``
+/// This is ``reconcilePromptCache(promptTokens:cachedTokens:previousRenderTokens:caches:protocolRules:carriesModelState:previousGenerationUncommittedTokens:writtenTurn:transcriptTurn:)``
 /// for a caller whose ledger holds a render alone, thus the answer is the
 /// prefix and nothing more.
 ///

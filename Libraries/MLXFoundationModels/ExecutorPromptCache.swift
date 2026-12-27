@@ -185,6 +185,9 @@ struct ExecutorPromptCachePlan {
     ///   - parameters: the generation parameters the new caches must match.
     ///   - protocolRules: the cache-reuse rules of the model's response
     ///     protocol, consulted before the standard prefix rules.
+    ///   - transcript: what each message of the transcript of the pass says, as
+    ///     ``TranscriptConverter/turns(of:)`` gives it. A protocol rule splices
+    ///     only when it still holds the committed turn of `entry`.
     ///   - drafterID: the identity of the drafter of the pass, or nil when the
     ///     pass does not speculate with a resumable drafter.
     /// - Returns: the plan, or nil when a carried cache cannot serve this input
@@ -197,6 +200,7 @@ struct ExecutorPromptCachePlan {
         model: any LanguageModel,
         parameters: GenerateParameters,
         protocolRules: [any PromptCacheReuseRule] = [],
+        transcript: [CommittedTurn?] = [],
         drafterID: MTPDrafterID? = nil
     ) throws -> ExecutorPromptCachePlan? {
         guard let promptTokens = ledgerTokens(of: input), !promptTokens.isEmpty else {
@@ -208,7 +212,11 @@ struct ExecutorPromptCachePlan {
                 promptTokens: promptTokens, cachedTokens: entry.tokens,
                 previousRenderTokens: entry.renderTokens, caches: entry.caches,
                 protocolRules: protocolRules, carriesModelState: entry.state != nil,
-                previousGenerationUncommittedTokens: entry.uncommittedTokens),
+                previousGenerationUncommittedTokens: entry.uncommittedTokens,
+                writtenTurn: entry.committedTurn?.turn,
+                transcriptTurn: entry.committedTurn.flatMap {
+                    transcript.dropFirst($0.messageIndex).first ?? nil
+                }),
             reuse.suffixStart < promptTokens.count
         {
             let fedTokens = reuse.fedTokens(of: promptTokens)
@@ -300,7 +308,7 @@ struct ExecutorPromptCachePlan {
     /// checkpoint the entry carries that serves the render, and feeds the
     /// render past it, or nil when no checkpoint can serve the render.
     ///
-    /// ``make(reusing:input:model:parameters:protocolRules:drafterID:)`` asks for this
+    /// ``make(reusing:input:model:parameters:protocolRules:transcript:drafterID:)`` asks for this
     /// plan only when no rule found a reuse, thus a checkpoint never takes
     /// the place of an extension, a splice or a rewind. The checkpoint at the
     /// end of the last message serves a render that keeps that message, and

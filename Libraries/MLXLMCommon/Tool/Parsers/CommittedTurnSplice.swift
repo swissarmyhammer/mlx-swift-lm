@@ -17,6 +17,13 @@
 /// which commit of the render closes that turn and in the markers they resolve,
 /// thus they share this one body.
 ///
+/// The splice declines a turn that the host changed. The transcript belongs to
+/// the host, which can edit, compact or redact the last answer before it sends
+/// the next message. The tokens cannot show that, because a render differs
+/// from them by design, thus the splice compares what the two turns say
+/// (``CommittedTurn``). The standard rules then keep the tokens in front of
+/// the changed turn, and the model reads the turn as the host left it.
+///
 /// The splice declines a turn whose written tokens — those the caches hold, and
 /// the last ones a speculative round returned unfed — end inside an open think
 /// block: the generation stopped inside its reasoning, and the model wrote no
@@ -96,6 +103,9 @@ struct CommittedTurnSplice: Sendable {
     ///
     /// - The tokens the model wrote — those the caches hold, then those they
     ///   miss — must not end inside an open think block.
+    /// - The transcript must still say what the model wrote
+    ///   (``CommittedTurn/isRestated(by:)``). A cache with no such record, and
+    ///   a transcript with no assistant turn in that place, are declined.
     /// - The new render must hold the render of the previous prefill as a WHOLE
     ///   prefix. That proves the template rewrote no already-cached rendered
     ///   region, thus the generation region is the only region left that the two
@@ -133,6 +143,9 @@ struct CommittedTurnSplice: Sendable {
             cache.mainCacheIsAligned,
             !turn.carriesNewMedia,
             !turn.carriesAttentionMask,
+            let writtenTurn = cache.writtenTurn,
+            let transcriptTurn = turn.transcriptTurn,
+            writtenTurn.isRestated(by: transcriptTurn),
             turn.promptTokens.starts(with: cache.previousRenderTokens),
             let commitIndex = commitIndex(
                 in: turn.promptTokens, after: cache.previousRenderTokens.count),

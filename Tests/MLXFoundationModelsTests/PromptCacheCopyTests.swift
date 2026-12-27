@@ -6,6 +6,7 @@ import Foundation
 import FoundationModels
 import MLX
 import MLXLMCommon
+import MLXLMTestSupport
 import Testing
 
 @testable import MLXFoundationModels
@@ -59,6 +60,7 @@ struct PromptCacheCopyTests: PromptCacheSpoolFixtures, PromptCacheKeyFixtures {
         let directory = Self.temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let sourceEntry = Self.entry(renderTokens: [7, 8])
+        sourceEntry.committedTurn = ExecutorCommittedTurn(turn: .unchanged, messageIndex: 2)
         let store = await Self.store(in: directory, budget: 4 * sourceEntry.byteCount)
         await store.checkIn(Self.key(Self.source), sourceEntry)
 
@@ -69,6 +71,7 @@ struct PromptCacheCopyTests: PromptCacheSpoolFixtures, PromptCacheKeyFixtures {
         #expect(copied !== sourceEntry)
         #expect(copied.tokens == sourceEntry.tokens)
         #expect(copied.renderTokens == sourceEntry.renderTokens)
+        #expect(copied.committedTurn == sourceEntry.committedTurn)
         #expect(copied.caches.count == sourceEntry.caches.count)
         for (copy, original) in zip(copied.caches, sourceEntry.caches) {
             #expect(

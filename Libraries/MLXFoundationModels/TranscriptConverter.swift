@@ -133,6 +133,19 @@ struct TranscriptConverter {
         return messages.filter { !holdsNothing($0) }.map(reasoning.kept)
     }
 
+    /// What each message of `entries` says, with the reasoning of every turn, or nil for a
+    /// message that is no assistant turn.
+    ///
+    /// The prompt of a model may leave the reasoning out. The prompt cache holds it all the
+    /// same, thus the comparison with the cache reads it.
+    ///
+    /// - Parameter entries: Transcript entries from FoundationModels.
+    /// - Returns: One element for each message of ``mlxMessages(for:reasoning:)``, in order.
+    /// - Throws: The error of ``mlxMessages(for:reasoning:)``.
+    static func turns(of entries: some Collection<Transcript.Entry>) throws -> [CommittedTurn?] {
+        try mlxMessages(for: entries, reasoning: .everyTurn).map(CommittedTurn.init)
+    }
+
     /// The assistant message that holds the place of `entry` when it is a
     /// response entry with no text, for the reasoning of its turn to ride on.
     ///

@@ -919,6 +919,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             into channel: LanguageModelExecutorGenerationChannel
         ) async {
             generationObserver?(.appendText(text, entryID: entryID, destination: destination))
+            RespondedTurn.current?.append(text, to: destination)
             switch destination {
             case .response:
                 await channel.send(
@@ -1108,6 +1109,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             into channel: LanguageModelExecutorGenerationChannel
         ) async {
             generationObserver?(.toolCall(id: id, name: name, arguments: arguments))
+            RespondedTurn.current?.appendCall(id: id, name: name, arguments: arguments)
             await channel.send(
                 .toolCalls(
                     entryID: entryID,
@@ -1437,7 +1439,8 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             // Each pass of a call of a model that speculates reports its MTP
             // outcome here, and the response entry reports the whole call. Each
             // pass of every call reports its step times the same way. Each
-            // metadata event of the call carries every key the call sent before.
+            // metadata event of the call carries every key the call sent before. The prompt
+            // cache keeps what the call said, thus the next call sees an edit of it.
             let speculationOutcome = model.speculativeDecoding.map { _ in
                 SpeculativeDecodingOutcome()
             }
@@ -1454,9 +1457,14 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                                     try await RespondMetadata.$current.withValue(
                                         RespondMetadata()
                                     ) {
-                                        try await MLXFailureScope.run {
-                                            try await runRespond(
-                                                to: request, model: model, streamingInto: channel)
+                                        try await RespondedTurn.$current.withValue(
+                                            RespondedTurn()
+                                        ) {
+                                            try await MLXFailureScope.run {
+                                                try await runRespond(
+                                                    to: request, model: model,
+                                                    streamingInto: channel)
+                                            }
                                         }
                                     }
                                 }
@@ -1547,6 +1555,8 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             let configurationResolver = model.configurationResolver
             let labeledAttachments = TranscriptConverter.labeledAttachments(in: request.transcript)
 
+            let transcriptTurns = try TranscriptConverter.turns(of: request.transcript)
+
             // The prompt cache this session carries. It is checked out here and
             // checked back in below, thus one response owns it for its whole
             // run and a second response on the same session starts cold rather
@@ -1563,7 +1573,9 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                     ExecutorPromptCacheFile.removeFile(at: handle.url)
                 }
             }
-            let promptCache = ExecutorPromptCacheSlot(checkout, key: promptCacheKey)
+            let promptCache = ExecutorPromptCacheSlot(
+                checkout, key: promptCacheKey,
+                transcript: transcriptTurns)
             let turn = RespondTurn(
                 request: request, enabledToolDefinitions: enabledToolDefinitions,
                 toolCallingMode: toolCallingMode, schemaJSON: schemaJSON, modelID: modelID,
@@ -1688,6 +1700,9 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             // of that session starts cold. So does the turn after an MLX error,
             // which can leave the caches and the drafter state half written.
             if let promptCacheKey {
+                promptCache.finish(
+                    saying: try? RespondedTurn.current?.committedTurn(
+                        isTyped: request.schema != nil))
                 let entry = MLXFailureScope.failure == nil ? promptCache.entry : nil
                 await ExecutorPromptCacheStore.current.checkIn(promptCacheKey, entry)
             }

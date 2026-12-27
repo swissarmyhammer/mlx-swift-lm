@@ -502,6 +502,11 @@ public final class ChatSession {
         /// on record, thus no such rule may splice.
         var renderedTokens: [Int] = []
 
+        /// What the model said in the last recorded turn, which `messages` holds
+        /// too. A committed-turn rule compares the two before it keeps the
+        /// tokens of that turn.
+        var writtenTurn: CommittedTurn?
+
         /// The checkpoints of a hybrid model that the last prefill took: one at
         /// the end of the last message and one at the end of the prompt, plus
         /// one at the end of the instructions that later prefills keep, and in
@@ -561,7 +566,9 @@ public final class ChatSession {
                 invalidate()
             }
 
-            messages.append(assistant.message(reasoningHistory: reasoningHistory))
+            let message = assistant.message(reasoningHistory: reasoningHistory)
+            writtenTurn = CommittedTurn(message)
+            messages.append(message)
             return true
         }
     }
@@ -2074,6 +2081,9 @@ public final class ChatSession {
                                 isToolResultContinuation: isToolResultContinuation,
                                 previousGenerationUncommittedTokens:
                                     currentConversation.uncommittedTokens,
+                                transcriptTurn: conversationMessageCountBeforePending.flatMap {
+                                    currentConversation.messages.prefix($0).last
+                                }.flatMap(CommittedTurn.init),
                                 structuredToolCallCount: structuredToolCallCount,
                                 usesSpeculativeDecoding: speculationIsEligible,
                                 canSplitPreparedMedia: model is PreparedInputSplitting)
@@ -2087,6 +2097,7 @@ public final class ChatSession {
                             let cacheState = PromptCacheState(
                                 cachedTokens: cachedTokenIds,
                                 previousRenderTokens: currentConversation.renderedTokens,
+                                writtenTurn: currentConversation.writtenTurn,
                                 processedTokenCount: kvCache.processedTokenCount,
                                 mainCacheIsAligned: mainCacheIsAligned,
                                 speculativeReuseCapability: speculativeReuseCapability,

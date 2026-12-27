@@ -1,6 +1,7 @@
 // Copyright © 2026 Apple Inc.
 
 import Foundation
+import MLXLMTestSupport
 import Testing
 
 @testable import MLXLMCommon
@@ -62,6 +63,7 @@ struct DSMLCommittedTurnRuleTests {
             carriesAttentionMask: attentionMask,
             isToolResultContinuation: toolResultContinuation,
             previousGenerationUncommittedTokens: uncommittedTokens,
+            transcriptTurn: .unchanged,
             usesSpeculativeDecoding: usesSpeculativeDecoding)
     }
 
@@ -85,6 +87,7 @@ struct DSMLCommittedTurnRuleTests {
         return PromptCacheState(
             cachedTokens: cached,
             previousRenderTokens: previousRender,
+            writtenTurn: .unchanged,
             processedTokenCount: processedTokenCount,
             mainCacheIsAligned: processedTokenCount == cached.count,
             speculativeReuseCapability: hasDraft
@@ -283,6 +286,7 @@ struct DSMLCommittedTurnRuleTests {
                 turn: turn(prompt: [10, 11, Self.renderedOnly, Self.commit, 20]),
                 cache: PromptCacheState(
                     cachedTokens: [], previousRenderTokens: [10, 11],
+                    writtenTurn: .unchanged,
                     processedTokenCount: 8)) == nil)
     }
 

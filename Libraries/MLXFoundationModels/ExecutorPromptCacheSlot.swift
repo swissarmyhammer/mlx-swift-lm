@@ -105,6 +105,10 @@ final class ExecutorPromptCacheSlot: @unchecked Sendable {
     /// when the request names no session.
     private let key: ExecutorPromptCacheKey?
 
+    /// What each message of the transcript of the request says, as
+    /// ``TranscriptConverter/turns(of:)`` gives it.
+    private let transcript: [CommittedTurn?]
+
     /// Receives each log line. The unified log by default; a test reads the
     /// lines through its own sink.
     private let report: (String) -> Void
@@ -115,12 +119,16 @@ final class ExecutorPromptCacheSlot: @unchecked Sendable {
     ///   - entry: the entry the session checked out, or nil for a cold session.
     ///   - key: the session the entry belongs to, or nil when the request
     ///     names no session.
+    ///   - transcript: what each message of the transcript of the request says.
     ///   - report: receives each log line of the response.
     convenience init(
         _ entry: ExecutorPromptCacheEntry?, key: ExecutorPromptCacheKey? = nil,
+        transcript: [CommittedTurn?] = [],
         report: @escaping (String) -> Void = ExecutorPromptCacheLog.info
     ) {
-        self.init(carrying: entry.map { .memory($0) } ?? .none, key: key, report: report)
+        self.init(
+            carrying: entry.map { .memory($0) } ?? .none, key: key, transcript: transcript,
+            report: report)
     }
 
     /// Creates a slot whose session found its cache on disk. The slot reads
@@ -129,12 +137,15 @@ final class ExecutorPromptCacheSlot: @unchecked Sendable {
     /// - Parameters:
     ///   - handle: the file of the cache, which the check-out gave.
     ///   - key: the session the cache belongs to.
+    ///   - transcript: what each message of the transcript of the request says.
     ///   - report: receives each log line of the response.
     convenience init(
         spilled handle: ExecutorPromptCacheSpilledHandle, key: ExecutorPromptCacheKey?,
+        transcript: [CommittedTurn?] = [],
         report: @escaping (String) -> Void = ExecutorPromptCacheLog.info
     ) {
-        self.init(carrying: .pendingRestore(handle), key: key, report: report)
+        self.init(
+            carrying: .pendingRestore(handle), key: key, transcript: transcript, report: report)
     }
 
     /// Creates a slot holding what a check-out of the session gave.
@@ -143,21 +154,26 @@ final class ExecutorPromptCacheSlot: @unchecked Sendable {
     ///   - checkout: the result of the check-out.
     ///   - key: the session of the request, or nil when the request names no
     ///     session.
-    convenience init(_ checkout: ExecutorPromptCacheCheckout, key: ExecutorPromptCacheKey?) {
+    ///   - transcript: what each message of the transcript of the request says.
+    convenience init(
+        _ checkout: ExecutorPromptCacheCheckout, key: ExecutorPromptCacheKey?,
+        transcript: [CommittedTurn?]
+    ) {
         switch checkout {
-        case .memory(let entry): self.init(entry, key: key)
-        case .spilled(let handle): self.init(spilled: handle, key: key)
-        case .none: self.init(nil, key: key)
+        case .memory(let entry): self.init(entry, key: key, transcript: transcript)
+        case .spilled(let handle): self.init(spilled: handle, key: key, transcript: transcript)
+        case .none: self.init(nil, key: key, transcript: transcript)
         }
     }
 
     /// Creates a slot that holds `carried`.
     private init(
-        carrying carried: Carried, key: ExecutorPromptCacheKey?,
+        carrying carried: Carried, key: ExecutorPromptCacheKey?, transcript: [CommittedTurn?],
         report: @escaping (String) -> Void
     ) {
         self.carried = carried
         self.key = key
+        self.transcript = transcript
         self.report = report
     }
 
@@ -236,7 +252,8 @@ final class ExecutorPromptCacheSlot: @unchecked Sendable {
         let carriedSource = source
         var plan = try ExecutorPromptCachePlan.make(
             reusing: entry, input: input, model: model, parameters: parameters,
-            protocolRules: protocolRules, drafterID: speculation?.resumableDrafter?.drafterID)
+            protocolRules: protocolRules, transcript: transcript,
+            drafterID: speculation?.resumableDrafter?.drafterID)
         carried = .none
         reusedTokenCount = plan?.reusedTokenCount ?? 0
         report(
@@ -354,6 +371,20 @@ final class ExecutorPromptCacheSlot: @unchecked Sendable {
         // every step it was made from.
         eval(outcome.entry?.heldArrays ?? [])
         report(ExecutorPromptCacheReport.commitLine(key: key, outcome: outcome))
+    }
+
+    /// Names what the model said in the response that ends, in the entry its
+    /// last pass left, thus the next request can tell whether the host changed
+    /// that turn.
+    ///
+    /// The entry of an earlier response, which no pass of this one used, keeps
+    /// its own turn.
+    ///
+    /// - Parameter turn: what the response streamed, or nil when it streamed
+    ///   nothing.
+    func finish(saying turn: CommittedTurn?) {
+        guard let turn, let entry, entry.committedTurn == nil else { return }
+        entry.committedTurn = ExecutorCommittedTurn(turn: turn, messageIndex: transcript.count)
     }
 }
 

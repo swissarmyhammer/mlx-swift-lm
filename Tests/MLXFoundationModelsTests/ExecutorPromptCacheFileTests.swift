@@ -6,6 +6,7 @@ import CryptoKit
 import Foundation
 import MLX
 import MLXLMCommon
+import MLXLMTestSupport
 import Testing
 
 @testable import MLXFoundationModels
@@ -358,6 +359,27 @@ struct ExecutorPromptCacheFileTests {
         #expect(
             restored.caches.map(\.offset) == Array(repeating: Self.tokens.count, count: layerCount))
         Self.expectEqualCaches(restored.caches, Self.filledCaches())
+    }
+
+    @Test("a round trip gives back what the model said, and a file without it gives back nothing")
+    func aRoundTripGivesBackTheCommittedTurn() throws {
+        let directory = try Self.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let call = ToolCall(
+            function: .init(
+                name: "read", arguments: ["path": .string("a \"b\" é\n"), "limit": .double(2.5)]))
+        let said = ExecutorCommittedTurn(
+            turn: .saying("done", calls: [call], reasoning: "why"), messageIndex: 3)
+
+        for committedTurn in [said, nil] {
+            let original = Self.entry()
+            original.committedTurn = committedTurn
+            let restored = try ExecutorPromptCacheFile.read(
+                from: try Self.write(original, in: directory), key: Self.key,
+                templates: Self.templates())
+
+            #expect(restored.committedTurn == committedTurn)
+        }
     }
 
     @Test("a round trip gives back the model state")

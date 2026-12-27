@@ -9,6 +9,17 @@ import MLXLMCommon
 
 // MARK: - What a session carries
 
+/// What the model said in the turn a cache ends with, and where the transcript holds that turn.
+struct ExecutorCommittedTurn: Codable, Equatable, Sendable {
+
+    /// What the model said.
+    let turn: CommittedTurn
+
+    /// The index of the turn in the messages of the transcript: the number of messages the
+    /// transcript of its request held.
+    let messageIndex: Int
+}
+
 /// The live key/value cache of one session, and the tokens it holds.
 ///
 /// This is a reference type because the caches it carries are reference types
@@ -35,6 +46,15 @@ final class ExecutorPromptCacheEntry: @unchecked Sendable {
     /// model committed. Empty means no render is on record, thus no rule may
     /// splice.
     let renderTokens: [Int]
+
+    /// What the model said in the turn `tokens` end with, or nil when no turn
+    /// is on record: between two passes of one response, and in a file that a
+    /// writer without this record made.
+    ///
+    /// A committed-turn rule splices only when the next transcript still says
+    /// it. The slot names it when the response ends
+    /// (``ExecutorPromptCacheSlot/finish(saying:)``), while it owns the entry.
+    var committedTurn: ExecutorCommittedTurn?
 
     /// The tokens the last pass generated and `caches` does not hold, which is
     /// what ``ChatSession`` keeps as its uncommitted tokens.
@@ -168,6 +188,8 @@ final class ExecutorPromptCacheEntry: @unchecked Sendable {
     ///   - tokens: the exact tokens `caches` represents.
     ///   - renderTokens: the whole prompt the last pass rendered, or empty
     ///     when no render is on record.
+    ///   - committedTurn: what the model said in the turn `tokens` end with,
+    ///     or nil when no turn is on record.
     ///   - uncommittedTokens: the tokens the last pass generated that `caches`
     ///     does not hold.
     ///   - state: the model state the last pass left, or nil.
@@ -182,6 +204,7 @@ final class ExecutorPromptCacheEntry: @unchecked Sendable {
     ///     whole buffers of the source alive until a write.
     init(
         caches: [KVCache], tokens: [Int], renderTokens: [Int] = [],
+        committedTurn: ExecutorCommittedTurn? = nil,
         uncommittedTokens: [Int] = [], state: LMOutput.State? = nil,
         checkpoint: PromptCacheCheckpoint? = nil,
         instructionsCheckpoint: PromptCacheCheckpoint? = nil,
@@ -190,6 +213,7 @@ final class ExecutorPromptCacheEntry: @unchecked Sendable {
         self.caches = caches
         self.tokens = tokens
         self.renderTokens = renderTokens
+        self.committedTurn = committedTurn
         self.uncommittedTokens = uncommittedTokens
         self.state = state
         self.checkpoint = checkpoint
@@ -287,7 +311,7 @@ final class ExecutorPromptCacheEntry: @unchecked Sendable {
     func copy() throws -> ExecutorPromptCacheEntry {
         ExecutorPromptCacheEntry(
             caches: try caches.map { try $0.checkedCopy() }, tokens: tokens,
-            renderTokens: renderTokens,
+            renderTokens: renderTokens, committedTurn: committedTurn,
             uncommittedTokens: uncommittedTokens, state: state, checkpoint: checkpoint,
             instructionsCheckpoint: instructionsCheckpoint, drafterState: drafterState?.copy(),
             minimumByteCount: byteCount)

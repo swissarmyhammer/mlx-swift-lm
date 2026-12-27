@@ -1,6 +1,7 @@
 // Copyright © 2026 Apple Inc.
 
 import Foundation
+import MLXLMTestSupport
 import Testing
 
 @testable import MLXLMCommon
@@ -87,7 +88,8 @@ struct InklingCommittedTurnRuleTests {
             + [Self.commit] + Self.toolFrame
 
         let decision = try Self.rule().reuse(
-            turn: PromptCacheTurn(promptTokens: prompt, isToolResultContinuation: true),
+            turn: PromptCacheTurn(
+                promptTokens: prompt, isToolResultContinuation: true, transcriptTurn: .unchanged),
             cache: .aligned(
                 Self.conversation + written, previousRender: Self.conversation))
 
@@ -108,7 +110,8 @@ struct InklingCommittedTurnRuleTests {
             + Self.callFrame(Self.renderedCall) + [Self.commit] + results
 
         let decision = try Self.rule().reuse(
-            turn: PromptCacheTurn(promptTokens: prompt, isToolResultContinuation: true),
+            turn: PromptCacheTurn(
+                promptTokens: prompt, isToolResultContinuation: true, transcriptTurn: .unchanged),
             cache: .aligned(
                 Self.conversation + written, previousRender: Self.conversation))
 

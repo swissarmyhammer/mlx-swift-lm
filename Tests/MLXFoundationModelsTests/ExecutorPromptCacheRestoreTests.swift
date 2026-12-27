@@ -7,6 +7,7 @@ import FoundationModels
 import MLX
 import MLXNN
 import Synchronization
+import MLXLMTestSupport
 import Testing
 
 @testable import MLXFoundationModels
@@ -198,34 +199,34 @@ struct ExecutorPromptCacheRestoreTests: PromptCacheSpoolFixtures {
     /// response. Thus the file carries the render that the rule needs.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     private func expectACommittedTurnRestoredFromDiskSplices() async throws {
-        let turn = try await CommittedTurn.planAfterRestore(
-            renderTokens: CommittedTurn.previousRender)
+        let turn = try await CommittedRound.planAfterRestore(
+            renderTokens: CommittedRound.previousRender)
 
-        #expect(turn.restoredRenderTokens == CommittedTurn.previousRender)
+        #expect(turn.restoredRenderTokens == CommittedRound.previousRender)
         #expect(turn.plan.decision == .splice)
-        #expect(turn.plan.reusedTokenCount == CommittedTurn.ledger.count)
-        #expect(turn.plan.representedTokens == CommittedTurn.ledger + CommittedTurn.toolResponse)
-        #expect(turn.plan.input.text.tokens.asArray(Int.self) == CommittedTurn.toolResponse)
+        #expect(turn.plan.reusedTokenCount == CommittedRound.ledger.count)
+        #expect(turn.plan.representedTokens == CommittedRound.ledger + CommittedRound.toolResponse)
+        #expect(turn.plan.input.text.tokens.asArray(Int.self) == CommittedRound.toolResponse)
         let line = try #require(turn.lines.first)
         #expect(turn.lines.count == 1)
-        #expect(line.hasPrefix(Self.planLinePrefix(of: CommittedTurn.key) + "source=disk "))
+        #expect(line.hasPrefix(Self.planLinePrefix(of: CommittedRound.key) + "source=disk "))
         #expect(
             line.hasSuffix(
-                "rendered=\(CommittedTurn.nextRender.count) reused=\(CommittedTurn.ledger.count) "
-                    + "fed=\(CommittedTurn.toolResponse.count) rule=splice"))
+                "rendered=\(CommittedRound.nextRender.count) reused=\(CommittedRound.ledger.count) "
+                    + "fed=\(CommittedRound.toolResponse.count) rule=splice"))
     }
 
     /// Control: the same chain with an entry that records no render. The Qwen rule declines,
     /// thus the plan does not keep the committed turn.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     private func expectACommittedTurnWithNoRenderDoesNotSplice() async throws {
-        let turn = try await CommittedTurn.planAfterRestore(renderTokens: [])
+        let turn = try await CommittedRound.planAfterRestore(renderTokens: [])
 
         #expect(turn.restoredRenderTokens.isEmpty)
         #expect(turn.plan.decision != .splice)
-        #expect(turn.plan.reusedTokenCount < CommittedTurn.ledger.count)
+        #expect(turn.plan.reusedTokenCount < CommittedRound.ledger.count)
         let line = try #require(turn.lines.first)
-        #expect(line.hasPrefix(Self.planLinePrefix(of: CommittedTurn.key) + "source=disk "))
+        #expect(line.hasPrefix(Self.planLinePrefix(of: CommittedRound.key) + "source=disk "))
         #expect(!line.contains("rule=splice"))
     }
 
@@ -560,7 +561,7 @@ private struct SpilledSession: PromptCacheSpoolFixtures {
 
 // MARK: - A committed Qwen turn that went to disk
 
-/// What the first pass after the restore of a ``CommittedTurn`` entry planned.
+/// What the first pass after the restore of a ``CommittedRound`` entry planned.
 private struct CommittedTurnPlan {
 
     /// The render that the restored entry records.
@@ -579,7 +580,7 @@ private struct CommittedTurnPlan {
 /// the last pass and the turn that the model wrote, which ends at the commit token. The next
 /// render writes that turn again in its own tokens, and adds a tool response after the commit.
 @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-private enum CommittedTurn: PromptCacheSpoolFixtures {
+private enum CommittedRound: PromptCacheSpoolFixtures {
 
     /// Stands in for the `<|im_end|>` commit token.
     static let commit = 1
@@ -632,7 +633,9 @@ private enum CommittedTurn: PromptCacheSpoolFixtures {
         let directory = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = await store(in: directory)
-        await store.checkIn(key, entry(tokens: ledger, renderTokens: renderTokens))
+        let entry = entry(tokens: ledger, renderTokens: renderTokens)
+        entry.committedTurn = ExecutorCommittedTurn(turn: .unchanged, messageIndex: 1)
+        await store.checkIn(key, entry)
         await store.waitForSpills()
         let handle = try #require(
             await store.checkOut(key).spilledHandle, "The entry must come back from disk.")
@@ -649,7 +652,9 @@ private enum CommittedTurn: PromptCacheSpoolFixtures {
         restoring handle: ExecutorPromptCacheSpilledHandle
     ) throws -> CommittedTurnPlan {
         var lines: [String] = []
-        let slot = ExecutorPromptCacheSlot(spilled: handle, key: key) { lines.append($0) }
+        let slot = ExecutorPromptCacheSlot(
+            spilled: handle, key: key, transcript: [nil, .unchanged, nil]
+        ) { lines.append($0) }
         let model = ScriptedLanguageModel(
             rounds: [], cacheLayerCount: ScriptedSessionModel.cacheLayerCount)
 

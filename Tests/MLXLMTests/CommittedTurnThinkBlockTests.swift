@@ -1,6 +1,7 @@
 // Copyright © 2026 Apple Inc.
 
 import Foundation
+import MLXLMTestSupport
 import Testing
 
 @testable import MLXLMCommon
@@ -155,7 +156,7 @@ struct CommittedTurnThinkBlockTests {
         let made = try #require(rule.rule(tokenizer))
 
         let decision = made.reuse(
-            turn: PromptCacheTurn(promptTokens: row.prompt),
+            turn: PromptCacheTurn(promptTokens: row.prompt, transcriptTurn: .unchanged),
             cache: .aligned(row.cached, previousRender: row.previousRender))
 
         let expected =
@@ -174,7 +175,7 @@ struct CommittedTurnThinkBlockTests {
         let cached = Self.thinkingOnRender + [Self.generatedOnly]
 
         let decision = rule.markerlessRule(Self.commit).reuse(
-            turn: PromptCacheTurn(promptTokens: prompt),
+            turn: PromptCacheTurn(promptTokens: prompt, transcriptTurn: .unchanged),
             cache: .aligned(cached, previousRender: Self.thinkingOnRender))
 
         #expect(decision == (try Self.spliceAtTheCommit(of: prompt, onto: cached)))

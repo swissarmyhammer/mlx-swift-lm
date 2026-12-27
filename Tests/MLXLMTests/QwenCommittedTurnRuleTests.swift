@@ -1,6 +1,7 @@
 // Copyright © 2026 Apple Inc.
 
 import Foundation
+import MLXLMTestSupport
 import Testing
 
 @testable import MLXLMCommon
@@ -39,7 +40,8 @@ struct QwenCommittedTurnRuleTests {
     private func turn(prompt: [Int], uncommittedTokens: [Int] = []) -> PromptCacheTurn {
         PromptCacheTurn(
             promptTokens: prompt,
-            previousGenerationUncommittedTokens: uncommittedTokens)
+            previousGenerationUncommittedTokens: uncommittedTokens,
+            transcriptTurn: .unchanged)
     }
 
     /// A cache whose timeline agrees with its ledger.
@@ -50,6 +52,7 @@ struct QwenCommittedTurnRuleTests {
         return PromptCacheState(
             cachedTokens: cached,
             previousRenderTokens: previousRender,
+            writtenTurn: .unchanged,
             processedTokenCount: processedTokenCount,
             mainCacheIsAligned: processedTokenCount == cached.count,
             maxTrimCount: 0)
