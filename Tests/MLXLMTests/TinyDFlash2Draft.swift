@@ -24,9 +24,12 @@ enum TinyDFlash2Draft {
     ///     `null`, as the Qwen4 draft does.
     ///   - taps: The target layers the draft reads.
     ///   - blockSize: The trained block.
-    static func json(hiddenSize: Int, targetLayers: Int?, taps: [Int], blockSize: Int = 4)
-        -> String
-    {
+    ///   - isCausal: The `is_causal` of the draft, or `nil` for a draft that does not write it.
+    ///   - layerType: The attention of both layers.
+    static func json(
+        hiddenSize: Int, targetLayers: Int?, taps: [Int], blockSize: Int = 4,
+        isCausal: Bool?, layerType: String = "sliding_attention"
+    ) -> String {
         """
         {
           "architectures": ["DFlash2DraftModel"],
@@ -51,8 +54,9 @@ enum TinyDFlash2Draft {
             "selector_rank": 8,
             "selector_top_k": 4
           },
+          \(isCausal.map { "\"is_causal\": \($0)," } ?? "")
           "sliding_window": 8,
-          "layer_types": ["sliding_attention", "sliding_attention"]
+          "layer_types": ["\(layerType)", "\(layerType)"]
         }
         """
     }

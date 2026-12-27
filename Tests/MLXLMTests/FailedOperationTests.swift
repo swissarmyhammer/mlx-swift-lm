@@ -116,7 +116,7 @@ struct FailedOperationTests {
                 let json = TinyDFlash2Draft.json(
                     hiddenSize: try Qwen4ExpTinyFixture.configuration().textConfiguration
                         .hiddenSize,
-                    targetLayers: nil, taps: Qwen4ExpDFlash2Tests.taps)
+                    targetLayers: nil, taps: Qwen4ExpDFlash2Tests.taps, isCausal: true)
                 return (
                     try await Qwen4ExpTinyFixture.loadModel(),
                     .head(try TinyDFlash2Draft.model(json))

@@ -26,6 +26,7 @@ private let qwen4DraftJSON = """
       "hidden_act": "silu",
       "block_size": 8,
       "num_target_layers": null,
+      "is_causal": true,
       "sliding_window": 2048,
       "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention",
         "sliding_attention", "sliding_attention"],
@@ -65,7 +66,7 @@ struct Qwen4ExpDFlash2Tests {
         return try TinyDFlash2Draft.model(
             TinyDFlash2Draft.json(
                 hiddenSize: Qwen4ExpTinyFixture.configuration().textConfiguration.hiddenSize,
-                targetLayers: nil, taps: taps, blockSize: 8))
+                targetLayers: nil, taps: taps, blockSize: 8, isCausal: true))
     }
 
     @Test("The Qwen4 draft configuration, with no count of target layers, decodes and validates")
@@ -73,6 +74,7 @@ struct Qwen4ExpDFlash2Tests {
         let configuration = try TinyDFlash2Draft.configuration(qwen4DraftJSON)
         try configuration.validateModelConfiguration()
         #expect(configuration.targetLayerCount == nil)
+        #expect(configuration.isCausal)
         #expect(configuration.fitsTarget(ofLayers: 40))
         #expect(!configuration.fitsTarget(ofLayers: 35))
     }
@@ -80,7 +82,8 @@ struct Qwen4ExpDFlash2Tests {
     @Test("A draft that states its target layers fits only a target of that many")
     func statedTargetLayersMustMatch() throws {
         let configuration = try TinyDFlash2Draft.configuration(
-            TinyDFlash2Draft.json(hiddenSize: 64, targetLayers: 4, taps: Self.taps))
+            TinyDFlash2Draft.json(
+                hiddenSize: 64, targetLayers: 4, taps: Self.taps, isCausal: true))
         #expect(configuration.fitsTarget(ofLayers: 4))
         #expect(!configuration.fitsTarget(ofLayers: 5))
     }
@@ -168,18 +171,36 @@ struct Qwen4ExpDFlash2Tests {
         #expect(DFlash2DraftModel.confidentDrafts([0.9, 0.6, 0.4, 0.8], floor: floor) == kept)
     }
 
+    /// The greedy drafts of one block after token 4, without context.
+    private static func drafts(
+        of drafter: DFlash2DraftModel, for target: any LanguageModel, blockSize: Int = 8,
+        floor: Float = 0
+    ) -> [Int32] {
+        var state = drafter.makeState(parameters: nil)
+        state.minimumDraftProbability = floor
+        let drafts = drafter.draftBlock(
+            target: target, lastToken: MLXArray([Int32(4)]), lastHidden: MLXArray(0),
+            sharedKV: [:], positionDeltas: nil, queryOffset: 0, blockSize: blockSize,
+            state: &state, sampler: ArgMaxSampler())
+        #expect(state.cache.allSatisfy { $0.offset == 0 }, "the block stayed in the context")
+        return drafts.flattened().asArray(Int32.self)
+    }
+
+    @Test("A causal draft gives the same drafts in a shorter block", arguments: 2 ... 7)
+    func shorterCausalBlockKeepsTheDrafts(blockSize: Int) async throws {
+        let target = try await Qwen4ExpTinyFixture.loadModel()
+        let drafter = try Self.drafter()
+        #expect(
+            Self.drafts(of: drafter, for: target, blockSize: blockSize)
+                == Array(Self.drafts(of: drafter, for: target).prefix(blockSize - 1)))
+    }
+
     @Test("The drafter state's floor shortens the block and changes no draft")
     func stateFloorShortensTheBlock() async throws {
         let target = try await Qwen4ExpTinyFixture.loadModel()
         let drafter = try Self.drafter()
-        let drafts = [Float(0), 0.01, 1].map { floor in
-            var state = drafter.makeState(parameters: nil)
-            state.minimumDraftProbability = floor
-            return drafter.draftBlock(
-                target: target, lastToken: MLXArray([Int32(4)]), lastHidden: MLXArray(0),
-                sharedKV: [:], positionDeltas: nil, queryOffset: 0, blockSize: 8, state: &state,
-                sampler: ArgMaxSampler()
-            ).flattened().asArray(Int32.self)
+        let drafts = [Float(0), 0.01, 1].map {
+            Self.drafts(of: drafter, for: target, floor: $0)
         }
         #expect(drafts[0].count == 7)
         #expect(drafts[1] == drafts[0])

@@ -51,6 +51,11 @@ public struct DFlash2Configuration: Decodable, Sendable {
     /// Fork: the context rows each draft layer attends, the newest ones, when the layers are
     /// `sliding_attention` (Muse Glimmer 1.5); `nil` for full attention.
     let slidingWindow: Int?
+    /// Fork: whether a block position sees only itself and the block positions before it, next to
+    /// the context (Qwen4-35B-A3B), or the whole block (Muse Glimmer 1.5). A checkpoint that does
+    /// not write `is_causal` gets what SGLang, the reference runtime, gives it: causal
+    /// sliding-window layers, and full-attention layers that see the whole block.
+    let isCausal: Bool
     /// The logical layers of the target that `target_layer_ids` index. Fork: `nil` for a
     /// checkpoint that does not state them (Qwen4-35B-A3B writes `null`); any target that has the
     /// tapped layers then fits.
@@ -75,6 +80,7 @@ public struct DFlash2Configuration: Decodable, Sendable {
         case dflash = "dflash_config"
         case ropeParameters = "rope_parameters"
         case slidingWindow = "sliding_window"
+        case isCausal = "is_causal"
     }
 
     private struct RopeParameters: Decodable {
@@ -116,6 +122,9 @@ public struct DFlash2Configuration: Decodable, Sendable {
         let slidingWindow = try container.decodeIfPresent(Int.self, forKey: .slidingWindow)
         self.slidingWindow =
             layerTypes.allSatisfy({ $0 == "sliding_attention" }) ? slidingWindow : nil
+        isCausal =
+            try container.decodeIfPresent(Bool.self, forKey: .isCausal)
+            ?? layerTypes.contains("sliding_attention")
     }
 }
 
@@ -167,6 +176,13 @@ extension DFlash2Configuration: ModelConfigurationValidating {
     /// Whether the draft reads a target of `layerCount` logical layers.
     func fitsTarget(ofLayers layerCount: Int) -> Bool {
         (targetLayerCount ?? layerCount) == layerCount && hasTappedLayers(ofTargetWith: layerCount)
+    }
+
+    /// Fork: the context cache of one draft layer. A sliding-window draft keeps only the context
+    /// rows it attends.
+    func makeContextCache() -> any KVCache {
+        slidingWindow.map { DFlash2WindowCache(window: $0, blockRows: blockSize) }
+            ?? KVCacheSimple()
     }
 }
 
@@ -240,7 +256,7 @@ final class DFlash2Convolution: Module {
     }
 }
 
-private final class DFlash2Attention: Module {
+final class DFlash2Attention: Module {
     private let configuration: DFlash2Configuration
     private let scale: Float
 
@@ -284,7 +300,8 @@ private final class DFlash2Attention: Module {
         _ = cache.update(keys: keys, values: values)
     }
 
-    /// Every block position attends to the target context and to the whole block.
+    /// Every block position attends to the target context, and to the block positions that
+    /// ``DFlash2Configuration/isCausal`` shows it.
     func callAsFunction(_ x: MLXArray, cache: KVCache) -> MLXArray {
         let offset = cache.offset
         let queries = rope(
@@ -296,7 +313,8 @@ private final class DFlash2Attention: Module {
             offset: offset)
         let values = heads(valueProjection(x), configuration.kvHeads).transposed(0, 2, 1, 3)
         let output = attentionWithCacheUpdate(
-            queries: queries, keys: keys, values: values, cache: cache, scale: scale, mask: .none)
+            queries: queries, keys: keys, values: values, cache: cache, scale: scale,
+            mask: configuration.isCausal ? .causal : .none)
         return outputProjection(output.transposed(0, 2, 1, 3).reshaped(x.dim(0), x.dim(1), -1))
     }
 }
@@ -424,13 +442,7 @@ public final class DFlash2DraftModel: Module, ResumableMTPDrafterModel {
     }
 
     public func makeState(parameters _: GenerateParameters?) -> MTPDrafterState {
-        // Fork: a sliding-window draft keeps only the context rows it attends.
-        MTPDrafterState(
-            cache: layers.map { _ in
-                configuration.slidingWindow.map {
-                    DFlash2WindowCache(window: $0, blockRows: configuration.blockSize)
-                } ?? KVCacheSimple()
-            })
+        MTPDrafterState(cache: layers.map { _ in configuration.makeContextCache() })
     }
 
     public func prepareDrafterState(
@@ -454,11 +466,12 @@ public final class DFlash2DraftModel: Module, ResumableMTPDrafterModel {
             sampler: sampler)
     }
 
-    /// Always runs the whole trained block and keeps the first `blockSize - 1` drafts: the block
-    /// positions attend to each other, so a shorter block would change every draft.
+    /// Runs the whole trained block and keeps the first `blockSize - 1` drafts: the block positions
+    /// attend to each other, so a shorter block would change every draft. Fork: in a causal draft
+    /// no position reads a later one, so only the positions of the kept drafts run.
     ///
     /// With a ``MTPDrafterState/minimumDraftProbability`` it keeps the drafts before the first one
-    /// below the floor, as a chain that stops there, and always the first draft. The whole block is
+    /// below the floor, as a chain that stops there, and always the first draft. The block is
     /// drafted by then, so the floor shortens only the verify pass.
     public func draftBlock(
         target: any LanguageModel, lastToken: MLXArray, lastHidden _: MLXArray,
@@ -468,8 +481,10 @@ public final class DFlash2DraftModel: Module, ResumableMTPDrafterModel {
     ) -> MLXArray {
         let target = dflashTarget(target)
         let drafts = blockSize - 1
-        let block = configuration.blockSize
-        precondition((1 ..< block).contains(drafts), "DFlash 2 drafts 1 to \(block - 1) tokens")
+        precondition(
+            (1 ..< configuration.blockSize).contains(drafts),
+            "DFlash 2 drafts 1 to \(configuration.blockSize - 1) tokens")
+        let block = configuration.isCausal ? blockSize : configuration.blockSize
 
         let anchor = normalizedMTPColumn(lastToken).asType(.int32)
         let masks = MLXArray.full(

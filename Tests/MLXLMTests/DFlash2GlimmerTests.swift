@@ -46,7 +46,8 @@ private let glimmerDraftJSON = """
     """
 
 /// The draft of the tiny Muse Glimmer target of `MuseGlimmerForwardTests`: 5 layers of width 32.
-private let tinyDraftJSON = TinyDFlash2Draft.json(hiddenSize: 32, targetLayers: 5, taps: [1, 3])
+private let tinyDraftJSON = TinyDFlash2Draft.json(
+    hiddenSize: 32, targetLayers: 5, taps: [1, 3], isCausal: false)
 
 @Suite("DFlash 2 draft for Muse Glimmer", .serialized)
 struct DFlash2GlimmerTests {
@@ -58,6 +59,7 @@ struct DFlash2GlimmerTests {
         #expect(configuration.blockSize == 16)
         #expect(configuration.ropeTheta == 500_000)
         #expect(configuration.slidingWindow == 2048)
+        #expect(!configuration.isCausal)
         #expect(configuration.dflash.targetLayerIDs == [1, 13, 25, 37, 49])
         #expect(configuration.dflash.attentionMode == nil)
         let model = DFlash2DraftModel(configuration)
