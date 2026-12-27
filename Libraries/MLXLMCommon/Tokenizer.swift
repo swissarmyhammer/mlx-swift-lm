@@ -576,13 +576,3 @@ public struct NaiveStreamingDetokenizer: StreamingDetokenizer {
         return new
     }
 }
-
-/// Whether the checkpoint in `directory` names the class of its tokenizer, which a loader then
-/// must know.
-///
-/// Without a `tokenizer_config.json` a loader can only guess a name from the model type. Then
-/// `tokenizer.json` alone describes the tokenizer.
-public func namesTokenizerClass(in directory: URL) -> Bool {
-    FileManager.default.fileExists(
-        atPath: directory.appending(component: "tokenizer_config.json").path)
-}

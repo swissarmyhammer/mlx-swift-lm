@@ -194,13 +194,34 @@ struct SelfDescribingWeightsTests {
         }
     }
 
-    @Test("Only a checkpoint with a tokenizer configuration names the class of its tokenizer")
-    func tokenizerClass() throws {
-        try withDirectory { directory, _ in
-            #expect(!namesTokenizerClass(in: directory))
-            try Data("{}".utf8).write(to: directory.appending(component: "tokenizer_config.json"))
-            #expect(namesTokenizerClass(in: directory))
+    @Test("A checkpoint without a tokenizer configuration loads through a folder that has one")
+    func tokenizerFolder() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(component: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let configurationName = "tokenizer_config.json"
+        for name in ["tokenizer.json", "chat_template.jinja"] {
+            try Data(name.utf8).write(to: directory.appending(component: name))
         }
+
+        let standIn = try await withTokenizerFolder(of: directory) { folder in
+            for name in ["tokenizer.json", "chat_template.jinja"] {
+                let text = try String(
+                    contentsOf: folder.appending(component: name), encoding: .utf8)
+                #expect(text == name)
+            }
+            let configuration = try JSONDecoder().decode(
+                [String: String].self,
+                from: Data(contentsOf: folder.appending(component: configurationName)))
+            #expect(configuration == ["tokenizer_class": "PreTrainedTokenizer"])
+            return folder
+        }
+        #expect(!FileManager.default.fileExists(atPath: standIn.path))
+
+        try Data("{}".utf8).write(to: directory.appending(component: configurationName))
+        let own = try await withTokenizerFolder(of: directory) { $0 }
+        #expect(own == directory)
     }
 }
 #endif

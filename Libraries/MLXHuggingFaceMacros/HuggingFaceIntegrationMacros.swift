@@ -158,9 +158,9 @@ public struct TokenizerLoaderMacro: ExpressionMacro {
                         //
                         // import Tokenizers
                         //
-                        let upstream = try await Tokenizers.AutoTokenizer.from(
-                            modelFolder: directory,
-                            strict: MLXLMCommon.namesTokenizerClass(in: directory))
+                        let upstream = try await MLXLMCommon.withTokenizerFolder(of: directory) {
+                            try await Tokenizers.AutoTokenizer.from(modelFolder: $0)
+                        }
                         return #adaptHuggingFaceTokenizer(upstream)
                     }
                 }
