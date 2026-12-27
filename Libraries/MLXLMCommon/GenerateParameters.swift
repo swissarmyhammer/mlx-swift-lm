@@ -279,6 +279,10 @@ public struct GenerateParameters: Sendable {
     /// tokens. `nil` ⇒ the sampler is seeded from system entropy (the prior
     /// default). Inert for autoregressive generation at `temperature == 0`;
     /// block diffusion still uses it to initialize denoising canvases.
+    ///
+    /// With a drafter and without one, a seed draws from the same distribution, but not always
+    /// the same tokens: a verify of many positions rounds apart from a forward of one, which can
+    /// move the bound between two candidates or change the order of two almost equal ones.
     public var seed: UInt64?
 
     /// How an MTP stream with a stateful drafter (Qwen MTP) verifies its drafts when it

@@ -45,6 +45,25 @@ struct MTPSampledDistributionTests {
         }
     }
 
+    /// How the drafter of the suite writes a block.
+    enum Drafting: CaseIterable {
+        /// One token after another, each from the whole vocabulary, as an MTP head drafts.
+        case chain
+
+        /// The walk of a DFlash 2 draft: each slot draws among a few candidates, and the walk
+        /// ends at a slot below the confidence floor.
+        case dflash2Walk
+
+        /// The confidence floor of a round.
+        var floor: Float { self == .chain ? 0 : 0.45 }
+
+        /// The settings to check: every one for a chain, and for the walk one without a processor
+        /// and one with it.
+        var settings: [Setting] {
+            self == .chain ? Setting.allCases : [.topP, .repetitionPenalty]
+        }
+    }
+
     /// The tokens a draw depends on: the last one through the chain, and both through a penalty.
     static let contextSize = 2
 
@@ -64,17 +83,20 @@ struct MTPSampledDistributionTests {
 
     @Test(
         "each token of a drafted reply has the distribution of plain decode",
-        arguments: Setting.allCases, MTPSampledVerification.allCases)
+        arguments: Drafting.allCases.flatMap { drafting in
+            drafting.settings.map { (drafting, $0) }
+        }, MTPSampledVerification.allCases)
     func draftedReplyFollowsPlainDecode(
-        setting: Setting, verification: MTPSampledVerification
+        drafted: (drafting: Drafting, setting: Setting), verification: MTPSampledVerification
     ) throws {
+        let (drafting, setting) = drafted
         var parameters = setting.parameters(maxTokens: Self.replyTokens)
         parameters.mtpSampledVerification = verification
         let prompt = [0, 1]
         var iterator = try MTPSpeculativeTokenIterator(
             input: LMInput(tokens: MLXArray(prompt.map(Int32.init))),
-            mainModel: MarkovTarget(), drafter: MarkovDrafter(), parameters: parameters,
-            blockSize: Self.blockSize)
+            mainModel: MarkovTarget(), drafter: MarkovDrafter(drafting), parameters: parameters,
+            blockSize: Self.blockSize, minimumDraftProbability: drafting.floor)
 
         let reply = prompt + drain(&iterator)
 
@@ -203,6 +225,15 @@ private final class MarkovTarget: Module, LanguageModel, KVCacheDimensionProvide
 /// Its state is empty; it is stateful because only such a drafter is verified in either
 /// ``MTPSampledVerification`` mode.
 private final class MarkovDrafter: Module, StatefulMTPDistributionDrafterModel {
+    /// The candidates of each slot of a DFlash 2 walk.
+    private static let candidateCount = 3
+
+    private let drafting: MTPSampledDistributionTests.Drafting
+
+    init(_ drafting: MTPSampledDistributionTests.Drafting) {
+        self.drafting = drafting
+    }
+
     var requiresSharedTargetKV: Bool { false }
 
     func validateCompatibility(with target: any LanguageModel) throws {}
@@ -241,6 +272,11 @@ private final class MarkovDrafter: Module, StatefulMTPDistributionDrafterModel {
         blockSize: Int, state: inout MTPDrafterState, processor: (any LogitProcessor)?,
         sampler: any LogitSampler
     ) -> MTPDraftBlockOutput {
+        if drafting == .dflash2Walk {
+            return walk(
+                after: lastToken, drafts: blockSize - 1, floor: state.minimumDraftProbability,
+                processor: processor, sampler: sampler)
+        }
         var processor = processor
         var token = lastToken
         var tokens: [MLXArray] = []
@@ -255,5 +291,26 @@ private final class MarkovDrafter: Module, StatefulMTPDistributionDrafterModel {
         }
         return MTPDraftBlockOutput(
             tokens: stacked(tokens, axis: 1), processedLogits: stacked(rows, axis: 1))
+    }
+
+    /// The walk of a DFlash 2 draft whose slots all take the likely tokens after `lastToken` as
+    /// their candidates, and score them after the draft before.
+    private func walk(
+        after lastToken: MLXArray, drafts: Int, floor: Float, processor: (any LogitProcessor)?,
+        sampler: any LogitSampler
+    ) -> MTPDraftBlockOutput {
+        let anchor = normalizedMTPColumn(lastToken).asType(.int32)
+        let logits = broadcast(
+            MarkovChain.drafter.logits(after: anchor),
+            to: [anchor.dim(0), drafts, MarkovChain.vocabularySize])
+        let candidates = argSort(-logits, axis: -1)[.ellipsis, ..<Self.candidateCount]
+        return DFlash2DraftModel.walk(
+            anchor: anchor, logits: logits, candidates: candidates,
+            scores: { slot, previous in
+                takeAlong(
+                    MarkovChain.drafter.logits(after: previous)[0..., 0], candidates[0..., slot],
+                    axis: -1)
+            },
+            floor: floor, processor: processor, sampler: sampler)
     }
 }

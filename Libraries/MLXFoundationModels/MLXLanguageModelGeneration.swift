@@ -1439,9 +1439,8 @@ extension MLXLanguageModel.Executor {
     /// The processor and sampler of a guided pass, from the sampling options of the request.
     ///
     /// A request that sets neither a temperature nor a sampling mode decodes greedily, as a
-    /// guided pass always has, so it keeps MTP speculation: a pass with a processor or a
-    /// sampler decodes plainly. A greedy mode or a zero temperature takes the argmax and also
-    /// keeps speculation.
+    /// guided pass always has. A greedy mode or a zero temperature takes the argmax too. MTP
+    /// speculation runs with any of them.
     ///
     /// - Parameters:
     ///   - maxTokens: The token budget of the pass

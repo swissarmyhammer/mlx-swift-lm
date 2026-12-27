@@ -108,7 +108,7 @@ struct Qwen4MoEMTPCheckpoint: Sendable, CustomTestStringConvertible {
 }
 
 /// The DFlash 2 draft of Qwen4-35B-A3B, pinned.
-private let qwen4MoEDFlash2 = ModelConfiguration(
+let qwen4MoEDFlash2 = ModelConfiguration(
     id: "RadixArk/Qwen4-35B-A3B-Dflash2", revision: "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8")
 
 /// How a run of a Qwen4-35B-A3B checkpoint drafts.

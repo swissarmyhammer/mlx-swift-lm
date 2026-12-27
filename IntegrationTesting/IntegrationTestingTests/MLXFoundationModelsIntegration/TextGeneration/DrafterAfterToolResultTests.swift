@@ -27,24 +27,29 @@ import Tokenizers
 enum DraftedAgentModel: String, CaseIterable, Sendable {
     case museGlimmer
     case qwen4
+    case qwen4DFlash
     case nemoChonk
 
     private var target: ModelConfiguration {
         switch self {
         case .museGlimmer: MuseGlimmerPair.target
-        case .qwen4: qwen4MoEOQ4eMTP
+        case .qwen4, .qwen4DFlash: qwen4MoEOQ4eMTP
         case .nemoChonk: NemoChonkWorkload.checkpoint
         }
     }
 
     /// The MTP heads are in the checkpoints of their targets.
     private var drafter: ModelConfiguration {
-        self == .museGlimmer ? MuseGlimmerPair.draft : target
+        switch self {
+        case .museGlimmer: MuseGlimmerPair.draft
+        case .qwen4DFlash: qwen4MoEDFlash2
+        case .qwen4, .nemoChonk: target
+        }
     }
 
     private var registration: MTPDrafterRegistration {
         switch self {
-        case .museGlimmer: .dflash2
+        case .museGlimmer, .qwen4DFlash: .dflash2
         case .qwen4: .qwen4Exp
         case .nemoChonk: .mistralLarge5
         }
@@ -57,13 +62,16 @@ enum DraftedAgentModel: String, CaseIterable, Sendable {
         return (name ?? $0.rawValue) == $0.rawValue && $0.target.isLocal && $0.drafter.isLocal
     }
 
-    func model() throws -> MLXLanguageModel {
+    /// The target with its drafter or without it. Both share the one loaded container.
+    func model(speculates: Bool = true) throws -> MLXLanguageModel {
         let target = target
         return MLXLanguageModel(
-            configuration: target, capabilities: [.reasoning, .toolCalling],
-            speculativeDecoding: try MLXSpeculativeDecoding(
-                drafterConfiguration: drafter, from: #hubDownloader(),
-                using: #huggingFaceTokenizerLoader(), registration: registration),
+            configuration: target, capabilities: [.reasoning, .guidedGeneration, .toolCalling],
+            speculativeDecoding: speculates
+                ? try MLXSpeculativeDecoding(
+                    drafterConfiguration: drafter, from: #hubDownloader(),
+                    using: #huggingFaceTokenizerLoader(), registration: registration)
+                : nil,
             weightsLocation: {
                 testWeightsLocation(modelID: $0, revision: target.pinnedRevision)
             },
@@ -95,11 +103,12 @@ struct DrafterAfterToolResultTests {
         return (history + [Inkling2BankFixture.question]).joined(separator: "\n\n")
     }
 
-    /// One greedy turn of `session`, and what each of its model calls drafted.
+    /// One greedy turn of `session`: its reply, the reasoning and the reply together, and what each
+    /// of its model calls drafted.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     private static func turn(
         _ prompt: String, in session: LanguageModelSession, tokens: Int? = nil
-    ) async throws -> (text: String, calls: [Inkling2MTPCall]) {
+    ) async throws -> (text: String, written: String, calls: [Inkling2MTPCall]) {
         let calls = Inkling2MTPCallLog()
         let response = try await MLXLanguageModel.Executor.$generationObserver.withValue(
             calls.record
@@ -108,7 +117,12 @@ struct DrafterAfterToolResultTests {
                 to: prompt,
                 options: GenerationOptions(samplingMode: .greedy, maximumResponseTokens: tokens))
         }
-        return (response.content, calls.finished)
+        let reasoning = response.transcriptEntries.flatMap { entry -> [Transcript.Segment] in
+            if case .reasoning(let reasoning) = entry { reasoning.segments } else { [] }
+        }.compactMap { segment -> String? in
+            if case .text(let text) = segment { text.content } else { nil }
+        }
+        return (response.content, reasoning.joined() + response.content, calls.finished)
     }
 
     /// The model finds a customer, reads the balance with the id of the first result, and answers
@@ -123,7 +137,7 @@ struct DrafterAfterToolResultTests {
             model: model, tools: [FindCustomerTool(log: log), GetBalanceTool(log: log)],
             instructions: Inkling2BankFixture.instructions)
 
-        let (text, calls) = try await Self.turn(
+        let (text, _, calls) = try await Self.turn(
             Self.question(withHistory: withHistory), in: session)
 
         for (index, call) in calls.enumerated() {
@@ -171,11 +185,11 @@ struct DrafterAfterToolResultTests {
                     in: LanguageModelSession(model: model, tools: tools, transcript: transcript),
                     tokens: tokens)
             }
-            // The two counts compare only as far as the replies are one text.
-            let shared = zip(warm.text, whole.text).prefix { $0 == $1 }.count
+            // The two counts compare only as far as both turns write one text.
+            let shared = zip(warm.written, whole.written).prefix { $0 == $1 }.count
             Self.report(
-                "\(agent) follow-up, history \(withHistory), \(tokens) tokens: the replies share "
-                    + "\(shared) of \(warm.text.count) and \(whole.text.count) characters")
+                "\(agent) follow-up, history \(withHistory), \(tokens) tokens: the turns share "
+                    + "\(shared) of \(warm.written.count) and \(whole.written.count) characters")
             for (name, turn) in [("warm", warm), ("whole", whole)] {
                 for call in turn.calls {
                     Self.report(

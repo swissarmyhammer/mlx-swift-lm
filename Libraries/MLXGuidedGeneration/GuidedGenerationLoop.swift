@@ -146,8 +146,10 @@ public enum GuidedGenerationLoop {
     /// target, or a target that cannot verify in place, leaves the generation to plain decoding,
     /// and the generation records why on its diagnostic sink, which the response metadata reads.
     ///
-    /// A caller's processor or sampler decodes plainly: the MTP round verifies its drafts
-    /// greedily, and its output is the output of plain greedy decoding only, up to a near tie.
+    /// A caller's processor or sampler decides each token of an MTP round as it decides each
+    /// token of plain decoding, in the same order and with the same random numbers, so the
+    /// output of a sampler with a seed parts from plain decoding only where a batched verify
+    /// rounds apart from a one-token forward.
     ///
     /// - Parameters:
     ///   - speculation: The MTP drafter of the generation, or `nil` for plain decoding.
@@ -191,7 +193,6 @@ public enum GuidedGenerationLoop {
             quantizedKVStart: quantizedKVStart)
         var target = try GuidedTarget(
             model: context.model, parameters: parameters, carried: carried)
-        let speculation = logitProcessor == nil && logitSampler == nil ? speculation : nil
         let drafter = GuidedSpeculation.drafter(of: speculation, for: &target)
         var feed: MTPDrafterPrefillFeed?
         if case .local = drafter {

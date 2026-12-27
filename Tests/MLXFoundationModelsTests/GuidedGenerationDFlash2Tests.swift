@@ -58,6 +58,25 @@ struct GuidedGenerationDFlash2Tests {
         #expect(sink.acceptedDraftTokenCount < sink.draftedTokenCount)
     }
 
+    /// A sampler with a seed, and a penalty that reads the tokens before each decision, decide as
+    /// they decide without the draft: the round draws nothing for a refused draft or after it.
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    @Test(arguments: GuidedFixtureSchema.allCases, [Float?.none, 1.3])
+    func aSampledGenerationSpeculatesToThePlainOutput(
+        schema: GuidedFixtureSchema, repetitionPenalty: Float?
+    ) throws {
+        let (target, drafter) = try Self.models()
+
+        let comparison = try GuidedFixtureComparison(
+            schema: schema.json, prompt: Self.prompt, blockSize: Self.blockSize, target: target,
+            drafter: drafter,
+            sampling: GenerateParameters(
+                temperature: 0.6, topP: 0.95, repetitionPenalty: repetitionPenalty, seed: 7))
+
+        #expect(comparison.speculatedToThePlainOutput)
+        #expect(comparison.speculative.sink.acceptedDraftTokenCount > 0)
+    }
+
     /// A round leaves the caches as the forwards of its kept tokens leave them, one at a time: the
     /// full layers and the sliding layers past their window hold nothing of a refused draft, and
     /// lost no row to it.

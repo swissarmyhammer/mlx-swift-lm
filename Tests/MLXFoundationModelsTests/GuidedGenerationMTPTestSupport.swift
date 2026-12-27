@@ -221,6 +221,8 @@ struct GuidedFixtureRun {
     ///   - tokenizer: The tokenizer of the model.
     ///   - eosTokenIds: The stop tokens the model configuration states.
     ///   - carried: The caches the generation writes into, or `nil` for new ones.
+    ///   - sampling: The parameters whose processor and sampler decide each token, or `nil` for
+    ///     the argmax.
     /// - Returns: What the generation wrote.
     /// - Throws: An error of the generation other than running out of budget.
     static func generate(
@@ -232,7 +234,8 @@ struct GuidedFixtureRun {
         prefill: PrefillParameters = .init(),
         image: LMInput.ProcessedImage? = nil,
         tokenizer: ToolCallAlphabetTokenizer = ToolCallAlphabetTokenizer(),
-        eosTokenIds: Set<Int> = [], carried: GuidedCarriedCache? = nil
+        eosTokenIds: Set<Int> = [], carried: GuidedCarriedCache? = nil,
+        sampling: GenerateParameters? = nil
     ) throws -> GuidedFixtureRun {
         var context = fixture.makeModelContext(eosTokenIds: eosTokenIds)
         context.tokenizer = tokenizer
@@ -262,7 +265,9 @@ struct GuidedFixtureRun {
                     hardReserve: hardReserve, closingBias: grammar.closingBias,
                     whitespaceBias: grammar.whitespaceBias,
                     whitespaceTokenIDs: grammar.whitespaceTokenIDs,
-                    stringTokens: grammar.stringTokens, prefill: prefill,
+                    stringTokens: grammar.stringTokens,
+                    logitProcessor: sampling?.makeProcessor(),
+                    logitSampler: sampling?.makeSampler(), prefill: prefill,
                     speculation: speculation, bufferPoolClearing: bufferPoolClearing,
                     carried: carried,
                     handOff: GuidedCacheHandOff(generationDidEnd: { generated = $0 })
@@ -290,13 +295,15 @@ struct GuidedFixtureComparison {
     init(
         schema: String, prompt: [Int], blockSize: Int,
         target: any MLXLMCommon.LanguageModel, drafter: any MTPDrafterModel,
-        prefill: PrefillParameters = .init(), image: LMInput.ProcessedImage? = nil
+        prefill: PrefillParameters = .init(), image: LMInput.ProcessedImage? = nil,
+        sampling: GenerateParameters? = nil
     ) throws {
         let fixture = try Qwen35MTPFixture()
         func run(blockSize: Int?) throws -> GuidedFixtureRun {
             try GuidedFixtureRun.generate(
                 schema: schema, prompt: prompt, fixture: fixture, blockSize: blockSize,
-                drafter: drafter, target: target, prefill: prefill, image: image)
+                drafter: drafter, target: target, prefill: prefill, image: image,
+                sampling: sampling)
         }
         plain = try run(blockSize: nil)
         speculative = try run(blockSize: blockSize)

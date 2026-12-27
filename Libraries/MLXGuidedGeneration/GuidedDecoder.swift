@@ -140,7 +140,23 @@ struct GuidedDecoder {
     mutating func decide(from logits: MLXArray) throws -> [Int32]? {
         try Task.checkCancellation()
         guard !stopsBeforeDeciding() else { return nil }
-        note(position)
+        return try settle(choose(from: logits, at: position), from: logits)
+    }
+
+    /// Whether every decision is the argmax of its constrained logits, which many positions can
+    /// take in one readback. A caller's processor or sampler decides one position after another.
+    var decidesByArgmax: Bool { logitProcessor == nil && logitSampler == nil }
+
+    /// Chooses the token at `position` from the last row of `logits`, and tells the caller's
+    /// processor of it. The matcher does not learn of it.
+    ///
+    /// - Parameters:
+    ///   - logits: Target logits, shape `[B, positions, vocabulary]`.
+    ///   - position: The position the token follows.
+    /// - Returns: The token.
+    /// - Throws: ``GrammarError/commitFailed(_:)`` when the caller's sampler chose a token the
+    ///   grammar excludes.
+    mutating func choose(from logits: MLXArray, at position: GuidedPosition) throws -> Int {
         let token = Int(
             GuidedGenerationLoop.applyMaskAndSample(
                 logits: logits, maskArray: position.maskArray,
@@ -157,6 +173,19 @@ struct GuidedDecoder {
                 "the sampler chose token \(token), which the grammar does not allow")
         }
         logitProcessor?.didSample(token: MLXArray([Int32(token)]))
+        return token
+    }
+
+    /// Commits `token`, chosen at ``position``, to the matcher, and emits it with the tokens the
+    /// grammar fast-forwarded after it.
+    ///
+    /// - Parameters:
+    ///   - token: The token ``choose(from:at:)`` gave.
+    ///   - logits: The logits it was chosen from.
+    /// - Returns: The tokens to feed the target next, or `nil` when the generation stops.
+    /// - Throws: The error of the matcher.
+    mutating func settle(_ token: Int, from logits: MLXArray) throws -> [Int32]? {
+        note(position)
         guard !rules.endsGeneration(token, at: position) else {
             logStop("EOS/unk tokenId=\(token) at token \(tokenCount)")
             grammarStopped = true

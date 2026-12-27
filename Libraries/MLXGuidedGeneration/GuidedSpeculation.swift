@@ -335,8 +335,8 @@ struct GuidedSpeculation {
         let drafts = chain.drafts
         let batch = Self.verifyBatch(after: bonus, drafts: drafts, target: target)
         let output = try target.verify(batch.tokens)
-        let accepted = try Self.acceptedDraftCount(
-            drafts, verifyLogits: output.logits, rules: decoder.rules)
+        let (accepted, refusing) = try Self.verdict(
+            on: drafts, verifyLogits: output.logits, decoder: &decoder)
         diagnosticSink?.recordSpeculativeRound(
             draftedTokenCount: drafts.count, acceptedDraftTokenCount: accepted)
 
@@ -356,7 +356,7 @@ struct GuidedSpeculation {
         if accepted < drafts.count {
             try rollBack(chain, from: accepted)
             try decoder.restore(to: drafts[accepted].position)
-            next = try Self.decide(at: kept - 1, of: output.logits, decoder: &decoder)
+            next = try decoder.settle(refusing, from: output.logits.row(at: kept - 1))
         } else if !batch.feedsLastDraft {
             next = lastFeed
         } else {
@@ -605,7 +605,7 @@ struct GuidedSpeculation {
         at row: Int, of logits: MLXArray, decoder: inout GuidedDecoder
     ) throws -> [Int32]? {
         guard decoder.hasBudget else { return nil }
-        return try decoder.decide(from: logits[0..., row ..< (row + 1), 0...])
+        return try decoder.decide(from: logits.row(at: row))
     }
 
     /// The verify of a round: the decided token, every draft but the last, and the feed of the
@@ -624,20 +624,40 @@ struct GuidedSpeculation {
         return VerifyBatch(tokens: withLast, feedsLastDraft: true)
     }
 
-    /// The drafts the target accepts: the longest run whose every draft is the target's own
-    /// decision at its position, the argmax of the verify row before it under the position's
-    /// mask and bias.
+    /// How many drafts the target accepts, the longest run whose every draft is the target's own
+    /// decision at its position, and the decision that refuses the draft after them.
     ///
-    /// - Throws: The MLX error of the evaluation of `verifyLogits`.
-    private static func acceptedDraftCount(
-        _ drafts: [GuidedDraft], verifyLogits: MLXArray, rules: GuidedDecisionRules
-    ) throws -> Int {
-        guard !drafts.isEmpty else { return 0 }
-        let rows = drafts.enumerated().map { index, draft in
-            rules.constrainedLogits(verifyLogits[0..., index, 0...], at: draft.position)
+    /// An argmax decides every position in one readback. A caller's processor or sampler decides
+    /// them in order and stops at the first that differs, so both see the decisions of plain
+    /// decoding and no other: a sampler with a seed draws the random numbers of plain decoding.
+    ///
+    /// - Parameters:
+    ///   - drafts: The drafts of the round.
+    ///   - verifyLogits: The target logits: row `i` decides at the position of draft `i`.
+    ///   - decoder: The decisions of the generation.
+    /// - Returns: The accepted drafts, and the target's token in place of the next one, which
+    ///   has no meaning when the target accepts every draft.
+    /// - Throws: As ``GuidedDecoder/choose(from:at:)`` throws, and the MLX error of the evaluation
+    ///   of `verifyLogits`.
+    private static func verdict(
+        on drafts: [GuidedDraft], verifyLogits: MLXArray, decoder: inout GuidedDecoder
+    ) throws -> (accepted: Int, refusing: Int) {
+        var decisions: [Int] = []
+        if decoder.decidesByArgmax, !drafts.isEmpty {
+            let rows = drafts.enumerated().map { index, draft in
+                decoder.rules.constrainedLogits(
+                    verifyLogits[0..., index, 0...], at: draft.position)
+            }
+            decisions = argMax(concatenated(rows, axis: 0), axis: -1).asArray(Int.self)
+            try MLXFailureScope.check()
+        } else {
+            for (index, draft) in drafts.enumerated() {
+                decisions.append(
+                    try decoder.choose(from: verifyLogits.row(at: index), at: draft.position))
+                guard decisions[index] == draft.token else { break }
+            }
         }
-        let decisions = argMax(concatenated(rows, axis: 0), axis: -1).asArray(Int.self)
-        try MLXFailureScope.check()
-        return zip(decisions, drafts).prefix { $0.0 == $0.1.token }.count
+        let accepted = zip(decisions, drafts).prefix { $0.0 == $0.1.token }.count
+        return (accepted, accepted < drafts.count ? decisions[accepted] : 0)
     }
 }

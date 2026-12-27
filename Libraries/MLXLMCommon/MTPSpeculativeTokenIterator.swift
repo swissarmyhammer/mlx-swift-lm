@@ -124,7 +124,7 @@ extension MLXArray {
     ///
     /// - Parameter position: The position to read.
     /// - Returns: The row, shape `[B, 1, dimensions]`.
-    fileprivate func row(at position: Int) -> MLXArray {
+    package func row(at position: Int) -> MLXArray {
         self[0..., position ..< (position + 1), 0...]
     }
 
