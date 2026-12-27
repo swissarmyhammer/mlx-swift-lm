@@ -630,6 +630,9 @@ private class MuseGlimmerTextModel: Module {
         forward(inputs, cache: cache, inputEmbedding: inputEmbedding, taps: []).hidden
     }
 
+    /// The normalized token embeddings, which the first layer takes.
+    func embed(_ inputs: MLXArray) -> MLXArray { embedNorm(embedTokens(inputs)) }
+
     /// The normalized final hidden states, and the output of each layer in `taps`, in the order
     /// of `taps`. A DFlash 2 draft reads such layer outputs.
     func forward(
@@ -642,7 +645,7 @@ private class MuseGlimmerTextModel: Module {
         if let inputEmbedding {
             h = inputEmbedding
         } else {
-            h = embedNorm(embedTokens(inputs!))
+            h = embed(inputs!)
         }
 
         let layerCache = cache ?? Array(repeating: nil, count: layers.count)
@@ -1275,23 +1278,12 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
         return perceptionEmbNorm(features)
     }
 
-    /// Token embeddings with any image features spliced in, always shaped
+    /// The embeddings of `ids`, `[1, length]`, with the image features spliced in:
     /// `[1, length, hidden]`.
-    ///
-    /// The rank is part of the contract: ``prepare(_:cache:state:prefill:)``
-    /// chunks along axis 1, so a 2-D result would silently chunk along the hidden
-    /// dimension instead of the sequence.
     private func inputEmbeddings(
-        inputIds: MLXArray, pixelValues: MLXArray?, grid: [THW]
+        ids: MLXArray, pixelValues: MLXArray, grid: [THW]
     ) throws -> MLXArray {
-        let ids = inputIds.ndim == 1 ? inputIds.expandedDimensions(axis: 0) : inputIds
-        let textModel = languageModel.model
-        var embeddings = textModel.embedNorm(textModel.embedTokens(ids))
-        if embeddings.ndim == 2 {
-            embeddings = embeddings.expandedDimensions(axis: 0)
-        }
-
-        guard let pixelValues else { return embeddings }
+        let embeddings = languageModel.model.embed(ids)
 
         // Image features are already normalized by `perception_emb_norm`; they
         // deliberately do not go through `embed_norm`.
@@ -1326,11 +1318,11 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
         var tokens = input.text.tokens
         if tokens.ndim == 1 { tokens = tokens.expandedDimensions(axis: 0) }
 
-        let embeddings = try inputEmbeddings(
-            inputIds: tokens,
-            pixelValues: input.image?.pixels,
-            grid: input.image?.frames ?? []
-        )
+        let embeddings = PromptEmbeddings(
+            spliced: try input.image.map {
+                try inputEmbeddings(ids: tokens, pixelValues: $0.pixels, grid: $0.frames ?? [])
+            },
+            tokens: tokens, embed: languageModel.model.embed)
 
         // Chunked prefill is not optional here: a full-resolution image can add
         // thousands of tokens on top of the prompt, and a single pass through 52
@@ -1346,9 +1338,9 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
         let taps = drafterTaps(state)
         let feed = taps == nil ? nil : state?.mtpPrefillChunkHandler
         let optionalCache = convertedCache.map { $0 as KVCache? }
-        let totalPositions = embeddings.dim(1)
+        let totalPositions = embeddings.count
         let processed = try prefill.forEachChunk(total: totalPositions) { range in
-            let chunk = embeddings[0..., range, 0...]
+            let chunk = embeddings[range]
             if let taps, let feed {
                 let rows = languageModel.model.forward(
                     nil, cache: optionalCache, inputEmbedding: chunk, taps: taps)
@@ -1360,7 +1352,7 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
         }
         if processed > 0 { eval(cache) }
         defer { prefill.progress?(totalPositions, totalPositions) }
-        let remaining = embeddings[0..., processed..., 0...]
+        let remaining = embeddings[processed...]
         guard let taps else {
             return .logits(
                 languageModel(nil, cache: convertedCache, inputEmbedding: remaining))

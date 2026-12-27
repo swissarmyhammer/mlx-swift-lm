@@ -625,27 +625,15 @@ public class Mistral3VLM: Module, VLMModel, KVCacheDimensionProvider {
     }
 
     private func getInputEmbeddings(
-        inputIds: MLXArray?,
-        pixelValues: MLXArray?,
-        imageSizes: [(Int, Int)]?
+        inputIds: MLXArray,
+        pixelValues: MLXArray,
+        imageSizes: [(Int, Int)]
     ) throws -> MLXArray {
-        guard var pixelValues, let imageSizes else {
-            guard let inputIds else {
-                fatalError("Either inputIds or pixelValues must be provided")
-            }
-            return languageModel.embedTokens(inputIds)
-        }
-
-        guard let inputIds else {
-            fatalError("inputIds required when pixelValues provided")
-        }
-
         let inputsEmbeds = languageModel.embedTokens(inputIds)
 
         // Handle 3D pixel values (missing batch dimension)
-        if pixelValues.ndim == 3 {
-            pixelValues = pixelValues.expandedDimensions(axis: 0)
-        }
+        let pixelValues =
+            pixelValues.ndim == 3 ? pixelValues.expandedDimensions(axis: 0) : pixelValues
 
         // Process through vision tower (reuses Pixtral vision model)
         let (_, _, hiddenStates) = visionTower(
@@ -739,35 +727,28 @@ public class Mistral3VLM: Module, VLMModel, KVCacheDimensionProvider {
     {
         var inputIds = input.text.tokens
         if inputIds.ndim == 1 { inputIds = inputIds.expandedDimensions(axis: 0) }
-        let pixelValues = input.image?.pixels
 
-        // Extract image sizes from frames or fall back to config defaults
-        let imageSizes: [(Int, Int)]?
-        if let frames = input.image?.frames {
-            imageSizes = frames.map { ($0.h, $0.w) }
-        } else if pixelValues != nil {
-            imageSizes = [(config.visionConfig.imageSize, config.visionConfig.imageSize)]
-        } else {
-            imageSizes = nil
-        }
+        let embeddings = PromptEmbeddings(
+            spliced: try input.image.map { image in
+                // The frames give the image sizes, or else the config does.
+                let side = config.visionConfig.imageSize
+                return try getInputEmbeddings(
+                    inputIds: inputIds, pixelValues: image.pixels,
+                    imageSizes: image.frames?.map { ($0.h, $0.w) } ?? [(side, side)])
+            },
+            tokens: inputIds, embed: languageModel.embedTokens.callAsFunction)
 
-        let embeddings = try getInputEmbeddings(
-            inputIds: inputIds,
-            pixelValues: pixelValues,
-            imageSizes: imageSizes
-        )
-
-        let totalPositions = embeddings.dim(1)
+        let totalPositions = embeddings.count
         let processed = try prefill.forEachChunk(total: totalPositions) { range in
             _ = languageModel(
                 inputIds[0..., range], cache: cache,
-                inputsEmbeds: embeddings[0..., range, 0...])
+                inputsEmbeds: embeddings[range])
             asyncEval(cache)
         }
         if processed > 0 { eval(cache) }
         let logits = languageModel(
             inputIds[0..., processed...], cache: cache,
-            inputsEmbeds: embeddings[0..., processed..., 0...])
+            inputsEmbeds: embeddings[processed...])
         prefill.progress?(totalPositions, totalPositions)
         return .logits(.init(logits: logits))
     }

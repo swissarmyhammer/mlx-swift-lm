@@ -600,20 +600,23 @@ public class LFM2VL: Module, VLMModel, KVCacheDimensionProvider {
             features = try imageFeatures(pixels: pixels, spatialShapes: spatialShapes)
         }
 
-        let embeddings = try inputEmbeddings(
-            tokens: input.text.tokens, imageFeatures: features)
+        var tokens = input.text.tokens
+        if tokens.ndim == 1 { tokens = tokens.expandedDimensions(axis: 0) }
+        let embeddings = PromptEmbeddings(
+            spliced: try features.map { try inputEmbeddings(tokens: tokens, imageFeatures: $0) },
+            tokens: tokens, embed: languageModel.model.embedTokens.callAsFunction)
 
         let result = try withPreparedCache(cache, lengths: input.text.sequenceLengths) {
-            let totalPositions = embeddings.dim(1)
+            let totalPositions = embeddings.count
             let processed = try prefill.forEachChunk(total: totalPositions) { range in
                 _ = languageModel(
-                    nil, cache: cache, inputsEmbeds: embeddings[0..., range, 0...])
+                    nil, cache: cache, inputsEmbeds: embeddings[range])
                 asyncEval(cache)
             }
             if processed > 0 { eval(cache) }
 
             let result = languageModel(
-                nil, cache: cache, inputsEmbeds: embeddings[0..., processed..., 0...])
+                nil, cache: cache, inputsEmbeds: embeddings[processed...])
             prefill.progress?(totalPositions, totalPositions)
             return result
         }

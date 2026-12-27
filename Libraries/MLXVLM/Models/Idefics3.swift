@@ -651,19 +651,7 @@ public class Idefics3: Module, VLMModel, KVCacheDimensionProvider {
         self._connector.wrappedValue = Idefics3Connector(config)
     }
 
-    private func getInputEmbeddings(inputIds: MLXArray?, pixelValues: MLXArray?) -> MLXArray {
-        if pixelValues == nil {
-            guard let inputIds = inputIds else {
-                fatalError("inputIds required if no pixelValues")
-            }
-            let inputs_embeds = languageModel.getEmbeddings(for: inputIds)
-            return inputs_embeds
-        }
-
-        guard let inputIds = inputIds, let pixelValues = pixelValues else {
-            fatalError("inputIds and pixelValues required")
-        }
-
+    private func getInputEmbeddings(inputIds: MLXArray, pixelValues: MLXArray) -> MLXArray {
         let inputs_embeds = languageModel.getEmbeddings(for: inputIds)
         let (pooler_output, _, _) = visionModel(
             pixelValues,
@@ -785,28 +773,26 @@ public class Idefics3: Module, VLMModel, KVCacheDimensionProvider {
     {
         var inputIds = input.text.tokens
         if inputIds.ndim == 1 { inputIds = inputIds.expandedDimensions(axis: 0) }
-        let pixelValues = input.image?.pixels
-        if let pixelValues {
-            try validateImageInputs(inputIds: inputIds, pixelValues: pixelValues)
-        }
-        let embeddings = getInputEmbeddings(
-            inputIds: inputIds,
-            pixelValues: pixelValues
-        )
+        let embeddings = PromptEmbeddings(
+            spliced: try input.image.map {
+                try validateImageInputs(inputIds: inputIds, pixelValues: $0.pixels)
+                return getInputEmbeddings(inputIds: inputIds, pixelValues: $0.pixels)
+            },
+            tokens: inputIds, embed: languageModel.getEmbeddings(for:))
 
         // Prefill the merged image+text embeddings in chunks, matching mlx-vlm
         // (and `LLMModel.prepare`'s token chunking): evaluate the KV cache
         // between chunks, leaving the last embedding for the logits.
-        let totalTokens = embeddings.dim(1)
+        let totalTokens = embeddings.count
         let processed = try prefill.forEachChunk(total: totalTokens) { range in
-            _ = languageModel(nil, cache: cache, inputs_embeds: embeddings[0..., range])
+            _ = languageModel(nil, cache: cache, inputs_embeds: embeddings[range])
             eval(cache)
         }
 
         // The prefix is now in the KV cache; the final embedding(s) yield the
         // first-token logits.
         let result = languageModel(
-            nil, cache: cache, inputs_embeds: embeddings[0..., processed...])
+            nil, cache: cache, inputs_embeds: embeddings[processed...])
         prefill.progress?(totalTokens, totalTokens)
         return .logits(result)
     }

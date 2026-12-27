@@ -775,20 +775,9 @@ public class PixtralVLM: Module, VLMModel, KVCacheDimensionProvider {
     }
 
     private func getInputEmbeddings(
-        inputIds: MLXArray?,
-        pixelValues: MLXArray?
+        inputIds: MLXArray,
+        pixelValues: MLXArray
     ) -> MLXArray {
-        guard let pixelValues else {
-            guard let inputIds else {
-                fatalError("Either inputIds or pixelValues must be provided")
-            }
-            return languageModel.model.embedTokens(inputIds)
-        }
-
-        guard let inputIds else {
-            fatalError("inputIds required when pixelValues provided")
-        }
-
         let inputsEmbeds = languageModel.model.embedTokens(inputIds)
 
         // Process through vision tower
@@ -874,24 +863,24 @@ public class PixtralVLM: Module, VLMModel, KVCacheDimensionProvider {
     {
         var inputIds = input.text.tokens
         if inputIds.ndim == 1 { inputIds = inputIds.expandedDimensions(axis: 0) }
-        let pixelValues = input.image?.pixels
 
-        let embeddings = getInputEmbeddings(
-            inputIds: inputIds,
-            pixelValues: pixelValues
-        )
+        let embeddings = PromptEmbeddings(
+            spliced: input.image.map {
+                getInputEmbeddings(inputIds: inputIds, pixelValues: $0.pixels)
+            },
+            tokens: inputIds, embed: languageModel.model.embedTokens.callAsFunction)
 
-        let totalPositions = embeddings.dim(1)
+        let totalPositions = embeddings.count
         let processed = try prefill.forEachChunk(total: totalPositions) { range in
             _ = languageModel(
                 inputIds[0..., range], cache: cache,
-                inputsEmbeds: embeddings[0..., range, 0...])
+                inputsEmbeds: embeddings[range])
             asyncEval(cache)
         }
         if processed > 0 { eval(cache) }
         let logits = languageModel(
             inputIds[0..., processed...], cache: cache,
-            inputsEmbeds: embeddings[0..., processed..., 0...])
+            inputsEmbeds: embeddings[processed...])
         prefill.progress?(totalPositions, totalPositions)
         return .logits(.init(logits: logits))
     }

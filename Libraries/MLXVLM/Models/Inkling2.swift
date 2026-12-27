@@ -358,21 +358,18 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider,
     ) throws -> PrepareResult {
         var tokens = input.text.tokens
         if tokens.ndim == 1 { tokens = tokens.expandedDimensions(axis: 0) }
-        // Image features are spliced into the whole prompt's embeddings. Text embeds one
-        // chunk at a time, so a long prompt never holds all of its embeddings.
-        let spliced =
-            input.image?.frames == nil ? nil : try inputEmbeddings(tokens, image: input.image)
-        func embeddings(_ range: Range<Int>) -> MLXArray {
-            spliced?[0..., range, 0...] ?? languageModel.embed(tokens[0..., range])
-        }
+        let embeddings = PromptEmbeddings(
+            spliced: input.image?.frames == nil
+                ? nil : try inputEmbeddings(tokens, image: input.image),
+            tokens: tokens, embed: languageModel.embed)
         let taps = drafterTaps(state)
         let feed = taps == nil ? nil : state?.mtpPrefillChunkHandler
 
-        let total = tokens.dim(1)
+        let total = embeddings.count
         let processed = try prefill.forEachChunk(
             total: total, defaultStepSize: defaultPrefillStepSize
         ) { range in
-            let chunk = embeddings(range)
+            let chunk = embeddings[range]
             if let taps, let feed {
                 let rows = languageModel.forward(chunk, cache: cache, outputRows: nil, taps: taps)
                 feed(tokens[0..., range], concatenatedTaps(rows.taps), nil)
@@ -382,7 +379,7 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider,
             asyncEval(cache)
         }
         if processed > 0 { eval(cache) }
-        let remaining = embeddings(processed ..< total)
+        let remaining = embeddings[processed...]
         let last = remaining.dim(1)
         defer { prefill.progress?(total, total) }
         guard let taps else {

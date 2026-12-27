@@ -163,7 +163,7 @@ final class LFM3VL: Module, LanguageModel, KVCacheDimensionProvider, LoRAModel {
         guard ids.allSatisfy({ $0 >= 0 && $0 < vocabularySize }) else {
             throw VLMError.processing("LFM3-VL token ID is outside the vocabulary")
         }
-        let embeddings = languageModel.model.embed(tokens)
+        let spliced = languageModel.model.embed(tokens)
         func insert(pixels: MLXArray?, frames: [THW]?, token: Int) throws {
             let indices = ids.indices.filter { ids[$0] == token }
             guard let pixels else {
@@ -185,20 +185,23 @@ final class LFM3VL: Module, LanguageModel, KVCacheDimensionProvider, LoRAModel {
                 throw VLMError.processing(
                     "LFM3-VL media token count does not match projected features")
             }
-            embeddings[0, MLXArray(indices), 0...] = features.asType(embeddings.dtype)
+            spliced[0, MLXArray(indices), 0...] = features.asType(spliced.dtype)
         }
         try insert(
             pixels: input.image?.pixels, frames: input.image?.frames, token: config.imageToken)
         try insert(
             pixels: input.video?.pixels, frames: input.video?.frames, token: config.videoToken)
-        let total = tokens.dim(1)
+        let embeddings = PromptEmbeddings(
+            spliced: input.image == nil && input.video == nil ? nil : spliced,
+            tokens: tokens, embed: languageModel.model.embed)
+        let total = embeddings.count
         let consumed = try prefill.forEachChunk(total: total, reserving: 1) { range in
             let hidden = languageModel.model(
-                embeddings: embeddings[0..., range, 0...], cache: cache)
+                embeddings: embeddings[range], cache: cache)
             eval(hidden, cache)
         }
         let hidden = languageModel.model(
-            embeddings: embeddings[0..., consumed..., 0...], cache: cache)
+            embeddings: embeddings[consumed...], cache: cache)
         let projection: Module = languageModel.head ?? languageModel.model.embedTokens
         let logits = languageModel.logits(
             quantizedVocabularyProjectionInput(hidden, projection: projection))[0..., (-1)..., 0...]

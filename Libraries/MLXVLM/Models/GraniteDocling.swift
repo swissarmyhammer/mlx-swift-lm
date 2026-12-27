@@ -849,13 +849,10 @@ public class GraniteDocling: Module, VLMModel, KVCacheDimensionProvider {
 
     /// Token embeddings with the image features written over the image tokens, and the
     /// DeepStack features as `[1, length, layers, hidden]` with zeros at text positions.
-    private func inputEmbeddings(inputIds: MLXArray, pixelValues: MLXArray?) throws
-        -> (MLXArray, MLXArray?)
+    private func inputEmbeddings(inputIds: MLXArray, pixelValues: MLXArray) throws
+        -> (embeddings: MLXArray, deepStack: MLXArray)
     {
         let embeddings = languageModel.model.embedTokens(inputIds)
-        guard let pixelValues else {
-            return (embeddings, nil)
-        }
 
         // The image positions below are positions in one sequence.
         guard inputIds.dim(0) == 1 else {
@@ -916,18 +913,22 @@ public class GraniteDocling: Module, VLMModel, KVCacheDimensionProvider {
         var inputIds = input.text.tokens
         if inputIds.ndim == 1 { inputIds = inputIds.expandedDimensions(axis: 0) }
 
-        let (embeddings, deepStack) = try inputEmbeddings(
-            inputIds: inputIds, pixelValues: input.image?.pixels)
+        let image = try input.image.map {
+            try inputEmbeddings(inputIds: inputIds, pixelValues: $0.pixels)
+        }
+        let embeddings = PromptEmbeddings(
+            spliced: image?.embeddings, tokens: inputIds,
+            embed: languageModel.model.embedTokens.callAsFunction)
 
         // The DeepStack features belong to prompt positions, so slice them with the embeddings.
         func forward(_ range: Range<Int>) -> MLXArray {
             languageModel(
-                inputEmbedding: embeddings[0..., range],
-                deepStack: deepStack?[0..., range],
+                inputEmbedding: embeddings[range],
+                deepStack: image?.deepStack[0..., range],
                 cache: cache)
         }
 
-        let total = embeddings.dim(1)
+        let total = embeddings.count
         let processed = try prefill.forEachChunk(total: total) { range in
             _ = forward(range)
             eval(cache)

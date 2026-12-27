@@ -1081,13 +1081,9 @@ public class FastVLM: Module, VLMModel, KVCacheDimensionProvider {
         languageModel.model.layers
     }
 
-    private func getInputEmbeddings(inputIds: MLXArray, pixelValues: MLXArray?, mask: MLXArray?)
+    private func getInputEmbeddings(inputIds: MLXArray, pixelValues: MLXArray, mask: MLXArray?)
         throws -> MLXArray
     {
-        guard let pixelValues = pixelValues else {
-            return languageModel.model.embedTokens(inputIds)
-        }
-
         let dtype = visionModel.visionModel.patchEmbed.blocks[0].reparamConv.weight.dtype
         let (_, imageFeatures, _) = visionModel(
             pixelValues.asType(dtype).transposed(0, 2, 3, 1))
@@ -1194,19 +1190,20 @@ public class FastVLM: Module, VLMModel, KVCacheDimensionProvider {
     {
         var tokens = input.text.tokens
         if tokens.ndim == 1 { tokens = tokens.expandedDimensions(axis: 0) }
-        let embeddings = try getInputEmbeddings(
-            inputIds: tokens,
-            pixelValues: input.image?.pixels,
-            mask: input.text.mask
-        )
-        let totalPositions = embeddings.dim(1)
+        let embeddings = PromptEmbeddings(
+            spliced: try input.image.map {
+                try getInputEmbeddings(
+                    inputIds: tokens, pixelValues: $0.pixels, mask: input.text.mask)
+            },
+            tokens: tokens, embed: languageModel.model.embedTokens.callAsFunction)
+        let totalPositions = embeddings.count
         let processed = try prefill.forEachChunk(total: totalPositions) { range in
-            _ = languageModel(nil, cache: cache, inputEmbedding: embeddings[0..., range, 0...])
+            _ = languageModel(nil, cache: cache, inputEmbedding: embeddings[range])
             asyncEval(cache)
         }
         if processed > 0 { eval(cache) }
         let result = languageModel(
-            nil, cache: cache, inputEmbedding: embeddings[0..., processed..., 0...])
+            nil, cache: cache, inputEmbedding: embeddings[processed...])
         prefill.progress?(totalPositions, totalPositions)
         return .logits(result)
     }
