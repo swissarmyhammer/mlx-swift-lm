@@ -28,6 +28,13 @@ public struct RemoteDecodeStep: Codable, Sendable, Hashable {
     /// nothing.
     public let sampling: RemoteSampling
 
+    /// The most likely tokens of each step that the reply reports beside the token rank 0
+    /// sampled, or nil for none: see
+    /// ``RemoteModelReply/decoded(_:tokens:topLogProbabilities:)``. Asking changes no sampled
+    /// token. Only rank 0 reads it, so the announce of the op does not carry it, and a worker
+    /// that does not know it reports nothing.
+    public var topLogProbabilityCount: Int?
+
     /// Makes the steps of a decode.
     ///
     /// - Parameters:
@@ -35,11 +42,17 @@ public struct RemoteDecodeStep: Codable, Sendable, Hashable {
     ///   - tokens: The tokens the first step feeds.
     ///   - stepCount: The tokens rank 0 samples.
     ///   - sampling: The sampler rank 0 samples with.
-    public init(cache: RemoteCacheID, tokens: [Int32], stepCount: Int, sampling: RemoteSampling) {
+    ///   - topLogProbabilityCount: The most likely tokens the reply reports for each step, or
+    ///     nil for none.
+    public init(
+        cache: RemoteCacheID, tokens: [Int32], stepCount: Int, sampling: RemoteSampling,
+        topLogProbabilityCount: Int? = nil
+    ) {
         self.cache = cache
         self.tokens = tokens
         self.stepCount = stepCount
         self.sampling = sampling
+        self.topLogProbabilityCount = topLogProbabilityCount
     }
 
     /// The most tokens the first step of a decode of `sampling` feeds: the words of one chunk
@@ -207,7 +220,27 @@ struct RemoteSamplingStream {
     /// - Returns: The token, shape `[1]`.
     mutating func draw(from logits: MLXArray) -> MLXArray {
         drawCount += 1
-        return sampler.sample(logits: suppressor?.process(logits: logits) ?? logits)
+        return sampler.sample(logits: unsuppressed(logits))
+    }
+
+    /// The log probabilities the draw of `token` from `logits` read: those of the logits after
+    /// the suppressed tokens, before the temperature and the filters of the sampler.
+    ///
+    /// - Parameters:
+    ///   - token: The token ``draw(from:)`` returned.
+    ///   - logits: The logits it drew from.
+    ///   - topCount: The most likely tokens to keep.
+    /// - Returns: The log probabilities, still on the GPU.
+    func logProbabilities(
+        of token: MLXArray, from logits: MLXArray, topCount: Int
+    ) -> DeferredTokenLogProbabilities {
+        LogProbabilityDistribution(logits: unsuppressed(logits))
+            .recording(token: token, topK: topCount)
+    }
+
+    /// `logits` with the suppressed tokens masked.
+    private func unsuppressed(_ logits: MLXArray) -> MLXArray {
+        suppressor?.process(logits: logits) ?? logits
     }
 
     /// Takes the keys of `count` draws from the random state of `sampler`, as that many draws

@@ -118,7 +118,7 @@ extension LogitProcessor where Self: AnyObject {
 }
 
 /// The log probability assigned to one vocabulary token.
-public struct GenerateTokenLogProbability: Sendable, Equatable {
+public struct GenerateTokenLogProbability: Codable, Sendable, Hashable {
     /// The vocabulary token ID.
     public let token: Int
 

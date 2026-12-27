@@ -360,6 +360,8 @@ public final class RemoteModelExecutor {
         var fed = step.tokens
         // The tokens rank 0 sampled; empty on every other rank.
         var sampled: [Int32] = []
+        // What the reply reports of each step, when the op asks.
+        var tops: [[GenerateTokenLogProbability]]? = step.topLogProbabilityCount.map { _ in [] }
         discardSpeculativePromptCacheCheckpoints(try handle(of: id).layers)
         for index in 0 ..< step.stepCount {
             if index > 0 {
@@ -369,14 +371,24 @@ public final class RemoteModelExecutor {
                 pushDecodeStepCheckpoints(on: try handle(of: id).layers)
             }
             let output = try feed(fed, into: id, allPositions: false, discardsCheckpoints: false)
-            let token = stream?.draw(from: output.logits[0..., -1, 0...])
-            _ = try settle(id, after: output, evaluating: token.map { [$0] } ?? [])
+            let logits = output.logits[0..., -1, 0...]
+            let token = stream?.draw(from: logits)
+            let top = token.flatMap { token in
+                step.topLogProbabilityCount.flatMap { count in
+                    stream?.logProbabilities(of: token, from: logits, topCount: count)
+                }
+            }
+            _ = try settle(
+                id, after: output, evaluating: (token.map { [$0] } ?? []) + (top?.arrays ?? []))
             if let token {
                 sampled.append(token.item(Int32.self))
             }
+            if let top {
+                tops?.append(top.materialize().topLogProbabilities)
+            }
         }
         handles[id]?.sampling = stream
-        return .decoded(try status(of: id), tokens: sampled)
+        return .decoded(try status(of: id), tokens: sampled, topLogProbabilities: tops)
     }
 
     /// The sampling stream rank 0 keeps beside the caches of `id`, when its next draw is the

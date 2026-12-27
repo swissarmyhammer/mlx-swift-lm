@@ -267,7 +267,7 @@ public final class RemoteKVCache: KVCache {
     ///   another count of tokens than ``RemoteDecodeStep/stepCount``.
     func decode(_ step: RemoteDecodeStep) throws -> [Int32] {
         let reply = try session.perform(.decode(step))
-        guard case .decoded(let status, let tokens) = reply, tokens.count == step.stepCount
+        guard case .decoded(let status, let tokens, _) = reply, tokens.count == step.stepCount
         else {
             throw ClusterModelError.unexpectedReply(
                 op: "decode", reply: String(describing: reply))

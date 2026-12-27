@@ -568,6 +568,14 @@ struct ClusterDecodeTests {
     /// The tokens of the decodes of `stepCounts` steps in turn, each fed the last token the one
     /// before sampled, on a new executor after the prompt.
     private static func decodedTokens(stepCounts: [Int]) throws -> [Int32] {
+        try decoded(stepCounts: stepCounts).tokens
+    }
+
+    /// The tokens of ``decodedTokens(stepCounts:)``, and the `topCount` most likely tokens each
+    /// step reports, when `topCount` asks for them.
+    private static func decoded(stepCounts: [Int], topCount: Int? = nil) throws
+        -> (tokens: [Int32], tops: [[GenerateTokenLogProbability]])
+    {
         let fixture = try Qwen35MTPFixture()
         let executor = RemoteModelExecutor(
             model: fixture.target,
@@ -582,20 +590,41 @@ struct ClusterDecodeTests {
         _ = try run(.newCache(cache))
         var feed = prompt.map(Int32.init)
         var sampled: [Int32] = []
+        var tops: [[GenerateTokenLogProbability]] = []
         for stepCount in stepCounts {
             let reply = try run(
                 .decode(
                     RemoteDecodeStep(
                         cache: cache, tokens: feed, stepCount: stepCount,
-                        sampling: seededSampling(drawIndex: UInt64(sampled.count)))))
-            guard case .decoded(_, let tokens) = reply else {
+                        sampling: seededSampling(drawIndex: UInt64(sampled.count)),
+                        topLogProbabilityCount: topCount)))
+            guard case .decoded(_, let tokens, let reported) = reply else {
                 Issue.record("A decode answered \(reply)")
-                return sampled
+                return (sampled, tops)
             }
             sampled += tokens
+            tops += reported ?? []
             feed = [try #require(tokens.last)]
         }
-        return sampled
+        return (sampled, tops)
+    }
+
+    @Test("a decode that reports its most likely tokens samples the same tokens")
+    func aDecodeThatReportsItsMostLikelyTokensSamplesTheSameTokens() throws {
+        let stepCounts = [Self.executorStepCount]
+        let silent = try Self.decoded(stepCounts: stepCounts)
+        let reporting = try Self.decoded(
+            stepCounts: stepCounts, topCount: Qwen35MTPFixture.vocabularySize)
+
+        #expect(silent.tops.isEmpty)
+        #expect(reporting.tokens == silent.tokens)
+        #expect(reporting.tops.count == Self.executorStepCount)
+        for top in reporting.tops {
+            let values = top.map { Double($0.logProbability) }
+            #expect(values == values.sorted(by: >))
+            #expect(Set(top.map(\.token)).count == Qwen35MTPFixture.vocabularySize)
+            #expect(abs(values.map(exp).reduce(0, +) - 1) < 1e-4)
+        }
     }
 
     @Test("a decode of two steps samples what two decodes of one step sample")

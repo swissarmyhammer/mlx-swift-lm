@@ -514,7 +514,13 @@ public enum RemoteModelReply: Codable, Sendable, Hashable {
 
     /// The status of the cache after a ``RemoteModelOp/decode(_:)``, and the token rank 0
     /// sampled at each step. The cache holds each of them but the last.
-    case decoded(RemoteCacheStatus, tokens: [Int32])
+    ///
+    /// When the op asks for them (``RemoteDecodeStep/topLogProbabilityCount``), the reply also
+    /// holds the most likely tokens of each step in descending order, from the logits rank 0
+    /// sampled that step's token from.
+    case decoded(
+        RemoteCacheStatus, tokens: [Int32],
+        topLogProbabilities: [[GenerateTokenLogProbability]]? = nil)
 
     /// The status of the cache after a speculative round that carried a sampler, the drafts of
     /// rank 0, and the target token rank 0 drew for each verified position: `drafts + 1`
