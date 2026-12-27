@@ -18,6 +18,7 @@
 //   GENERATION_MEMORY_FOLLOW_UP   the tokens of a second turn over the cache of each prompt, which
 //                                 a quantized cache then holds packed; without the drafter
 //   GENERATION_MEMORY_DRAFTER     0 or 1, whether the drafter drafts; without it, both
+//   GENERATION_MEMORY_TEMPERATURE the sampling temperature; without it, greedy
 //
 // Each line starts with `GENERATION MEMORY:`.
 
@@ -51,6 +52,9 @@ struct GenerationMemoryCheckpoint: Sendable {
             target: ModelConfiguration(id: "mlx-community/Qwen3.5-9B-4bit"),
             drafter: ModelConfiguration(id: "mlx-community/Qwen3.5-9B-MTP-4bit")),
         embedded("nemochonk-oQ4e", NemoChonkWorkload.checkpoint),
+        Self(
+            name: "muse-glimmer-1.5-oQ4e", target: MuseGlimmerPair.target,
+            drafter: MuseGlimmerPair.draft),
     ]
 
     init(name: String, target: ModelConfiguration, drafter: ModelConfiguration?) {
@@ -68,7 +72,7 @@ struct GenerationMemoryCheckpoint: Sendable {
 
     /// The drafter families of ``all``.
     private static let drafters = MTPDrafterRegistration.matchingTarget(
-        .qwen4Exp, .qwen35Text, .qwen35VLM, .mistralLarge5)
+        .qwen4Exp, .qwen35Text, .qwen35VLM, .mistralLarge5, .dflash2)
 
     /// Loads the target with the first factory that takes it, as an app does: a Qwen3.5 or
     /// Qwen3.8 with a vision tower is the model of `MLXVLM`.
@@ -98,6 +102,7 @@ private enum GenerationMemorySetting: String {
     case kvBits = "KV_BITS"
     case drafter = "DRAFTER"
     case followUp = "FOLLOW_UP"
+    case temperature = "TEMPERATURE"
 
     var text: String? {
         ProcessInfo.processInfo.environment["GENERATION_MEMORY_\(rawValue)"]
@@ -288,7 +293,8 @@ extension ModelLoadingSuite {
             drafter: MTPDrafterContext?, held: Int
         ) async throws {
             var parameters = GenerateParameters(
-                maxTokens: decodedTokens, kvCache: kvCache, temperature: 0)
+                maxTokens: decodedTokens, kvCache: kvCache,
+                temperature: GenerationMemorySetting.temperature.text.flatMap(Float.init) ?? 0)
             parameters.prefill.stepSize = GenerationMemorySetting.step.number
             let input = LMInput(tokens: MLXArray(prompt.map(Int32.init)))
 

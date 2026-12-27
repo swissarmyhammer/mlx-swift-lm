@@ -1,6 +1,7 @@
 // Copyright © 2026 Apple Inc.
 //
-// Where the time of a decode of Muse Glimmer 1.5 goes: plain, and with its DFlash 2 draft.
+// Where the time of Muse Glimmer 1.5 goes: a decode, plain and with its DFlash 2 draft, and the
+// prefill of a long prompt.
 //
 // The suite holds nothing of the times: it prints them. Build for Release and run the suite by
 // itself, as `Qwen4EngineComparisonTests` says.
@@ -65,6 +66,12 @@ extension ModelLoadingSuite {
 
         /// The characters of the benchmark text before the question of ``longContext()``.
         private static let longTextCharacters = 20_000
+
+        /// The tokens of the prompt of ``promptCosts()``.
+        private static let longPrompt = 32_768
+
+        /// The characters of the benchmark text that give ``longPrompt`` tokens.
+        private static let promptTextCharacters = 200_000
 
         private static let bench = DecodeSpeedBench(
             label: "GLIMMER PROFILE", decodedTokens: decodedTokens)
@@ -239,14 +246,14 @@ extension ModelLoadingSuite {
                 name, module in
                 name.hasPrefix("language_model") ? module as? QuantizedLinear : nil
             }
-            for rows in [1, 2, 4, 8, 16] {
+            for rows in [1, 2, 4, 8, 16, PrefillParameters.defaultStepSize] {
                 time(projections, rows: rows, name: "projections of \(rows) rows")
             }
             let kinds = Dictionary(grouping: projections) {
                 "\($0.shape.1) to \($0.shape.0) at \($0.bits) bits"
             }
             for (kind, members) in kinds.sorted(by: { $0.key < $1.key }) {
-                for rows in [1, 8] {
+                for rows in [1, 8, PrefillParameters.defaultStepSize] {
                     time(members, rows: rows, name: "\(members.count) x \(kind), \(rows) rows")
                 }
             }
@@ -279,6 +286,81 @@ extension ModelLoadingSuite {
                 }
             }
             report("read of the large weights", split, bytes: weights.map(\.nbytes).reduce(0, +))
+        }
+
+        /// Beside ``projectionCosts()``, what is left of a prefill step: the attention of its layers.
+        @Test("The steps of a long prompt, and the attention of their layers alone")
+        func promptCosts() async throws {
+            let (context, _) = try await MuseGlimmerPair.load()
+            let step = PrefillParameters.defaultStepSize
+            let layers = try #require(context.model as? MuseGlimmer).config.textConfiguration
+            let sliding = layers.layerTypes.count { $0 == "sliding_attention" }
+
+            let text = try await Benchmark.loadText(characterCount: Self.promptTextCharacters)
+            let tokens = context.tokenizer.encode(text: text)
+            try #require(tokens.count >= Self.longPrompt)
+            let cache = try context.model.newCache(parameters: nil)
+            var times = [Double]()
+            for start in stride(from: 0, to: Self.longPrompt, by: step) {
+                let chunk = MLXArray(tokens[start ..< start + step].map(Int32.init))[.newAxis]
+                var split = StepSplit()
+                split.time {
+                    _ = context.model(chunk, cache: cache)
+                    return cache.flatMap { $0.innerState() }
+                }
+                times.append(split.total)
+            }
+            for (start, steps) in [0, 2048, 4096, 7168, 15_360, 31_744].map({
+                ($0, times[($0 / step) ..< ($0 / step + 2)])
+            }) {
+                print("GLIMMER PROFILE: prompt steps at \(start): \(Array(steps)) ms")
+            }
+            for length in [1024, 8192, Self.longPrompt] {
+                let sum = times[..<(length / step)].reduce(0, +)
+                print("GLIMMER PROFILE: prompt steps of \(length) tokens: \(sum) ms")
+            }
+
+            let ring = layers.slidingWindow - 1 + step
+            timeAttention(
+                layers: sliding, keys: ring, config: layers,
+                mask: .array(
+                    createCausalMask(
+                        n: step, offset: layers.slidingWindow - 1, windowSize: layers.slidingWindow)
+                ))
+            for keys in [1024, 4096, 8192, 16_384, Self.longPrompt] {
+                timeAttention(
+                    layers: layers.hiddenLayers - sliding, keys: keys, config: layers, mask: .causal
+                )
+            }
+        }
+
+        /// Prints the time of the attention of `layers` layers in one prefill step, one after
+        /// another.
+        private func timeAttention(
+            layers: Int, keys keyCount: Int, config: MuseGlimmerTextConfiguration,
+            mask: MLXFast.ScaledDotProductAttentionMaskMode
+        ) {
+            func random(_ heads: Int, _ rows: Int) -> MLXArray {
+                MLXRandom.normal([1, heads, rows, config.headDimensions]).asType(.bfloat16)
+            }
+            let queries = random(config.attentionHeads, PrefillParameters.defaultStepSize)
+            let keys = random(config.kvHeads, keyCount)
+            let values = random(config.kvHeads, keyCount)
+            eval(queries, keys, values)
+            var split = StepSplit()
+            for _ in 0 ..< Self.timedPasses {
+                split.time {
+                    var link = MLXArray(0, dtype: .bfloat16)
+                    for _ in 0 ..< layers {
+                        let output = MLXFast.scaledDotProductAttention(
+                            queries: queries + link, keys: keys, values: values,
+                            scale: 1 / Float(config.headDimensions).squareRoot(), mask: mask)
+                        link = output[0, 0, 0, 0] * 0
+                    }
+                    return [link]
+                }
+            }
+            print("GLIMMER PROFILE: attention of \(layers) layers over \(keyCount) keys: \(split)")
         }
 
         /// Prints the time of `projections` over `rows` input rows, each after the one before it.
@@ -317,6 +399,52 @@ extension ModelLoadingSuite {
                 .traceConfidence(
                     workload.name, prompt: try await promptTokens(workload, context),
                     drafts: draft.configuration.blockSize - 1, tokens: Self.tracedTokens)
+        }
+
+        /// The share of misses in which the second candidate of a slot is right decides whether a
+        /// tree of drafts can pay: a verify pass of 16 tokens costs little more than one of 8.
+        @Test("Rank of the target's token among the candidates of each draft slot")
+        func candidateRanks() async throws {
+            let (context, draft) = try await MuseGlimmerPair.load()
+            let shell = Inkling2BankFixture.spec(
+                "run_shell", "Run a command in the shell of the user, and read its output",
+                argument: "command")
+            let drafting = [
+                (name: "code", texts: Self.codeTexts, tools: nil as [ToolSpec]?),
+                (name: "prose", texts: Self.proseTexts, tools: nil),
+                (name: "tool", texts: Self.toolTexts, tools: [shell]),
+            ]
+            let profile = DraftProfile(
+                label: "GLIMMER PROFILE", target: context.model, drafter: draft)
+            for (name, texts, tools) in drafting {
+                for (index, text) in texts.enumerated() {
+                    let input = try await context.processor.prepare(
+                        input: UserInput(chat: [.user(text)], tools: tools))
+                    try profile.traceCandidateRanks(
+                        "\(name)-\(index)",
+                        prompt: input.text.tokens.reshaped(-1).asArray(Int.self),
+                        drafts: draft.configuration.blockSize - 1, tokens: Self.tracedTokens)
+                }
+            }
+        }
+
+        private static let codeTexts =
+            [Qwen4Workload.code.text] + heldOutTexts(of: "code")
+        private static let proseTexts =
+            [Qwen4Workload.chat.text] + heldOutTexts(of: "chat")
+
+        /// Tasks whose answers are calls of a shell.
+        private static let toolTexts = [
+            "Create a Swift package named Greeter in /tmp/greeter with one library target, one "
+                + "test target and a README. Write each file with a here document.",
+            "The tests of the Python project in /srv/app fail after the last commit. Find out why. "
+                + "Run the commands you need in one turn: the log, the diff, the failing tests.",
+            "Write a script /tmp/backup.sh that keeps the last seven daily archives of ~/Documents, "
+                + "make it executable, and run it one time.",
+        ]
+
+        private static func heldOutTexts(of kind: String) -> [String] {
+            Qwen4Workload.heldOut.filter { $0.name.hasPrefix(kind) }.map(\.text)
         }
     }
 }

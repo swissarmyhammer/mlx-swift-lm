@@ -104,7 +104,7 @@ enum Inkling2BankFixture {
     }
 
     /// One tool with one required string argument.
-    private static func spec(_ name: String, _ description: String, argument: String) -> ToolSpec {
+    static func spec(_ name: String, _ description: String, argument: String) -> ToolSpec {
         [
             "type": "function",
             "function": [

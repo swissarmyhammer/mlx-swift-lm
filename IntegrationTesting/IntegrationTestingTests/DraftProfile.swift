@@ -122,6 +122,45 @@ struct DraftProfile {
     ///   - drafts: The drafts of a block.
     ///   - tokens: The tokens of the answer.
     func traceConfidence(_ name: String, prompt: [Int], drafts: Int, tokens count: Int) throws {
+        let sampler = ConfidenceSampler()
+        try draftAtEachPosition(prompt: prompt, drafts: drafts, tokens: count, sampler: sampler) {
+            position, answer, draft in
+            let proposed = draft()
+            let confidences = concatenated(sampler.confidences).asArray(Float.self)
+            sampler.confidences = []
+            let accepted = zip(proposed.reshaped(-1).asArray(Int.self), answer)
+                .prefix { $0 == $1 }.count
+            print(
+                "\(label): trace \(name) \(position) \(accepted) "
+                    + confidences.map { "\($0)" }.joined(separator: " "))
+        }
+    }
+
+    /// Prints what a tree of drafts can win: at every position of a greedy answer, the rank of the
+    /// target's token among the candidates of each slot, after the target's own tokens before it.
+    /// Rank 1 is the draft of a chain; 0 says that the slot does not hold the token, and the slots
+    /// after it, which then follow a wrong token, are not printed.
+    ///
+    /// The parameters are those of ``traceConfidence(_:prompt:drafts:tokens:)``. The drafter must
+    /// draw each slot of a block after the token its sampler gave for the slot before it.
+    func traceCandidateRanks(_ name: String, prompt: [Int], drafts: Int, tokens count: Int) throws {
+        let sampler = TargetRankSampler()
+        try draftAtEachPosition(prompt: prompt, drafts: drafts, tokens: count, sampler: sampler) {
+            position, answer, draft in
+            sampler.start(answer: answer.prefix(drafts))
+            _ = draft()
+            print(
+                "\(label): ranks \(name) \(position) "
+                    + sampler.ranks.map(String.init).joined(separator: " "))
+        }
+    }
+
+    /// Decodes a greedy answer, then gives `visit` each position of it, the tokens after the
+    /// position, and a call that drafts a block there after the target's own tokens.
+    private func draftAtEachPosition(
+        prompt: [Int], drafts: Int, tokens count: Int, sampler: any LogitSampler,
+        visit: (_ position: Int, _ answer: ArraySlice<Int>, _ draft: () -> MLXArray) -> Void
+    ) throws {
         var iterator = try TokenIterator(
             input: LMInput(tokens: MLXArray(prompt.map(Int32.init))), model: target,
             parameters: GenerateParameters(maxTokens: count, temperature: 0))
@@ -136,7 +175,6 @@ struct DraftProfile {
         eval(features)
 
         // A drafter that seeds a round in the commit before it draws the first draft there.
-        let sampler = ConfidenceSampler()
         var state = drafter.makeState(parameters: nil)
         drafter.prepareDrafterState(
             target: target, promptTokens: ids[0..., ..<prompt.count],
@@ -144,25 +182,42 @@ struct DraftProfile {
             firstBonus: ids[0, prompt.count ..< (prompt.count + 1)], positionDeltas: nil,
             state: &state, sampler: sampler)
         for anchor in prompt.count ..< (tokens.count - drafts) {
-            let proposed = drafter.draftBlock(
-                target: target, lastToken: ids[0..., anchor ..< (anchor + 1)],
-                lastHidden: features[0..., (anchor - 1) ..< anchor], sharedKV: [:],
-                positionDeltas: nil, queryOffset: anchor, blockSize: drafts + 1, state: &state,
-                sampler: sampler)
-            let confidences = concatenated(sampler.confidences).asArray(Float.self)
-            let accepted = zip(
-                proposed.reshaped(-1).asArray(Int.self), tokens[(anchor + 1)...]
-            ).prefix { $0 == $1 }.count
-            print(
-                "\(label): trace \(name) \(anchor - prompt.count) \(accepted) "
-                    + confidences.map { "\($0)" }.joined(separator: " "))
-            sampler.confidences = []
+            var proposed = ids
+            visit(anchor - prompt.count, tokens[(anchor + 1)...]) {
+                proposed = drafter.draftBlock(
+                    target: target, lastToken: ids[0..., anchor ..< (anchor + 1)],
+                    lastHidden: features[0..., (anchor - 1) ..< anchor], sharedKV: [:],
+                    positionDeltas: nil, queryOffset: anchor, blockSize: drafts + 1, state: &state,
+                    sampler: sampler)
+                return proposed
+            }
             drafter.commitDrafterState(
                 target: target, targetHidden: features[0..., anchor ..< (anchor + 1)],
                 draftTokens: proposed, acceptedCount: 0,
                 finalToken: ids[0, (anchor + 1) ..< (anchor + 2)], positionDeltas: nil,
                 state: &state, sampler: sampler)
         }
+    }
+}
+
+/// Takes the token of the target at each slot, and keeps its rank among the candidates of the slot.
+private final class TargetRankSampler: LogitSampler {
+    private var answer = [Int]()
+    private(set) var ranks = [Int]()
+
+    /// Starts a block whose slots the target fills with `answer`.
+    func start(answer: ArraySlice<Int>) {
+        self.answer = Array(answer)
+        ranks = []
+    }
+
+    func sample(logits: MLXArray) -> MLXArray {
+        guard ranks.last != 0, ranks.count < answer.count else { return argMax(logits, axis: -1) }
+        let token = answer[ranks.count]
+        let score = logits[0, token]
+        let isCandidate = score.item(Float.self) > -.infinity
+        ranks.append(isCandidate ? 1 + (logits .> score).sum().item(Int.self) : 0)
+        return isCandidate ? MLXArray([Int32(token)]) : argMax(logits, axis: -1)
     }
 }
 
