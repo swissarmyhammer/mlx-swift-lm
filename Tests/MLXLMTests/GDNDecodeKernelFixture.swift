@@ -289,6 +289,8 @@ enum GDNDecodeKernelFixture {
         static let normWeight: UInt64 = 20_261_018
         /// The seed of the hidden states of a token.
         static let token: UInt64 = 20_261_019
+        /// The seed of the weights of a layer.
+        static let layerWeights: UInt64 = 20_261_020
     }
 
     /// The configuration of one GDN layer of a head shape. One JSON text
@@ -351,7 +353,7 @@ enum GDNDecodeKernelFixture {
         eval(layer)
     }
 
-    /// A layer of a kind for a head shape, prepared in `dtype`.
+    /// A layer of a kind for a head shape with repeatable random weights, prepared in `dtype`.
     ///
     /// - Parameters:
     ///   - kind: The layer kind.
@@ -362,7 +364,9 @@ enum GDNDecodeKernelFixture {
     static func layer(_ kind: LayerKind, _ headCase: HeadCase, dtype: DType) throws
         -> any GDNDecodeKernelTestLayer
     {
-        let layer = try kind.make(headCase)
+        let layer = try withRandomState(MLXRandom.RandomState(seed: Seed.layerWeights)) {
+            try kind.make(headCase)
+        }
         try prepare(layer, dtype: dtype)
         return layer
     }
