@@ -1358,8 +1358,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProcessing {
     ///
     /// Drafts with a reported distribution are verified by rejection sampling. Other drafts are
     /// verified by sample-and-match: argmax rows at temperature 0, sampled rows above it. Each
-    /// check reads the GPU once, except sample-and-match under a processor that keeps state
-    /// between rows, which goes row by row.
+    /// check reads the GPU once, except sample-and-match with a sampler of the caller, which goes
+    /// row by row.
     ///
     /// - Parameters:
     ///   - targetLogits: The logits of the verify pass, shape `[B, positions, vocabulary]`.
@@ -1380,14 +1380,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProcessing {
                     of: processed(verifyLogits, after: draftTokens)),
                 draft: distributionSampler.distribution(of: draftOutput.processedLogits[0]),
                 draftTokens: draftTokens, randomState: speculativeRandomState)
-            // Of the drafts, only the accepted ones reached the reply.
-            for token in 0 ..< result.accepted {
-                processor?.didSample(token: draftTokens[token ..< (token + 1)])
-            }
-            processor?.didSample(token: result.finalToken)
-        } else if processorIsStateless,
-            sampler is ArgMaxSampler || sampler is any DistributionLogitSampler
-        {
+        } else if sampler is ArgMaxSampler || sampler is any DistributionLogitSampler {
             let logits = processed(verifyLogits, after: draftTokens)
             result =
                 sampler is ArgMaxSampler
@@ -1396,10 +1389,15 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProcessing {
                     logits: logits, draftTokens: draftTokens, sampler: sampler)
         } else {
             return appendSelection(
-                selectGreedyTokens(
+                walkDrafts(
                     targetLogits: targetLogits, targetStart: targetStart,
                     draftTokens: draftTokens, draftCount: draftCount),
                 draftTokens: draftTokens)
+        }
+        // The copies that shaped the rows are gone: the processor of the stream learns of the
+        // tokens that reached the reply, which are on the CPU now.
+        for token in result.tokens {
+            processor?.didSample(token: MLXArray([Int32(token)]))
         }
         pendingTokens.append(contentsOf: result.tokens)
         return (result.accepted, result.finalToken)
@@ -1445,10 +1443,10 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProcessing {
         return (selection.accepted, emittedTokens[(selection.emitted.count - 1)...])
     }
 
-    /// Greedy verifier walk. The target is evaluated once for the whole
-    /// verify block, then the longest exact candidate prefix is committed and
-    /// followed by the target correction/bonus token.
-    private mutating func selectGreedyTokens(
+    /// The verifier walk of a sampler that may draw a single row only. The target is
+    /// evaluated once for the whole verify block, then the longest exact candidate prefix is
+    /// committed and followed by the target correction/bonus token.
+    private mutating func walkDrafts(
         targetLogits: MLXArray,
         targetStart: Int,
         draftTokens: MLXArray,
