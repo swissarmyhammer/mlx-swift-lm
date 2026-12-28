@@ -14,7 +14,6 @@ class Gemma2Attention: Module {
     let headDim: Int
     let nHeads: Int
     let nKVHeads: Int
-    let repeats: Int
 
     @ModuleInfo(key: "q_proj") var wq: Linear
     @ModuleInfo(key: "k_proj") var wk: Linear
@@ -29,7 +28,6 @@ class Gemma2Attention: Module {
         let dim = args.hiddenSize
         self.nHeads = args.attentionHeads
         self.nKVHeads = args.kvHeads
-        self.repeats = args.attentionHeads / args.kvHeads
         self.headDim = args.headDimensions
 
         self.scale = 1.0 / pow(Float(args.queryPreAttnScalar), 0.5)
@@ -58,34 +56,27 @@ class Gemma2Attention: Module {
         queries = applyRotaryPosition(rope, to: queries, offset: offset)
         keys = applyRotaryPosition(rope, to: keys, offset: offset)
 
-        if let cache {
-            (keys, values) = cache.update(keys: keys, values: values)
+        let output: MLXArray
+        if let cache = cache as? QuantizedKVCacheProtocol {
+            let (keys, values) = cache.updateQuantized(keys: keys, values: values)
+            output = quantizedScaledDotProductAttention(
+                queries: queries, quantizedKeys: keys, quantizedValues: values, scale: scale,
+                mask: mask, groupSize: cache.groupSize, bits: cache.bits, mode: cache.mode,
+                scoreCap: logitSoftCap)
+        } else {
+            // A variance-normalized cache decodes its tiles here, and a TurboQuant cache, which
+            // compresses only in an attention of its own, stays in full precision.
+            if let cache {
+                (keys, values) = cache.update(keys: keys, values: values)
+            }
+            let scores = softCapped(
+                attentionScores(queries: queries, keys: keys, scale: scale), at: logitSoftCap)
+            output = attentionValues(
+                weights: softmax(
+                    applyAttentionMask(scores: scores, mask: mask), axis: -1, precise: true),
+                values: values, queryHeadCount: nHeads)
         }
-
-        queries = queries * self.scale
-
-        if repeats > 1 {
-            queries = queries.reshaped([B, nKVHeads, repeats, L, headDim])
-            keys = expandedDimensions(keys, axes: [2])
-            values = expandedDimensions(values, axes: [2])
-        }
-
-        var scores = matmul(queries, keys.swappedAxes(-1, -2))
-        scores = tanh(scores / logitSoftCap) * logitSoftCap
-
-        // A per-row `[B, 1, L, S]` mask needs the head-group axis of grouped-query scores.
-        var mask = mask
-        if repeats > 1, case .array(let array) = mask, array.ndim == 4 {
-            mask = .array(expandedDimensions(array, axis: -3))
-        }
-        scores = applyAttentionMask(scores: scores, mask: mask)
-        scores = softmax(scores, axis: -1, precise: true)
-        var output = matmul(scores, values)
-        if repeats > 1 {
-            output = output.reshaped([B, nHeads, L, headDim])
-        }
-        output = output.transposed(0, 2, 1, 3).reshaped(B, L, -1)
-        return wo(output)
+        return wo(output.transposed(0, 2, 1, 3).reshaped(B, L, -1))
     }
 }
 
@@ -197,8 +188,7 @@ public class Gemma2Model: Module, LLMModel, KVCacheDimensionProvider {
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
         var out = model(inputs, cache: cache)
         out = model.embedTokens.asLinear(out)
-        out = tanh(out / logitSoftCap) * logitSoftCap
-        return out
+        return softCapped(out, at: logitSoftCap)
     }
 
     public func messageGenerator(tokenizer: any Tokenizer) -> any MessageGenerator {

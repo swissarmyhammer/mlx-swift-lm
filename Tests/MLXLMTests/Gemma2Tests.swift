@@ -5,6 +5,8 @@
 // hide in that one line: sizing the mask from the absolute cache offset
 // (wrong once the cache starts evicting) and adding a boolean mask to the
 // scores (which keeps masked keys alive instead of suppressing them).
+//
+// Its attention caps the scores, over a quantized KV cache too.
 
 import Foundation
 import MLX
@@ -34,20 +36,22 @@ final class Gemma2Tests: XCTestCase {
         }
     }
 
-    private func makeTinyModel() throws -> Gemma2Model {
+    private func makeTinyModel(
+        layers: Int = 2, headDim: Int = 8, attentionCap: Float = 50
+    ) throws -> Gemma2Model {
         let json = """
             {
                 "hidden_size": 32,
-                "num_hidden_layers": 2,
+                "num_hidden_layers": \(layers),
                 "intermediate_size": 64,
                 "num_attention_heads": 4,
-                "head_dim": 8,
+                "head_dim": \(headDim),
                 "rms_norm_eps": 1e-5,
                 "vocab_size": 512,
                 "num_key_value_heads": 2,
                 "rope_theta": 10000.0,
                 "rope_traditional": false,
-                "attn_logit_softcapping": 50.0,
+                "attn_logit_softcapping": \(attentionCap),
                 "final_logit_softcapping": 30.0,
                 "query_pre_attn_scalar": 144.0
             }
@@ -117,6 +121,46 @@ final class Gemma2Tests: XCTestCase {
                     "row \(row)")
             }
         }
+    }
+
+    // MARK: - Compressed caches
+
+    /// A generation compresses its caches after the prefill. The logits of every strategy must
+    /// follow those of the full-precision cache, one token and several at a time. The cap is so
+    /// low that 8-bit attention without it is off by 3 or more. The 4-bit tiles of the variance
+    /// normalization are the coarsest.
+    func testCompressedCachesFollowTheFullPrecisionCache() throws {
+        // TurboQuant keeps the first and the last of three layers in 8 bits.
+        let model = try makeTinyModel(layers: 3, headDim: 64, attentionCap: 0.1)
+        for (scheme, tolerance) in [("affine8", 0.2), ("turbo4v2", 0.2), ("varn4v4t32", 2)] {
+            let expected = try model.newCache(parameters: nil)
+            var cache = try model.newCache(parameters: GenerateParameters(kvScheme: scheme))
+            let prompt = textTokens(70)
+            eval(model(prompt, cache: expected), model(prompt, cache: cache))
+            maybeQuantizeKVCache(cache: &cache, kvBits: nil, kvScheme: scheme)
+            XCTAssertFalse(cache.contains { $0 is KVCacheSimple }, scheme)
+
+            for (index, count) in [1, 5, 1, 66, 1].enumerated() {
+                let tokens = textTokens(count, seed: Int32(index))
+                let gap = maxAbsDiff(model(tokens, cache: cache), model(tokens, cache: expected))
+                XCTAssertLessThan(gap, Float(tolerance), "\(scheme), step \(index)")
+            }
+            XCTAssertEqual(cache.map(\.offset), expected.map(\.offset))
+        }
+    }
+
+    /// The generation of a person who asks for an 8-bit cache.
+    func testGenerationOverAnEightBitCache() throws {
+        let model = try makeTinyModel(headDim: 64)
+        let parameters = GenerateParameters(maxTokens: 8, kvBits: 8, temperature: 0)
+        var iterator = try TokenIterator(
+            input: LMInput(tokens: textTokens(20)[0]), model: model, parameters: parameters)
+
+        var count = 0
+        while iterator.next() != nil { count += 1 }
+
+        XCTAssertEqual(count, 8)
+        XCTAssertTrue(iterator.cache.allSatisfy { $0 is QuantizedKVCache })
     }
 
     // MARK: - Warm continuation

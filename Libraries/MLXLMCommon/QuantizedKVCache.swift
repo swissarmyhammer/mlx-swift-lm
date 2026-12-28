@@ -422,6 +422,7 @@ private func softmaxWithSinks(
 ///   - bits: The quantization bit width of the keys and values.
 ///   - mode: The quantization mode of the keys and values.
 ///   - sinks: One learned sink logit for each query head, or `nil` for a plain softmax.
+///   - scoreCap: The soft cap of the scores (Gemma 2), or `nil` for scores without one.
 /// - Returns: The attention output, `[B, nQHeads, L, vHeadDim]`.
 public func quantizedScaledDotProductAttention(
     queries: MLXArray,
@@ -432,7 +433,8 @@ public func quantizedScaledDotProductAttention(
     groupSize: Int = 64,
     bits: Int = 8,
     mode: QuantizationMode = .affine,
-    sinks: MLXArray? = nil
+    sinks: MLXArray? = nil,
+    scoreCap: Float? = nil
 ) -> MLXArray {
 
     let (B, nQHeads, L, D) = (
@@ -468,6 +470,9 @@ public func quantizedScaledDotProductAttention(
         transpose: true, groupSize: groupSize, bits: bits,
         mode: mode
     )
+    if let scoreCap {
+        scores = softCapped(scores, at: scoreCap)
+    }
 
     // Apply mask. A masked position takes the most negative finite number of
     // the score dtype -- the fill mlx itself uses on the path that is not
@@ -683,7 +688,12 @@ package func applyAttentionMask(
     }
 }
 
-func attentionScores(
+/// `logits` pressed smoothly into the range from `-cap` to `cap`.
+package func softCapped(_ logits: MLXArray, at cap: Float) -> MLXArray {
+    tanh(logits / cap) * cap
+}
+
+package func attentionScores(
     queries: MLXArray,
     keys: MLXArray,
     scale: Float
@@ -708,7 +718,7 @@ func attentionScores(
     }
 }
 
-func attentionValues(
+package func attentionValues(
     weights: MLXArray,
     values: MLXArray,
     queryHeadCount: Int
