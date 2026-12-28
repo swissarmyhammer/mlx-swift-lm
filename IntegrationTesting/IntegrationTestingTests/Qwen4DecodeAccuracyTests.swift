@@ -26,8 +26,9 @@
 //    up to 0.10 for the mean over the set.
 //
 // Each limit is three of the largest deviations of a mean above 1, the ratio of two equally near
-// decodes. The ratios measured on the 4-bit, oQ4e and 8-bit checkpoints were 0.98 to 1.01 and 0.91
-// to 1.00; those of a decode that misses one token of its context were 2.8 to 3.1 and 2.9 to 4.3.
+// decodes. The ratios measured on the oQ4e and 8-bit checkpoints, with the mapped n-gram rows in
+// float32 too, were 0.97 to 1.03 and 0.88 to 1.14; those of a decode that misses one token of its
+// context were 2.8 to 3.2 and 3.4 to 4.2.
 //
 // Each line starts with `QWEN4 ACCURACY:`. Build for Release and run the suite by itself, as
 // `Qwen4EngineComparisonTests` says.
@@ -186,6 +187,29 @@ extension ModelLoadingSuite {
                 #expect(
                     try ratio(measure, of: .damaged, over: .compiled) > measure.limit,
                     "the limit is too loose to see a missing token")
+            }
+        }
+
+        /// The mapped tables are no parameters, so the update of the helper does not reach their
+        /// scales.
+        @Test("The float32 reference dequantizes the mapped n-gram rows in float32")
+        func theReferenceReadsFloat32Rows() async throws {
+            let checkpoint = Qwen4MoEMTPCheckpoint.oQ4e.configuration
+            let context = try await Self.load(checkpoint)
+            let model = try #require(context.model as? Qwen4ExpModel)
+            let tables = try #require(model.model.layers.compactMap(\.ple).first).pleEmbedding
+            try #require(tables.mappedTables != nil)
+            let ids = Self.batch(Qwen4Workload.code.promptTokens(context.tokenizer))
+            func rows() -> MLXArray {
+                tables(ids, cache: nil)
+            }
+            #expect(rows().dtype == .bfloat16)
+            try withFloat32Activations(of: model) {
+                let rows = rows()
+                #expect(rows.dtype == .float32)
+                #expect(
+                    !arrayEqual(rows, rows.asType(.bfloat16)).item(Bool.self),
+                    "the rows were rounded to bfloat16")
             }
         }
 

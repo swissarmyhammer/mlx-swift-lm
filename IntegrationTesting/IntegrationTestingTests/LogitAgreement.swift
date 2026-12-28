@@ -71,12 +71,14 @@ struct DivergenceMeasure {
 
 /// Runs `body` while `model` computes in float32: the quantized weights stay as they are, the
 /// scales, biases and norms that set the precision of the activations become float32, and TF32 is
-/// off. The model keeps its float32 parameters, so do not pass a shared one.
+/// off. The rows that a model reads from the mapped checkpoint become float32 too. The model keeps
+/// this precision, so do not pass a shared one.
 func withFloat32Activations<Result>(
     of model: any LanguageModel, _ body: () throws -> Result
 ) throws -> Result {
     model.update(
         parameters: model.mapParameters { $0.dtype == .bfloat16 ? $0.asType(.float32) : $0 })
+    (model as? any MappedRowTablesProviding)?.mappedRowTables.forEach { $0.precision = .float32 }
     eval(model)
     try MLXSetting.tf32.set(false)
     defer { try? MLXSetting.tf32.set(true) }

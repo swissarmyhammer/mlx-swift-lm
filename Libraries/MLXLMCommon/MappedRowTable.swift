@@ -121,6 +121,10 @@ public final class MappedRowTable {
     /// The mapping under ``region``.
     let mapping: FileMapping
 
+    /// The type that the floating-point parts come out in, or `nil` for the stored one. The parts
+    /// are no parameters of the model, thus an update of its parameters does not reach them.
+    public var precision: DType?
+
     /// Whether the end of the load starts ``readAhead()``.
     var readsAhead = false
 
@@ -180,7 +184,8 @@ public final class MappedRowTable {
             return parts.map { part in
                 let address = part.addresses(shards: shards, rows: rows)
                 let page = floorDivide(address, pageSize)
-                return part.runs[page, address - page * pageSize].view(dtype: part.dtype)
+                return converted(
+                    part.runs[page, address - page * pageSize].view(dtype: part.dtype))
             }
         }
     }
@@ -195,15 +200,22 @@ public final class MappedRowTable {
     /// - Parameters:
     ///   - shards: The shard of each row, int64, of a shape that broadcasts with `rows`.
     ///   - rows: The rows in their shards, int64.
-    /// - Returns: The arrays of ``callAsFunction(shards:rows:)``, evaluated.
+    /// - Returns: The arrays of ``callAsFunction(shards:rows:)``, read from the files.
     public func read(shards: MLXArray, rows: MLXArray) -> [MLXArray] {
         let addresses = Device.withDefaultDevice(.cpu) {
             parts.map { $0.addresses(shards: shards, rows: rows) }
         }
         eval(addresses)
         return zip(parts, addresses).map { part, addresses in
-            copyRows(at: addresses.asArray(Int64.self), of: part, shape: addresses.shape)
+            converted(
+                copyRows(at: addresses.asArray(Int64.self), of: part, shape: addresses.shape))
         }
+    }
+
+    /// The `rows` of a part in ``precision``.
+    private func converted(_ rows: MLXArray) -> MLXArray {
+        guard let precision, rows.dtype.isFloatingPoint else { return rows }
+        return rows.asType(precision)
     }
 
     /// The threads of a ``read(shards:rows:)``: half of the cores, so that the app and the thread

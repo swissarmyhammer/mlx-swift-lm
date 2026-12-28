@@ -177,6 +177,28 @@ struct Qwen4ExpMappedNGramTablesTests {
         }
     }
 
+    @Test("a model turned to float32 reads its mapped rows in float32, as from memory")
+    func aFloat32ModelReadsFloat32Rows() async throws {
+        let (mapped, resident) = try await Qwen4ExpTinyFixture.withCheckpoint(.affine8) {
+            (
+                try await Qwen4ExpTinyFixture.loadModel(from: $0),
+                try await Qwen4ExpTinyFixture.loadModel(from: $0, embeddingStorage: .resident)
+            )
+        }
+        for model in [mapped, resident] {
+            model.update(
+                parameters: model.parameters().mapValues {
+                    $0.dtype == .bfloat16 ? $0.asType(.float32) : $0
+                })
+            model.mappedRowTables.forEach { $0.precision = .float32 }
+        }
+
+        for (actual, expected) in try zip(Self.logits(of: mapped), Self.logits(of: resident)) {
+            #expect(actual.dtype == .float32)
+            #expect(arrayEqual(actual, expected).item(Bool.self))
+        }
+    }
+
     @Test("quantized tables without a quantization in the config do not load")
     func refusesQuantizedTablesWithoutSettings() async throws {
         let model = try Qwen4ExpTinyFixture.model()
