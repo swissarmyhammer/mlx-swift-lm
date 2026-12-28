@@ -50,12 +50,34 @@ struct ExecutorPromptCacheDiskTurnTests {
         /// The Inkling 2 layout, whose window holds the whole conversation.
         case inklingWideWindow
 
+        /// ``inklingNarrowWindow`` with 8-bit rows in the global layers.
+        case inklingNarrowWindow8Bit
+
+        /// ``inklingWideWindow`` with 8-bit rows in the global layers.
+        case inklingWideWindow8Bit
+
+        /// The bits of the rows in the global layers, or nil for full precision.
+        var kvBits: Int? {
+            switch self {
+            case .qwen35, .inklingNarrowWindow, .inklingWideWindow: nil
+            case .inklingNarrowWindow8Bit, .inklingWideWindow8Bit: 8
+            }
+        }
+
+        /// The compression of the global layers, or nil for full precision.
+        func kvCache() throws -> KVCacheConfiguration? {
+            try kvBits.map {
+                KVCacheConfiguration(
+                    strategy: .affine(try AffineKVCacheConfiguration(bits: $0, groupSize: 32)))
+            }
+        }
+
         /// The window of the sliding layers, or nil for a model that has none.
         private var windowSize: Int? {
             switch self {
             case .qwen35: nil
-            case .inklingNarrowWindow: 8
-            case .inklingWideWindow: 256
+            case .inklingNarrowWindow, .inklingNarrowWindow8Bit: 8
+            case .inklingWideWindow, .inklingWideWindow8Bit: 256
             }
         }
 
@@ -127,25 +149,29 @@ struct ExecutorPromptCacheDiskTurnTests {
         private let drafter: any ResumableMTPDrafterModel
         private let model: MLXLanguageModel
         private let folders: [URL]
+        private let kvCache: KVCacheConfiguration?
         let store: ExecutorPromptCacheStore
 
         /// The key of the session in ``store``.
         var key: ExecutorPromptCacheKey {
             PromptCacheTestKey.make(
                 modelID: .init(model.modelID),
-                sessionID: .init(ExecutorPromptCacheDiskTurnTests.sessionID))
+                sessionID: .init(ExecutorPromptCacheDiskTurnTests.sessionID),
+                kvCache: kvCache)
         }
 
         init(_ hybrid: HybridModel) throws {
             let weights = try makeScriptedWeightsDirectory()
             let spool = PromptCacheTestStore.folder(named: "ExecutorPromptCacheDiskTurnTests")
             folders = [weights, spool]
+            kvCache = try hybrid.kvCache()
             fixture = try Qwen35MTPFixture()
             (target, drafter) = try hybrid.make(fixture)
             model = fixture.makeLanguageModel(
                 weights: weights, target: target,
                 speculativeDecoding: try Qwen35MTPFixture.makeSpeculativeDecoding(
-                    drafter: { try hybrid.make(Qwen35MTPFixture()).drafter }))
+                    drafter: { try hybrid.make(Qwen35MTPFixture()).drafter }),
+                kvCache: kvCache)
             store = ExecutorPromptCacheStore(
                 directory: spool,
                 capacityReader: PromptCacheSpoolFixtureVolume.capacity(ofVolumeOf:))
@@ -195,7 +221,7 @@ struct ExecutorPromptCacheDiskTurnTests {
         /// Reads the entry of the session back from disk, as the next turn does.
         func entryFromDisk() async throws -> ExecutorPromptCacheEntry {
             let handle = try #require(await store.checkOut(key).spilledHandle)
-            let parameters = GenerateParameters()
+            let parameters = GenerateParameters(kvCache: kvCache)
             return try ExecutorPromptCacheFile.read(
                 from: handle.url, key: handle.fileKey,
                 templates: target.newCache(parameters: parameters), drafter: drafter,
@@ -246,6 +272,9 @@ struct ExecutorPromptCacheDiskTurnTests {
         let fromDisk = try await session.entryFromDisk()
 
         #expect(fromDisk.tokens == inMemory.tokens)
+        let attention = fromDisk.caches.map { ($0 as? CacheList)?[0] ?? $0 }
+        #expect(
+            attention.contains { $0 is QuantizedKVCacheProtocol } == (hybrid.kvBits != nil))
         Self.expectEqualCaches(fromDisk.caches, inMemory.caches, "caches")
         try Self.expectEqualDrafterStates(
             fromDisk.drafterState, inMemory.drafterState, "drafter state")

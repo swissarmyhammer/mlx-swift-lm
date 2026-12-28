@@ -144,12 +144,54 @@ private let depthAttentionSource = """
         }
     """
 
+/// One attention kernel for each way a cache stores its rows. The kernel reads `q`, the arrays of
+/// the rows, then its other inputs.
+private struct Inkling2RowKernels: Sendable {
+    private let kernels: [Inkling2RowStorage: MLXFast.MLXFastKernel]
+
+    /// - Parameters:
+    ///   - name: the name of the kernel for full-precision rows.
+    ///   - inputsAfterRows: the inputs that follow the queries and the rows.
+    ///   - header: MSL of the kernel itself, after the readers of the rows.
+    ///   - source: the body of the kernel over one storage.
+    init(
+        name: String, inputsAfterRows: [String], outputNames: [String] = ["out"],
+        header: String = "", source: (Inkling2RowStorage) -> String
+    ) {
+        kernels = Dictionary(
+            uniqueKeysWithValues: Inkling2RowStorage.allCases.map { storage in
+                (
+                    storage,
+                    MLXFast.metalKernel(
+                        name: storage.kernelName(name),
+                        inputNames: ["q"] + storage.inputNames + inputsAfterRows,
+                        outputNames: outputNames, source: source(storage),
+                        header: header + Inkling2RowStorage.metalHeader,
+                        ensureRowContiguous: false)
+                )
+            })
+    }
+
+    func callAsFunction(
+        queries: MLXArray, rows: Inkling2CachedRows, _ inputs: [MLXArray],
+        template: [(String, any KernelTemplateArg)], grid: (Int, Int, Int),
+        threadGroup: (Int, Int, Int), outputShapes: [[Int]], outputDTypes: [DType]
+    ) -> [MLXArray] {
+        guard let kernel = kernels[rows.storage] else {
+            preconditionFailure("Every storage has a kernel")
+        }
+        return kernel(
+            [queries] + rows.arrays + inputs, template: template + rows.template, grid: grid,
+            threadGroup: threadGroup, outputShapes: outputShapes, outputDTypes: outputDTypes)
+    }
+}
+
 private final class Inkling2Kernels: Sendable {
     static let shared = Inkling2Kernels()
 
     let depthAttention: MLXFast.MLXFastKernel
-    let relativeAttention: MLXFast.MLXFastKernel
-    let relativeAttentionNAX: MLXFast.MLXFastKernel
+    let relativeAttention: Inkling2RowKernels
+    let relativeAttentionNAX: Inkling2RowKernels
     let expertRouting: MLXFast.MLXFastKernel
     let routerLogits: MLXFast.MLXFastKernel
     let rowConvolution: MLXFast.MLXFastKernel
@@ -163,18 +205,13 @@ private final class Inkling2Kernels: Sendable {
             inputNames: ["blocks", "partial", "queries", "scale"],
             outputNames: ["out"],
             source: depthAttentionSource)
-        relativeAttention = MLXFast.metalKernel(
-            name: "inkling2_relative_attention",
-            inputNames: ["q", "k", "v", "rel", "sinks", "key_start", "sizes", "scale"],
-            outputNames: ["out"],
-            source: relativeAttentionSource,
-            ensureRowContiguous: false)
-        relativeAttentionNAX = MLXFast.metalKernel(
-            name: "inkling2_relative_attention_nax",
-            inputNames: ["q", "k", "v", "rel", "sinks", "key_start", "sizes", "scale"],
-            outputNames: ["out"],
-            source: relativeAttentionNAXSource, header: relativeAttentionNAXHeader,
-            ensureRowContiguous: false)
+        let attentionInputs = ["rel", "sinks", "key_start", "sizes", "scale"]
+        relativeAttention = Inkling2RowKernels(
+            name: "inkling2_relative_attention", inputsAfterRows: attentionInputs,
+            source: relativeAttentionSource)
+        relativeAttentionNAX = Inkling2RowKernels(
+            name: "inkling2_relative_attention_nax", inputsAfterRows: attentionInputs,
+            header: relativeAttentionNAXHeader, source: relativeAttentionNAXSource)
         expertRouting = MLXFast.metalKernel(
             name: "inkling2_expert_routing",
             inputNames: ["logits", "bias", "eps", "scale"],
@@ -252,7 +289,8 @@ private let relativeAttentionThreads = 128
 /// Causal flash attention with a relative position bias and a sink logit per
 /// query. The online softmax of each row starts from its sink logit, so the
 /// zero-value sink needs no key.
-private let relativeAttentionSource = """
+private func relativeAttentionSource(_ rows: Inkling2RowStorage) -> String {
+    """
         constexpr float LOG2E = 1.4426950408889634f;
         constexpr int BK = 16;
         constexpr int LDK = BK + 8;
@@ -306,8 +344,8 @@ private let relativeAttentionSource = """
         const int last_diag = S - L + min(q0 + BQ, L) - 1;
         int first_key = WINDOW > 0 ? max(0, first_diag - WINDOW + 1) : 0;
         first_key = max(first_key, start);
-        const device T* k_head = k + batch * k_strides[0] + kv_head * k_strides[1];
-        const device T* v_head = v + batch * v_strides[0] + kv_head * v_strides[1];
+        const auto key_rows = \(rows.reader("k", batch: "batch", head: "kv_head"));
+        const auto value_rows = \(rows.reader("v", batch: "batch", head: "kv_head"));
 
         for (int k0 = first_key / BK * BK; k0 <= last_diag; k0 += BK) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -315,19 +353,15 @@ private let relativeAttentionSource = """
                 const int r = c / (D / 8);
                 const int col = (c % (D / 8)) * 8;
                 const int key = k0 + r;
-                vec<T, 4> kv[2] = {vec<T, 4>(0), vec<T, 4>(0)};
-                vec<T, 4> vv[2] = {vec<T, 4>(0), vec<T, 4>(0)};
+                half kv[8] = {0.0h};
+                half vv[8] = {0.0h};
                 if (key < S) {
-                    auto kp = (const device vec<T, 4>*)(k_head + key * k_strides[2] + col);
-                    auto vp = (const device vec<T, 4>*)(v_head + key * v_strides[2] + col);
-                    kv[0] = kp[0];
-                    kv[1] = kp[1];
-                    vv[0] = vp[0];
-                    vv[1] = vp[1];
+                    key_rows.read(key, col, kv);
+                    value_rows.read(key, col, vv);
                 }
                 for (int j = 0; j < 8; ++j) {
-                    Ks[(col + j) * LDK + r] = half(float(kv[j / 4][j % 4]));
-                    Vs[r * LDV + col + j] = half(float(vv[j / 4][j % 4]));
+                    Ks[(col + j) * LDK + r] = kv[j];
+                    Vs[r * LDV + col + j] = vv[j];
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -400,6 +434,7 @@ private let relativeAttentionSource = """
             }
         }
     """
+}
 
 /// The matmuls of ``relativeAttentionNAXSource`` on the neural accelerators: one
 /// `16 x 32 += 16 x 16 * 16 x 32` product per call, the 32 columns as two 16 x 16 fragments.
@@ -439,7 +474,8 @@ private let relativeAttentionNAXHeader = """
 /// ``relativeAttentionSource`` on the neural accelerators: each simdgroup holds 16 query rows
 /// and walks its own keys in blocks of 32, with the scores, the probabilities and the output
 /// in registers.
-private let relativeAttentionNAXSource = """
+private func relativeAttentionNAXSource(_ rows: Inkling2RowStorage) -> String {
+    """
         constexpr float LOG2E = 1.4426950408889634f;
         constexpr int BK = 32;
         constexpr int TD = D / 16;
@@ -495,8 +531,9 @@ private let relativeAttentionNAXSource = """
         const int last_diag = S - L + min(q0 + 16, L) - 1;
         int first_key = WINDOW > 0 ? max(0, first_diag - WINDOW + 1) : 0;
         first_key = max(first_key, start);
-        const device T* k_head = k + batch * k_strides[0] + kv_head * k_strides[1];
-        const device T* v_head = v + batch * v_strides[0] + kv_head * v_strides[1];
+        typedef \(rows.matmulType) M;
+        const auto key_rows = \(rows.reader("k", batch: "batch", head: "kv_head"));
+        const auto value_rows = \(rows.reader("v", batch: "batch", head: "kv_head"));
 
         for (int k0 = first_key / BK * BK; k0 <= last_diag; k0 += BK) {
             // A far block: every key exists, sits past the bias extent of every row, and is
@@ -512,31 +549,27 @@ private let relativeAttentionNAXSource = """
             // Unrolled by 4, so the next key loads interleave with the running products.
     #pragma clang loop unroll_count(4)
             for (short d = 0; d < TD; d++) {
-                T kf[2][8];
+                M kf[2][8];
                 for (short f = 0; f < 2; f++) {
                     for (short i = 0; i < 2; i++) {
                         const int key = k0 + f * 16 + fm + i * 8;
-                        const device T* kp = k_head + key * k_strides[2] + d * 16 + fn;
+                        M x[4] = {M(0), M(0), M(0), M(0)};
                         if (far || key < S) {
-                            const vec<T, 4> x = *(const device vec<T, 4>*)kp;
-                            for (short j = 0; j < 4; j++) {
-                                kf[f][i * 4 + j] = x[j];
-                            }
-                        } else {
-                            for (short j = 0; j < 4; j++) {
-                                kf[f][i * 4 + j] = T(0);
-                            }
+                            key_rows.read(key, d * 16 + fn, x);
+                        }
+                        for (short j = 0; j < 4; j++) {
+                            kf[f][i * 4 + j] = x[j];
                         }
                     }
                 }
-                T qf[8];
+                M qf[8];
                 for (short i = 0; i < 2; i++) {
                     const vec<T, 4> x = *(const device vec<T, 4>*)(q_rows[i] + d * 16);
                     for (short j = 0; j < 4; j++) {
-                        qf[i * 4 + j] = x[j];
+                        qf[i * 4 + j] = inkling2_number<M>(T(x[j]));
                     }
                 }
-                inkling2_nax_mma<T, T, true>(sc[0], sc[1], qf, kf[0], kf[1]);
+                inkling2_nax_mma<M, M, true>(sc[0], sc[1], qf, kf[0], kf[1]);
             }
 
             float tile_max[2] = {-INFINITY, -INFINITY};
@@ -601,24 +634,20 @@ private let relativeAttentionNAXSource = """
                     threadgroup_barrier(mem_flags::mem_none);
                 }
                 for (short f = 0; f < 2; f++) {
-                    T vf[2][8];
+                    M vf[2][8];
                     for (short h = 0; h < 2; h++) {
                         for (short i = 0; i < 2; i++) {
                             const int key = k0 + f * 16 + fm + i * 8;
-                            const device T* vp = v_head + key * v_strides[2] + (d + h) * 16 + fn;
+                            M x[4] = {M(0), M(0), M(0), M(0)};
                             if (far || key < S) {
-                                const vec<T, 4> x = *(const device vec<T, 4>*)vp;
-                                for (short j = 0; j < 4; j++) {
-                                    vf[h][i * 4 + j] = x[j];
-                                }
-                            } else {
-                                for (short j = 0; j < 4; j++) {
-                                    vf[h][i * 4 + j] = T(0);
-                                }
+                                value_rows.read(key, (d + h) * 16 + fn, x);
+                            }
+                            for (short j = 0; j < 4; j++) {
+                                vf[h][i * 4 + j] = x[j];
                             }
                         }
                     }
-                    inkling2_nax_mma<float, T, false>(acc[d], acc[d + 1], sc[f], vf[0], vf[1]);
+                    inkling2_nax_mma<float, M, false>(acc[d], acc[d + 1], sc[f], vf[0], vf[1]);
                 }
             }
         }
@@ -635,6 +664,7 @@ private let relativeAttentionNAXSource = """
             }
         }
     """
+}
 
 /// The query rows of a threadgroup of ``relativeAttentionNAXSource``: four simdgroups of 16.
 private let relativeAttentionNAXQueryBlock = 64
@@ -648,8 +678,7 @@ let inkling2HasNeuralAccelerators = GPUArchitecture.current?.hasNeuralAccelerato
 ///
 /// - Parameters:
 ///   - q: bfloat16 `[B, Hq, L, D]`, the queries of the last `L` keys.
-///   - k: bfloat16 `[B, Hkv, S, D]`.
-///   - v: bfloat16 `[B, Hkv, S, D]`.
+///   - rows: the keys and values, `[B, Hkv, S, D]`, bfloat16 before any quantization.
 ///   - rel: `[B, L, Hq, R]`, the bias at distances below `R`.
 ///   - sinks: `[B, L, Hq]`.
 ///   - window: the sliding window, or 0 for full attention.
@@ -659,12 +688,12 @@ let inkling2HasNeuralAccelerators = GPUArchitecture.current?.hasNeuralAccelerato
 ///     needs a head dimension that is a multiple of 32.
 /// - Returns: `[B, L, Hq, D]`.
 func inkling2RelativeAttention(
-    q: MLXArray, k: MLXArray, v: MLXArray, rel: MLXArray, sinks: MLXArray,
+    q: MLXArray, rows: Inkling2CachedRows, rel: MLXArray, sinks: MLXArray,
     scale: Float, window: Int, keyStart: MLXArray, keep: Int, evicted: Int,
     neuralAccelerators: Bool = inkling2HasNeuralAccelerators
 ) -> MLXArray {
     let (b, hq, l, d) = q.shape4
-    let (_, hkv, s, _) = k.shape4
+    let (hkv, s) = (rows.heads, rows.count)
     let nax = neuralAccelerators && d.isMultiple(of: 32)
     let block = nax ? relativeAttentionNAXQueryBlock : relativeAttentionQueryBlock
     let threads =
@@ -672,8 +701,9 @@ func inkling2RelativeAttention(
     let kernel =
         nax ? Inkling2Kernels.shared.relativeAttentionNAX : Inkling2Kernels.shared.relativeAttention
     return kernel(
+        queries: q, rows: rows,
         [
-            q, k, v, contiguous(rel), contiguous(sinks.asType(.float32)),
+            contiguous(rel), contiguous(sinks.asType(.float32)),
             contiguous(keyStart.asType(.int32)),
             MLXArray([Int32(l), Int32(s), Int32(keep), Int32(evicted)]),
             MLXArray(scale),
@@ -1062,7 +1092,8 @@ private let keyDistanceHeader = """
 
 /// One query per head over all keys. The bias of each distance comes from the head's relative
 /// state and the projection table; the output is gated by `sigmoid(gate)`.
-private let relativeDecodeSource = """
+private func relativeDecodeSource(_ rows: Inkling2RowStorage) -> String {
+    """
         constexpr int E = D / 32;
         const int bh = threadgroup_position_in_grid.x;
         const int b = bh / HQ;
@@ -1092,8 +1123,8 @@ private let relativeDecodeSource = """
         for (int i = 0; i < E; i++) {
             qv[i] = float(q[size_t(bh) * D + lane * E + i]) * scale;
         }
-        const device T* k_head = k + b * k_strides[0] + kv_head * k_strides[1] + lane * E;
-        const device T* v_head = v + b * v_strides[0] + kv_head * v_strides[1] + lane * E;
+        const auto key_rows = \(rows.reader("k", batch: "b", head: "kv_head"));
+        const auto value_rows = \(rows.reader("v", batch: "b", head: "kv_head"));
 
         float m = -INFINITY;
         float l = 0.0f;
@@ -1106,10 +1137,11 @@ private let relativeDecodeSource = """
             if (WINDOW > 0 && d >= WINDOW) {
                 continue;
             }
-            const device T* kp = k_head + j * k_strides[2];
+            float kf[E];
+            key_rows.read(j, lane * E, kf);
             float s = 0.0f;
             for (int i = 0; i < E; i++) {
-                s += qv[i] * float(kp[i]);
+                s += qv[i] * kf[i];
             }
             s = simd_sum(s);
             if (d < R) {
@@ -1119,9 +1151,10 @@ private let relativeDecodeSource = """
             const float f = fast::exp(m - mn);
             const float p = fast::exp(s - mn);
             l = l * f + p;
-            const device T* vp = v_head + j * v_strides[2];
+            float vf[E];
+            value_rows.read(j, lane * E, vf);
             for (int i = 0; i < E; i++) {
-                acc[i] = acc[i] * f + p * float(vp[i]);
+                acc[i] = acc[i] * f + p * vf[i];
             }
             m = mn;
         }
@@ -1158,10 +1191,12 @@ private let relativeDecodeSource = """
         const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
         out[size_t(bh) * D + t] = T(float(T(o / total)) * (x < 0 ? y : 1.0f - y));
     """
+}
 
 /// All query heads of one key head over one split of `PER` keys, so each key is read once.
 /// The relative bias is computed only for the split's keys.
-private let groupedDecodeSplitSource = """
+private func groupedDecodeSplitSource(_ rows: Inkling2RowStorage) -> String {
+    """
         constexpr int E = D / 32;
         constexpr int G = HQ / HKV;
         const int bk = threadgroup_position_in_grid.x;
@@ -1206,8 +1241,8 @@ private let groupedDecodeSplitSource = """
                 acc[g][i] = 0.0f;
             }
         }
-        const device T* k_head = k + b * k_strides[0] + kv_head * k_strides[1] + lane * E;
-        const device T* v_head = v + b * v_strides[0] + kv_head * v_strides[1] + lane * E;
+        const auto key_rows = \(rows.reader("k", batch: "b", head: "kv_head"));
+        const auto value_rows = \(rows.reader("v", batch: "b", head: "kv_head"));
         for (int j = k0 + int(sg); j < k1; j += NSG) {
             const int d = key_distance(j, S, ring, keep, evicted);
             if (WINDOW > 0 && d >= WINDOW) {
@@ -1215,10 +1250,8 @@ private let groupedDecodeSplitSource = """
             }
             float kf[E];
             float vf[E];
-            for (int i = 0; i < E; i++) {
-                kf[i] = float(k_head[j * k_strides[2] + i]);
-                vf[i] = float(v_head[j * v_strides[2] + i]);
-            }
+            key_rows.read(j, lane * E, kf);
+            value_rows.read(j, lane * E, vf);
             for (int g = 0; g < G; g++) {
                 float s = 0.0f;
                 for (int i = 0; i < E; i++) {
@@ -1275,6 +1308,7 @@ private let groupedDecodeSplitSource = """
             }
         }
     """
+}
 
 private let relativeDecodeReduceSource = """
         const int bh = threadgroup_position_in_grid.x;
@@ -1303,8 +1337,7 @@ private let relativeDecodeReduceSource = """
 ///
 /// - Parameters:
 ///   - q: `[B, Hq, D]`, the clipped queries.
-///   - k: `[B, Hkv, S, D]` with contiguous rows.
-///   - v: `[B, Hkv, S, D]` with contiguous rows.
+///   - rows: the keys and values, `[B, Hkv, S, D]` with contiguous rows.
 ///   - relative: `[B, Hq, DR]`, the clipped relative states.
 ///   - table: `[DR, R]`, the bias of each distance below `R` is `relative @ table`.
 ///   - sinks: `[B, 1, Hq]` with a contiguous last axis.
@@ -1313,24 +1346,22 @@ private let relativeDecodeReduceSource = """
 ///   - window: the sliding window, or 0 for full attention.
 ///   - keep: the pinned keys at the front, `evicted` positions older than their slots.
 ///   - causalRows: 0 when each row of `q` has its own keys, else the rows of one sequence,
-///     whose keys `k` and `v` (`[1, Hkv, S, D]`, temporal, `ringIndex` `nil`) end with the keys
-///     of the rows: row `i` attends the keys up to its own, as a decode step at its position does.
+///     whose cached rows (`[1, Hkv, S, D]`, temporal, `ringIndex` `nil`) end with the keys
+///     of the queries: row `i` attends the keys up to its own, as a decode step at its position does.
 /// - Returns: `[B, Hq * D]`.
 func inkling2DecodeAttention(
-    q: MLXArray, k: MLXArray, v: MLXArray, relative: MLXArray, table: MLXArray,
+    q: MLXArray, rows: Inkling2CachedRows, relative: MLXArray, table: MLXArray,
     sinks: MLXArray, gate: MLXArray, scale: Float, ringIndex: Int?, window: Int, keep: Int,
     evicted: Int, causalRows: Int = 0
 ) -> MLXArray {
     let (b, hq, d) = q.shape3
-    let (_, hkv, s, _) = k.shape4
+    let (hkv, s) = (rows.heads, rows.count)
     let kernels = Inkling2DecodeKernels.shared
     let rowParameters = 4
-    var (k, v) = (k, v)
+    // Each query of one sequence reads the shared keys up to its own.
+    let rows = causalRows > 0 ? rows.broadcast(rows: causalRows) : rows
     let params: MLXArray
     if causalRows > 0 {
-        // Each row reads the shared keys up to its own; a broadcast batch axis has stride 0.
-        k = broadcast(k, to: [causalRows, hkv, s, k.dim(-1)])
-        v = broadcast(v, to: [causalRows, hkv, s, v.dim(-1)])
         params = MLXArray(
             (0 ..< causalRows).flatMap { row in
                 [Int32(s - (causalRows - 1 - row)), -1, Int32(keep), Int32(evicted)]
@@ -1339,7 +1370,7 @@ func inkling2DecodeAttention(
         params = MLXArray([Int32(s), Int32(ringIndex ?? -1), Int32(keep), Int32(evicted)])
     }
     let inputs: [MLXArray] = [
-        q, k, v, relative, table, sinks, gate, params, MLXArray(scale),
+        relative, table, sinks, gate, params, MLXArray(scale),
     ]
     var template: [(String, any KernelTemplateArg)] = [
         ("T", q.dtype), ("D", d), ("HQ", hq), ("HKV", hkv), ("R", table.dim(1)),
@@ -1349,7 +1380,7 @@ func inkling2DecodeAttention(
     if s <= singleThreadgroupDecodeKeys {
         let simdgroups = 32
         return kernels.single(
-            inputs, template: template + [("NSG", simdgroups)],
+            queries: q, rows: rows, inputs, template: template + [("NSG", simdgroups)],
             grid: (b * hq * simdgroups * metalSimdWidth, 1, 1),
             threadGroup: (simdgroups * metalSimdWidth, 1, 1),
             outputShapes: [[b, hq * d]], outputDTypes: [q.dtype]
@@ -1359,7 +1390,8 @@ func inkling2DecodeAttention(
     let splits = (s + keysPerSplit - 1) / keysPerSplit
     template += [("NSG", simdgroups), ("PER", keysPerSplit), ("SPLITS", splits)]
     let partial = kernels.split(
-        inputs, template: template, grid: (b * hkv * simdgroups * metalSimdWidth, splits, 1),
+        queries: q, rows: rows, inputs, template: template,
+        grid: (b * hkv * simdgroups * metalSimdWidth, splits, 1),
         threadGroup: (simdgroups * metalSimdWidth, 1, 1),
         outputShapes: [[b * hq * splits, d], [b * hq * splits, decodeSplitStatistics]],
         outputDTypes: [.float32, .float32])
@@ -2323,8 +2355,8 @@ func inkling2ExpertDown(
 private final class Inkling2DecodeKernels: Sendable {
     static let shared = Inkling2DecodeKernels()
 
-    let single: MLXFast.MLXFastKernel
-    let split: MLXFast.MLXFastKernel
+    let single: Inkling2RowKernels
+    let split: Inkling2RowKernels
     let reduce: MLXFast.MLXFastKernel
     let attentionPrologue: MLXFast.MLXFastKernel
     let expertEpilogue: MLXFast.MLXFastKernel
@@ -2338,14 +2370,14 @@ private final class Inkling2DecodeKernels: Sendable {
     let messageNorm: MLXFast.MLXFastKernel
 
     private init() {
-        let inputs = ["q", "k", "v", "rel", "table", "sinks", "gate", "params", "scale"]
-        single = MLXFast.metalKernel(
-            name: "inkling2_decode_attention", inputNames: inputs, outputNames: ["out"],
-            source: relativeDecodeSource, header: keyDistanceHeader, ensureRowContiguous: false)
-        split = MLXFast.metalKernel(
-            name: "inkling2_decode_attention_split", inputNames: inputs,
-            outputNames: ["partial", "stats"], source: groupedDecodeSplitSource,
-            header: keyDistanceHeader, ensureRowContiguous: false)
+        let inputs = ["rel", "table", "sinks", "gate", "params", "scale"]
+        single = Inkling2RowKernels(
+            name: "inkling2_decode_attention", inputsAfterRows: inputs, header: keyDistanceHeader,
+            source: relativeDecodeSource)
+        split = Inkling2RowKernels(
+            name: "inkling2_decode_attention_split", inputsAfterRows: inputs,
+            outputNames: ["partial", "stats"], header: keyDistanceHeader,
+            source: groupedDecodeSplitSource)
         reduce = MLXFast.metalKernel(
             name: "inkling2_decode_attention_reduce",
             inputNames: ["partial", "stats", "sinks", "gate"], outputNames: ["out"],

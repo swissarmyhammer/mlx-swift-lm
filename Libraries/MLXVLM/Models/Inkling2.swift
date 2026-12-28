@@ -288,11 +288,14 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider,
     /// Each layer visit has its own attention cache and the states of its four convolutions.
     public func newCache(parameters: GenerateParameters?) throws -> [any KVCache] {
         let text = config.textConfiguration
+        let start: KVCacheStart =
+            try Inkling2CachedRows.hasKernels(for: parameters)
+            ? .compressed(headDim: text.headDim) : .deferred
         return try text.layerVisits.map { layer in
             let attention: KVCache =
                 text.isSliding(layer)
                 ? try makeSlidingWindowKVCache(parameters: parameters, window: text.slidingWindow)
-                : try makeAttentionKVCache(parameters: parameters, start: .deferred)
+                : try makeAttentionKVCache(parameters: parameters, start: start)
             return CacheList(
                 attention,
                 SpeculativeConvolutionCache(

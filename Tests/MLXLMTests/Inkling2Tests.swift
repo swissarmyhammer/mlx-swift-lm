@@ -193,6 +193,35 @@ struct Inkling2KernelTests {
         #expect(maxAbsoluteDifference(out, expected) < 1e-2)
     }
 
+    /// `x` through 8-bit affine codes and back.
+    private func roundedToCodes(_ x: MLXArray) -> MLXArray {
+        let (codes, scales, biases) = quantized(x, groupSize: 32, bits: 8)
+        return dequantized(codes, scales: scales, biases: biases, groupSize: 32, bits: 8)
+    }
+
+    /// The rows as a cache of `storage` holds them, and the numbers that they stand for.
+    private func cachedRows(
+        _ keys: MLXArray, _ values: MLXArray, _ storage: Inkling2RowStorage
+    ) -> (stored: Inkling2CachedRows, keys: MLXArray, values: MLXArray) {
+        let cache: KVCache? =
+            switch storage {
+            case .plain: nil
+            case .affine: QuantizedKVCache(groupSize: 32, bits: 8)
+            }
+        let stored = Inkling2CachedRows(appending: keys, values, to: cache)
+        #expect(stored.storage == storage)
+        let numbers =
+            storage == .plain ? (keys, values) : (roundedToCodes(keys), roundedToCodes(values))
+        return (stored, numbers.0, numbers.1)
+    }
+
+    /// Every storage without the neural accelerators, and with them where the GPU has them.
+    private static let attentionVariants = Inkling2RowStorage.allCases.flatMap { storage in
+        Set([false, inkling2HasNeuralAccelerators]).map {
+            (storage: storage, neuralAccelerators: $0)
+        }
+    }
+
     @Test(
         "Prefill attention matches the reference",
         arguments: [
@@ -201,9 +230,10 @@ struct Inkling2KernelTests {
             (window: 16, cached: 23, keep: 0, evicted: 0),
             (window: 0, cached: 23, keep: 4, evicted: 3),
             (window: 0, cached: 1100, keep: 0, evicted: 0),
-        ], [false, inkling2HasNeuralAccelerators])
+        ], attentionVariants)
     func prefillAttention(
-        _ shape: (window: Int, cached: Int, keep: Int, evicted: Int), neuralAccelerators: Bool
+        _ shape: (window: Int, cached: Int, keep: Int, evicted: Int),
+        _ variant: (storage: Inkling2RowStorage, neuralAccelerators: Bool)
     ) {
         let (window, cached, keep, evicted) = shape
         MLXRandom.seed(2)
@@ -215,18 +245,19 @@ struct Inkling2KernelTests {
         let rel = MLXRandom.normal([b, l, hq, extent]).asType(.bfloat16)
         let sinks = MLXRandom.normal([b, l, hq]).asType(.bfloat16)
 
+        let rows = cachedRows(k, v, variant.storage)
         let out = inkling2RelativeAttention(
-            q: q, k: k, v: v, rel: rel, sinks: sinks, scale: 0.125, window: window,
+            q: q, rows: rows.stored, rel: rel, sinks: sinks, scale: 0.125, window: window,
             keyStart: MLXArray([Int32(-evicted)]), keep: keep, evicted: evicted,
-            neuralAccelerators: neuralAccelerators)
+            neuralAccelerators: variant.neuralAccelerators)
         // The pinned keys hold positions 0 ..< keep and the others end at the last query.
         let queries = MLXArray.arange(l, dtype: .int32) + Int32(s - l + evicted)
         let slots = MLXArray.arange(s, dtype: .int32)
         let positions = which(slots .< Int32(keep), slots, slots + Int32(evicted))
         let distance = queries[0..., .newAxis] - positions[.newAxis]
         let expected = referenceRelativeAttention(
-            q: q, k: k, v: v, rel: rel, sinks: sinks, scale: 0.125, window: window,
-            distance: distance)
+            q: q, k: rows.keys, v: rows.values, rel: rel, sinks: sinks, scale: 0.125,
+            window: window, distance: distance)
         #expect(maxAbsoluteDifference(out, expected) < 2e-2)
     }
 
@@ -241,8 +272,12 @@ struct Inkling2KernelTests {
             (keys: 37, ring: false, window: 0, keep: 4, evicted: 2),
             (keys: 37, ring: true, window: 0, keep: 4, evicted: 2),
             (keys: 3000, ring: true, window: 0, keep: 4, evicted: 900),
-        ])
-    func decodeAttention(keys s: Int, ring: Bool, window: Int, keep: Int, evicted: Int) {
+        ], Inkling2RowStorage.allCases)
+    func decodeAttention(
+        _ shape: (keys: Int, ring: Bool, window: Int, keep: Int, evicted: Int),
+        storage: Inkling2RowStorage
+    ) {
+        let (s, ring, window, keep, evicted) = shape
         MLXRandom.seed(3)
         let (b, hq, hkv, d, extent) = (2, 6, 2, 64, 40)
         let q = (MLXRandom.normal([b, hq, 1, d]) * 0.3).asType(.bfloat16)
@@ -270,7 +305,8 @@ struct Inkling2KernelTests {
         }
         let gate = (MLXRandom.normal([b, 1, hq * d]) * 0.5).asType(.bfloat16)
         let out = inkling2DecodeAttention(
-            q: q.squeezed(axis: 2), k: ringK, v: ringV, relative: relative, table: table,
+            q: q.squeezed(axis: 2), rows: cachedRows(ringK, ringV, storage).stored,
+            relative: relative, table: table,
             sinks: sinks, gate: gate, scale: 0.125, ringIndex: ringIndex, window: window,
             keep: keep, evicted: evicted)
 
@@ -278,9 +314,10 @@ struct Inkling2KernelTests {
         let distance =
             (MLXArray(Int32(s - 1)) - slots + which(slots .< Int32(keep), Int32(evicted), Int32(0)))[
                 .newAxis]
+        let rows = cachedRows(k, v, storage)
         let expected = referenceRelativeAttention(
-            q: q, k: k, v: v, rel: rel, sinks: sinks, scale: 0.125, window: window,
-            distance: distance)
+            q: q, k: rows.keys, v: rows.values, rel: rel, sinks: sinks, scale: 0.125,
+            window: window, distance: distance)
         let gated =
             expected.asType(.float32).reshaped(b, hq * d)
             * sigmoid(gate.asType(.float32)).reshaped(b, hq * d)
@@ -717,6 +754,23 @@ struct Inkling2ModelTests {
         }
     }
 
+    /// The kernels read 8-bit rows alone, so a global layer starts compressed at 8 bits and no
+    /// other. A sliding layer stays at full precision.
+    @Test(
+        "The global layers start at 8 bits, and at full precision for 4", arguments: [nil, 4, 8])
+    func cachesStartCompressed(kvBits: Int?) throws {
+        let model = try Self.makeModel(bfloat16: true)
+        let layers = try model.newCache(parameters: .init(kvBits: kvBits)).map { layer in
+            try #require((layer as? CacheList)?[0])
+        }
+        let text = model.config.textConfiguration
+        let sliding = text.layerVisits.map(text.isSliding)
+        #expect(layers.map { $0 is RotatingKVCache } == sliding)
+        #expect(
+            layers.map { $0 is QuantizedKVCache } == sliding.map { !$0 && kvBits == 8 })
+        #expect(layers.allSatisfy(Inkling2Attention.supportsDecode))
+    }
+
     @Test("Decoding through the caches matches the full-sequence forward")
     func incrementalDecoding() throws {
         let model = try Self.makeModel()
@@ -738,20 +792,22 @@ struct Inkling2ModelTests {
         }
     }
 
-    @Test("The bfloat16 decode kernels match the full-sequence forward")
-    func bfloat16DecodeKernels() throws {
+    @Test(
+        "The bfloat16 decode kernels match the full-sequence forward", arguments: [nil, 8])
+    func bfloat16DecodeKernels(kvBits: Int?) throws {
         let model = try Self.makeModel(bfloat16: true)
         let tokens = MLXArray((0 ..< 21).map { Int32(($0 * 7 + 3) % 48) }).reshaped(1, -1)
         let full = model(tokens, cache: nil)
 
-        let cache = try model.newCache(parameters: nil)
+        let cache = try model.newCache(parameters: .init(kvBits: kvBits))
         _ = model(tokens[0..., ..<5], cache: cache)
         var worst: Float = 0
         for position in 5 ..< 21 {
             let step = model(tokens[0..., position ..< (position + 1)], cache: cache)
             worst = max(worst, maxAbsoluteDifference(step, full[0..., position ..< (position + 1)]))
         }
-        #expect(worst < 0.1)
+        // The full-sequence forward has no cache, so its rows are not rounded to 8 bits.
+        #expect(worst < (kvBits == nil ? 0.1 : 0.2))
     }
 
     /// A verify pass of several tokens past the sliding window of 8 agrees with decode steps at
@@ -759,8 +815,10 @@ struct Inkling2ModelTests {
     /// ring and the verify reads them oldest first, so the attention sums run in another order;
     /// summing a verify in ring order costs the long-context verify about 4% (^2r778tc), thus the
     /// port keeps the two orders.
-    @Test("A verify pass past the sliding window matches decode steps up to rounding")
-    func verifyPastTheWindowMatchesDecodeSteps() throws {
+    @Test(
+        "A verify pass past the sliding window matches decode steps up to rounding",
+        arguments: [nil, 8])
+    func verifyPastTheWindowMatchesDecodeSteps(kvBits: Int?) throws {
         let model = try Self.makeModel(bfloat16: true)
         let tokens = MLXArray((0 ..< 40).map { Int32(($0 * 7 + 3) % 48) }).reshaped(1, -1)
         let prefill = 12
@@ -769,7 +827,8 @@ struct Inkling2ModelTests {
             let steps = (prefill ..< start).map { tokens[0..., $0 ..< ($0 + 1)] }
             let difference = try verifyDifferenceFromDecodeSteps(
                 model, prefix: [tokens[0..., ..<prefill]] + steps,
-                verify: tokens[0..., start ..< (start + verifyWidth)])
+                verify: tokens[0..., start ..< (start + verifyWidth)],
+                parameters: .init(kvBits: kvBits))
             #expect(difference < 0.1, "verify at \(start)")
         }
     }
@@ -794,16 +853,24 @@ struct Inkling2ModelTests {
         #expect((taps[0] != nil) == emitsDrafterState)
     }
 
-    @Test("The logits after a prefill match those of one pass", arguments: [4, 512])
-    func logitsAfterPrefill(stepSize: Int) throws {
+    /// A decision runs with the cache settings of its profile. With 8-bit rows it is compared with
+    /// one pass over a cache of 8-bit rows too, so only the prefill steps differ.
+    @Test(
+        "The logits after a prefill match those of one pass", arguments: [4, 512], [nil, 8])
+    func logitsAfterPrefill(stepSize: Int, kvBits: Int?) throws {
         let model = try Self.makeModel()
         let tokens = MLXArray((0 ..< 30).map { Int32(($0 * 5 + 1) % 48) })
-        let cache = try model.newCache(parameters: nil)
+        let parameters = GenerateParameters(kvBits: kvBits, kvGroupSize: 32)
+        let cache = try model.newCache(parameters: parameters)
+        #expect(
+            cache.contains { ($0 as? CacheList)?[0] is QuantizedKVCacheProtocol } == (kvBits != nil)
+        )
         let logits = try model.nextTokenLogits(
             afterPrefilling: LMInput(tokens: tokens), cache: cache,
             prefill: .init(stepSize: stepSize))
 
-        let once = model(tokens.reshaped(1, -1), cache: nil)
+        let once = model(
+            tokens.reshaped(1, -1), cache: try model.newCache(parameters: parameters))
         #expect(logits.shape == [1, 48])
         #expect(maxAbsoluteDifference(logits, once[0..., -1, 0...]) < 1e-2)
         #expect(cache.allSatisfy { $0.offset == 30 })

@@ -18,11 +18,12 @@ import MLXLMCommon
 ///   computes the logits of the decode steps bit for bit.
 /// - Throws: the error of a new cache.
 public func verifyDifferenceFromDecodeSteps(
-    _ model: any LanguageModel, prefix: [MLXArray], verify: MLXArray
+    _ model: any LanguageModel, prefix: [MLXArray], verify: MLXArray,
+    parameters: GenerateParameters? = nil
 ) throws -> Float {
     /// A new cache after `prefix`.
     func advanced() throws -> [KVCache] {
-        let cache = try model.newCache(parameters: nil)
+        let cache = try model.newCache(parameters: parameters)
         for chunk in prefix {
             eval(model(chunk, cache: cache))
         }

@@ -354,24 +354,44 @@ struct CheckpointMemoryTests {
 
     // MARK: - Caches
 
-    /// A model that attends to a quantized cache from its first token, and a vision and a text
-    /// model that do not, by their `config.json`.
+    /// How the caches of one model start at one number of bits.
+    struct CacheStart {
+        /// The `config.json` of the model.
+        let configuration: String
+
+        /// The bits of the quantized cache.
+        let kvBits: Int
+
+        /// Whether a prefill stores full precision and quantizes afterwards.
+        let growsInFullPrecision: Bool
+    }
+
+    /// A model that attends to a quantized cache from its first token, one that does not, and one
+    /// whose kernels read 8-bit rows only.
     private static let cacheStarts = [
-        (denseJSON("llama", tied: true, quantized: false), false),
-        (denseJSON("starcoder2", tied: true, quantized: false), true),
-        (Inkling2TinyModels.targetJSON, true),
+        CacheStart(
+            configuration: denseJSON("llama", tied: true, quantized: false), kvBits: 8,
+            growsInFullPrecision: false),
+        CacheStart(
+            configuration: denseJSON("starcoder2", tied: true, quantized: false), kvBits: 8,
+            growsInFullPrecision: true),
+        CacheStart(
+            configuration: Inkling2TinyModels.targetJSON, kvBits: 8,
+            growsInFullPrecision: false),
+        CacheStart(
+            configuration: Inkling2TinyModels.targetJSON, kvBits: 4, growsInFullPrecision: true),
     ]
 
     @Test(
         "the prefill of a quantized cache grows in full precision unless the cache starts packed",
         arguments: cacheStarts)
-    func cacheStart(configuration: String, growsInFullPrecision: Bool) async throws {
-        let manifest = Self.manifest(configuration)
-        let quantized = GenerateParameters(kvBits: 8, kvGroupSize: 32)
+    func cacheStart(_ start: CacheStart) async throws {
+        let manifest = Self.manifest(start.configuration)
+        let quantized = GenerateParameters(kvBits: start.kvBits, kvGroupSize: 32)
 
         let status = try await manifest.cacheStatus(parameters: quantized)
-        #expect(status.growsInFullPrecision == growsInFullPrecision)
-        #expect((status.compressedLayerCount == 0) == growsInFullPrecision)
+        #expect(status.growsInFullPrecision == start.growsInFullPrecision)
+        #expect((status.compressedLayerCount == 0) == start.growsInFullPrecision)
         #expect(try await manifest.cacheStatus().growsInFullPrecision)
     }
 }

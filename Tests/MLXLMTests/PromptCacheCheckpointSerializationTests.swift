@@ -35,7 +35,11 @@ struct PromptCacheCheckpointSerializationTests {
     /// Feeds `count` positions of random rows to an attention cache.
     private static func feed(_ cache: KVCache, count: Int) {
         let rows = MLXRandom.normal([1, headCount, count, headDimension])
-        _ = cache.update(keys: rows, values: rows + 1)
+        if let quantized = cache as? QuantizedKVCacheProtocol {
+            _ = quantized.updateQuantized(keys: rows, values: rows + 1)
+        } else {
+            _ = cache.update(keys: rows, values: rows + 1)
+        }
     }
 
     /// Feeds `count` positions to a convolution cache, whose states they replace.
@@ -46,15 +50,20 @@ struct PromptCacheCheckpointSerializationTests {
 
     /// Caches at ``position`` as Inkling 2 lays them out, and one layer more whose second child
     /// the model never fed.
-    private static func compositeCaches(window: Int) -> [KVCache] {
+    ///
+    /// - Parameters:
+    ///   - window: the rows of the sliding window.
+    ///   - quantized: whether the global layer holds 8-bit rows.
+    private static func compositeCaches(window: Int, quantized: Bool) -> [KVCache] {
         let convolution = SpeculativeConvolutionCache(size: 1, maximumVerifyPositions: 1)
         return [
-            CacheList(KVCacheSimple(), convolution),
+            CacheList(
+                quantized ? QuantizedKVCache(groupSize: 32) : KVCacheSimple(), convolution),
             CacheList(RotatingKVCache(maxSize: window), KVCacheSimple()),
         ]
     }
 
-    /// Feeds `count` positions to each child of ``compositeCaches(window:)`` but the last.
+    /// Feeds `count` positions to each child of ``compositeCaches(window:quantized:)`` but the last.
     private static func feed(_ caches: [KVCache], count: Int) throws {
         let leaves = PromptCacheCheckpoint.leaves(of: caches)
         feed(leaves[0], count: count)
@@ -108,9 +117,9 @@ struct PromptCacheCheckpointSerializationTests {
 
     @Test(
         "a checkpoint of composite caches comes back equal, also one a sliding window can give",
-        arguments: [narrowWindow, wideWindow])
-    func aCheckpointOfCompositeCachesComesBackEqual(window: Int) throws {
-        let caches = Self.compositeCaches(window: window)
+        arguments: [narrowWindow, wideWindow], [false, true])
+    func aCheckpointOfCompositeCachesComesBackEqual(window: Int, quantized: Bool) throws {
+        let caches = Self.compositeCaches(window: window, quantized: quantized)
         try Self.feed(caches, count: Self.position)
         let checkpoint = try #require(
             PromptCacheCheckpoint(
@@ -118,7 +127,8 @@ struct PromptCacheCheckpointSerializationTests {
         try Self.feed(caches, count: Self.laterCount)
 
         let fromFile = try Self.arraysAtCheckpoint(
-            checkpoint, of: caches, templates: Self.compositeCaches(window: window))
+            checkpoint, of: caches,
+            templates: Self.compositeCaches(window: window, quantized: quantized))
 
         try Self.expectEqual(fromFile, checkpoint.restored(onto: caches)?.flatMap(\.state))
     }
@@ -140,7 +150,7 @@ struct PromptCacheCheckpointSerializationTests {
 
     @Test("a checkpoint does not come back beside other caches or a shorter ledger")
     func aCheckpointDoesNotComeBackBesideOtherCaches() throws {
-        let caches = Self.compositeCaches(window: Self.narrowWindow)
+        let caches = Self.compositeCaches(window: Self.narrowWindow, quantized: false)
         try Self.feed(caches, count: Self.position)
         let tokens = Array(Self.ledger.prefix(Self.position))
         let serialized = try SerializedPromptCacheCheckpoint(

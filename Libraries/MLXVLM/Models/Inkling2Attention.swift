@@ -441,50 +441,16 @@ final class Inkling2Attention: Module {
         queries = queries.swappedAxes(1, headPositionAxis)
         k = k.swappedAxes(1, headPositionAxis)
         v = v.swappedAxes(1, headPositionAxis)
-        let output: MLXArray
-        if let quantized = cache as? QuantizedKVCacheProtocol {
-            let (quantizedKeys, quantizedValues) = quantized.updateQuantized(keys: k, values: v)
-            let s = quantizedKeys.0.dim(headPositionAxis)
-            // The query groups of each key head share its keys and values.
-            func grouped(_ x: MLXArray) -> MLXArray {
-                x.expandedDimensions(axis: headPositionAxis)
-            }
-            output = referenceAttention(
-                queries: queries, positionBias: positionBias, sinks: sinks,
-                distance: masks.distance(keys: s, queries: l, ringIndex: nil, keep: 0, evicted: 0),
-                scores: { q in
-                    quantizedMM(
-                        q, grouped(quantizedKeys.0), scales: grouped(quantizedKeys.1),
-                        biases: quantizedKeys.2.map(grouped), transpose: true,
-                        groupSize: quantized.groupSize, bits: quantized.bits,
-                        mode: quantized.mode
-                    ).asType(.float32)
-                },
-                values: { weights in
-                    quantizedMM(
-                        weights, grouped(quantizedValues.0), scales: grouped(quantizedValues.1),
-                        biases: quantizedValues.2.map(grouped), transpose: false,
-                        groupSize: quantized.groupSize, bits: quantized.bits,
-                        mode: quantized.mode)
-                })
-        } else {
-            precondition(
-                !(cache is KVCacheAttentionProtocol),
-                "Inkling 2 attention needs full-precision or affine-quantized KV caches")
-            if let cache {
-                (k, v) = cache.update(keys: k, values: v)
-            }
-            output = attend(
-                queries: queries, keys: k, values: v, positionBias: positionBias, sinks: sinks,
-                cache: cache, end: offset + l, masks: masks)
-        }
+        let output = attend(
+            queries: queries, rows: Inkling2CachedRows(appending: k, v, to: cache),
+            positionBias: positionBias, sinks: sinks, cache: cache, end: offset + l, masks: masks)
         let gated = sigmoidGate(output.reshaped(b, l, -1), gate)
         return (outputProj(gated), keyWindow, valueWindow)
     }
 
     /// Whether ``decode(queryInput:keyInput:valueInput:cache:states:)`` handles this cache.
     static func supportsDecode(_ cache: KVCache) -> Bool {
-        !(cache is QuantizedKVCacheProtocol) && !(cache is KVCacheAttentionProtocol)
+        Inkling2CachedRows.hasKernels(cache)
     }
 
     /// The log-length scaling of a full-attention decode step at `offset`, `[1]`, or `nil` for a
@@ -533,21 +499,20 @@ final class Inkling2Attention: Module {
     ///
     /// - Parameter prologue: the outputs of ``decodePrologue(queryInput:keyInput:valueInput:states:tau:)``.
     func decodeAttend(_ prologue: [MLXArray], cache: KVCache) -> MLXArray {
-        let rows = prologue[Inkling2PrologueOutput.queries].dim(0)
         let offset = cache.offset
         let rotating = cache as? RotatingKVCache
-        let (keys, values) = cache.update(
-            keys: prologue[Inkling2PrologueOutput.keys],
-            values: prologue[Inkling2PrologueOutput.values])
+        let rows = Inkling2CachedRows(
+            appending: prologue[Inkling2PrologueOutput.keys],
+            prologue[Inkling2PrologueOutput.values], to: cache)
         let gate = prologue[Inkling2PrologueOutput.nextValueState + 1]
         let sinks = prologue[Inkling2PrologueOutput.nextValueState + 2]
         return inkling2DecodeAttention(
-            q: prologue[Inkling2PrologueOutput.queries], k: keys, v: values,
+            q: prologue[Inkling2PrologueOutput.queries], rows: rows,
             relative: prologue[Inkling2PrologueOutput.relative], table: relativeLogits.proj,
             sinks: sinks, gate: gate, scale: scale, ringIndex: rotating?.ringWriteIndex,
             window: window, keep: rotating?.preservedPrefixTokens ?? 0,
-            evicted: offset + 1 - keys.dim(headPositionAxis)
-        ).reshaped(rows, 1, -1)
+            evicted: offset + 1 - rows.count
+        ).expandedDimensions(axis: 1)
     }
 
     /// One token per row through the decode kernels.
@@ -624,15 +589,15 @@ final class Inkling2Attention: Module {
                 out[Inkling2PrologueOutput.keys].swappedAxes(0, headPositionAxis),
                 out[Inkling2PrologueOutput.values].swappedAxes(0, headPositionAxis)
             )
-        let (keys, values) = cache.update(keys: newKeys, values: newValues)
+        let cached = Inkling2CachedRows(appending: newKeys, newValues, to: cache)
         let written = windows == nil ? 1 : rows
         let attention = inkling2DecodeAttention(
-            q: out[Inkling2PrologueOutput.queries], k: keys, v: values,
+            q: out[Inkling2PrologueOutput.queries], rows: cached,
             relative: out[Inkling2PrologueOutput.relative], table: relativeLogits.proj,
             sinks: p.sinks,
             gate: p.gate, scale: scale, ringIndex: windows == nil ? rotating?.ringWriteIndex : nil,
             window: window, keep: rotating?.preservedPrefixTokens ?? 0,
-            evicted: offset + written - keys.dim(headPositionAxis),
+            evicted: offset + written - cached.count,
             causalRows: windows == nil ? 0 : rows)
         let attended = attention.reshaped(rows, 1, -1)
         if let windows {
@@ -646,18 +611,18 @@ final class Inkling2Attention: Module {
 
     /// Attention with a relative position bias and a sink, `[B, L, H, D]`.
     private func attend(
-        queries: MLXArray, keys: MLXArray, values: MLXArray, positionBias: MLXArray,
+        queries: MLXArray, rows: Inkling2CachedRows, positionBias: MLXArray,
         sinks: MLXArray, cache: KVCache?, end: Int, masks: Inkling2DecodeMasks
     ) -> MLXArray {
         let (b, l) = (queries.dim(0), queries.dim(headPositionAxis))
-        let s = keys.dim(headPositionAxis)
+        let s = rows.count
         let rotating = cache as? RotatingKVCache
         let keep = rotating?.preservedPrefixTokens ?? 0
         let onGPU = Device.defaultDevice().deviceType == .gpu
-        let bf16 = queries.dtype == .bfloat16 && keys.dtype == .bfloat16
-        if l > 1 && onGPU && bf16 {
+        let bf16 = queries.dtype == .bfloat16 && rows.dtype == .bfloat16
+        if l > 1 && onGPU && bf16 && rows.hasKernels {
             return inkling2RelativeAttention(
-                q: queries, k: keys, v: values, rel: positionBias, sinks: sinks, scale: scale,
+                q: queries, rows: rows, rel: positionBias, sinks: sinks, scale: scale,
                 window: window, keyStart: MLXArray.full([b], values: MLXArray(Int32(s - end))),
                 keep: keep, evicted: end - s)
         }
@@ -666,15 +631,7 @@ final class Inkling2Attention: Module {
             keys: s, queries: l, ringIndex: rotating?.ringWriteIndex, keep: keep, evicted: end - s)
         return referenceAttention(
             queries: queries, positionBias: positionBias, sinks: sinks, distance: distance,
-            scores: { q in
-                matmul(
-                    q.asType(.float32),
-                    keys.asType(.float32).expandedDimensions(axis: headPositionAxis)
-                        .swappedAxes(-1, matrixRowAxis))
-            },
-            values: { weights in
-                matmul(weights, values.expandedDimensions(axis: headPositionAxis))
-            })
+            scores: rows.scores, values: rows.weighted)
     }
 
     /// The materialized attention, for prefill off the GPU, batched decode and quantized caches.
