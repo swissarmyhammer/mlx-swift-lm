@@ -179,7 +179,7 @@ private final class Inkling2Kernels: Sendable {
             name: "inkling2_expert_routing",
             inputNames: ["logits", "bias", "eps", "scale"],
             outputNames: ["inds", "weights"],
-            source: expertRoutingSource)
+            source: expertRoutingSource, header: expertRoutingHeader)
         routerLogits = MLXFast.metalKernel(
             name: "inkling2_router_logits", inputNames: ["x", "w"], outputNames: ["logits"],
             source: routerLogitsSource)
@@ -2132,11 +2132,10 @@ private let expertGateUpSource = """
     """
 
 /// ``expertGateUpSource`` that routes its own row first: the first simdgroup of each
-/// threadgroup runs the routing of ``expertRoutingSource`` on the row's router logits, and the
+/// threadgroup runs the routing of ``expertRoutingHeader`` on the row's router logits, and the
 /// first threadgroup of each expert slot writes the slot's expert and weight for the down
 /// projection. One dispatch fewer per layer visit, with the bits of the two kernels.
 private let expertRoutedGateUpSource = """
-        constexpr int RE = (E + 31) / 32;
         const uint lane = thread_index_in_simdgroup;
         const uint sg = simdgroup_index_in_threadgroup;
         const int bj = threadgroup_position_in_grid.y;
@@ -2144,51 +2143,13 @@ private let expertRoutedGateUpSource = """
         const int slot = bj % KE;
         threadgroup uint chosen;
         if (sg == 0) {
-            auto lrow = logits + size_t(token) * E;
-            float score[RE];
-            float biased[RE];
-            for (int i = 0; i < RE; i++) {
-                int ex = lane + 32 * i;
-                score[i] = 0.0f;
-                biased[i] = -INFINITY;
-                if (ex < E) {
-                    float xl = lrow[ex];
-                    float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(xl)));
-                    score[i] = xl < 0 ? y : 1.0f - y;
-                    biased[i] = score[i] + bias[ex];
-                }
-            }
             float wk[KE];
-            int winners[KE];
-            for (int k = 0; k < KE; k++) {
-                float best = -INFINITY;
-                int best_e = E;
-                for (int i = 0; i < RE; i++) {
-                    int ex = lane + 32 * i;
-                    if (biased[i] > best || (biased[i] == best && ex < best_e)) {
-                        best = biased[i];
-                        best_e = ex;
-                    }
-                }
-                float top = simd_max(best);
-                int winner = simd_min(best == top ? best_e : E);
-                float sc = 0.0f;
-                for (int i = 0; i < RE; i++) {
-                    if (lane + 32 * i == winner) {
-                        sc = score[i];
-                        biased[i] = -INFINITY;
-                    }
-                }
-                wk[k] = simd_sum(sc);
-                winners[k] = winner;
-            }
+            uint winners[KE];
+            const float total =
+                inkling2_route<E, KE>(logits + size_t(token) * E, bias, lane, wk, winners);
             if (lane == 0) {
                 chosen = winners[slot];
                 if (threadgroup_position_in_grid.x == 0) {
-                    float total = 0.0f;
-                    for (int k = 0; k < KE; k++) {
-                        total = wk[k] + total;
-                    }
                     inds[bj] = winners[slot];
                     weights[bj] = wk[slot] / (total + eps) * scale;
                 }
@@ -2417,7 +2378,7 @@ private final class Inkling2DecodeKernels: Sendable {
                 "scale", "caps",
             ],
             outputNames: ["act", "inds", "weights"], source: expertRoutedGateUpSource,
-            header: inkling2SwiGLUHeader + expertHeader)
+            header: inkling2SwiGLUHeader + expertHeader + expertRoutingHeader)
         expertDown = MLXFast.metalKernel(
             name: "inkling2_expert_down",
             inputNames: ["act"] + experts + [
@@ -2446,60 +2407,66 @@ private final class Inkling2DecodeKernels: Sendable {
 
 // MARK: - Expert routing
 
-/// Sigmoid scores, top-k on the bias-corrected scores, and normalized weights
-/// of the selected scores, one simdgroup per token.
+/// The Metal function `inkling2_route<E, K>(logits, bias, lane, scores, experts)`: one simdgroup
+/// picks the `K` of `E` experts with the highest bias-corrected sigmoid scores, the best first
+/// and the lowest index on a tie. Each lane gets the experts and their scores, and the sum of
+/// the scores as the result.
+private let expertRoutingHeader =
+    metalRouterScoreDeclaration + """
+        template <int E, int K, typename Logits, typename Bias>
+        inline float inkling2_route(
+            Logits logits, Bias bias, uint lane, thread float (&scores)[K],
+            thread uint (&experts)[K]) {
+            constexpr int R = (E + 31) / 32;
+            // A NaN key is no candidate, because it compares false with each key: a place after
+            // the last expert, or an expert that has a slot. An expert with a NaN score is a
+            // candidate with the lowest key.
+            float score[R];
+            float key[R];
+            for (int i = 0; i < R; i++) {
+                const int e = lane + 32 * i;
+                score[i] = e < E ? router_score(logits[e]) : 0.0f;
+                key[i] = e < E ? router_key(score[i] + bias[e]) : NAN;
+            }
+            float total = 0.0f;
+            for (int k = 0; k < K; k++) {
+                float best = -INFINITY;
+                int best_e = E;
+                for (int i = 0; i < R; i++) {
+                    const int e = lane + 32 * i;
+                    if (key[i] > best || (key[i] == best && e < best_e)) {
+                        best = key[i];
+                        best_e = e;
+                    }
+                }
+                const int winner = simd_min(best == simd_max(best) ? best_e : E);
+                float s = 0.0f;
+                for (int i = 0; i < R; i++) {
+                    if (int(lane) + 32 * i == winner) {
+                        s = score[i];
+                        key[i] = NAN;
+                    }
+                }
+                scores[k] = simd_sum(s);
+                experts[k] = winner;
+                total = scores[k] + total;
+            }
+            return total;
+        }
+
+        """
+
+/// ``expertRoutingHeader`` for each token, one simdgroup each, with normalized weights.
 private let expertRoutingSource = """
-        constexpr int R = (E + 31) / 32;
-        uint token = thread_position_in_grid.x / 32;
-        uint lane = thread_index_in_simdgroup;
-        auto row = logits + size_t(token) * E;
-
-        float score[R];
-        float biased[R];
-        for (int i = 0; i < R; i++) {
-            int e = lane + 32 * i;
-            score[i] = 0.0f;
-            biased[i] = -INFINITY;
-            if (e < E) {
-                float x = row[e];
-                float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
-                score[i] = x < 0 ? y : 1.0f - y;
-                biased[i] = score[i] + bias[e];
-            }
-        }
-
+        const uint token = thread_position_in_grid.x / 32;
+        const uint lane = thread_index_in_simdgroup;
         float w[K];
-        for (int k = 0; k < K; k++) {
-            float best = -INFINITY;
-            int best_e = E;
-            for (int i = 0; i < R; i++) {
-                int e = lane + 32 * i;
-                if (biased[i] > best || (biased[i] == best && e < best_e)) {
-                    best = biased[i];
-                    best_e = e;
-                }
-            }
-            float top = simd_max(best);
-            int winner = simd_min(best == top ? best_e : E);
-            float s = 0.0f;
-            for (int i = 0; i < R; i++) {
-                if (lane + 32 * i == winner) {
-                    s = score[i];
-                    biased[i] = -INFINITY;
-                }
-            }
-            w[k] = simd_sum(s);
-            if (lane == 0) {
-                inds[size_t(token) * K + k] = winner;
-            }
-        }
-
-        float total = 0.0f;
-        for (int k = 0; k < K; k++) {
-            total = w[k] + total;
-        }
+        uint experts[K];
+        const float total =
+            inkling2_route<E, K>(logits + size_t(token) * E, bias, lane, w, experts);
         if (lane == 0) {
             for (int k = 0; k < K; k++) {
+                inds[size_t(token) * K + k] = experts[k];
                 weights[size_t(token) * K + k] = w[k] / (total + eps) * scale;
             }
         }

@@ -586,30 +586,12 @@ struct MistralLarge5Tests {
     func routerKernelKeepsNaNInRange(experts: Int) throws {
         OwnRandomState.seed(5)
         let k = 10
-        let nan = MLXArray(Float.nan)
-        let finite = MLXRandom.normal([1, experts])
-        let positions = MLXArray(0 ..< experts)[.newAxis]
-        let logits = concatenated([
-            finite,
-            broadcast(nan, to: [1, experts]),  // each logit
-            MLX.where(positions .< 32, nan, finite),  // each logit of one SIMD group
-            MLX.where(positions % 3 .== 0, nan, finite),  // some logits of each SIMD group
-            MLX.where(positions .>= 4, nan, finite),  // fewer finite logits than chosen experts
-        ]).asType(.bfloat16)
+        let rows = NaNRouterLogits(experts: experts)
         let bias = MLXRandom.normal([experts]) * 0.1
         let (indices, weights) = MistralLarge5RouterKernel.run(
-            logits: logits, bias: bias, k: k, normalizes: true, scale: MLXArray([Float(3.16)]))
-        eval(indices, weights)
-
-        for row in 0 ..< logits.dim(0) {
-            let chosen = indices[row].asArray(UInt32.self)
-            #expect(chosen.allSatisfy { $0 < experts }, "row \(row)")
-            #expect(Set(chosen).count == k, "row \(row)")
-        }
-        // The finite logits come first, as in a row without NaN.
-        #expect(Set(indices[4].asArray(UInt32.self).prefix(4)) == [0, 1, 2, 3])
-        #expect(weights[0].asArray(Float.self).allSatisfy { $0.isFinite })
-        #expect(weights[3].asArray(Float.self).allSatisfy { $0.isFinite })
+            logits: rows.logits.asType(.bfloat16), bias: bias, k: k, normalizes: true,
+            scale: MLXArray([Float(3.16)]))
+        rows.expectExpertsThatExist(indices: indices, weights: weights)
     }
 
     @Test(

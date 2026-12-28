@@ -155,6 +155,20 @@ private let routerLogitsTolerance: Float = 1e-4
 /// The random seed of the router logits inputs.
 private let routerLogitsSeed: UInt64 = 5
 
+/// A random quantized projection `[experts, rows, columns]` of all experts.
+private func quantizedExperts(
+    _ shape: [Int], mode: QuantizationMode, bits: Int, groupSize: Int
+) -> Inkling2ExpertTensors {
+    let dense = (MLXRandom.normal(shape) * 0.1).asType(.bfloat16)
+    let (weight, scales, biases) = MLX.quantized(
+        dense, groupSize: groupSize, bits: bits, mode: mode)
+    let global = mode == .nvfp4 ? MLXRandom.uniform(2000 ..< 3000, [shape[0]]) : nil
+    return .init(
+        weight: weight, scales: scales, biases: biases, globalScale: global,
+        format: .init(
+            mode: mode, bits: bits, groupSize: groupSize, hasGlobalScale: global != nil))
+}
+
 @Suite("Inkling2 kernels")
 struct Inkling2KernelTests {
 
@@ -291,6 +305,35 @@ struct Inkling2KernelTests {
         #expect(maxAbsoluteDifference(weights, expected) < 1e-5)
     }
 
+    /// A row of the fused kernel reads the weights of the experts it chooses. The bank here holds
+    /// one expert more than the logits, thus a choice of the expert after the last one fails the
+    /// test and reads no memory of another buffer.
+    @Test(
+        "NaN router logits give experts that exist, and leave the other rows as they are",
+        .ownRandomState, arguments: [128, 48])
+    func expertRoutingKeepsNaNInRange(experts: Int) {
+        OwnRandomState.seed(5)
+        let (width, k) = (64, 8)
+        let rows = NaNRouterLogits(experts: experts)
+        let bias = MLXRandom.normal([experts]) * 0.1
+        let (indices, weights) = inkling2ExpertRouting(
+            logits: rows.logits, bias: bias, topK: k, scoreEps: 1e-20, routeScale: 8)
+        rows.expectExpertsThatExist(indices: indices, weights: weights)
+
+        let gateUp = quantizedExperts(
+            [experts + 1, 2 * width, width], mode: .mxfp8, bits: 8, groupSize: 32)
+        let x = MLXRandom.normal([rows.logits.dim(0), width]).asType(.bfloat16)
+        let softcaps = MLXArray([Float(4), 25])
+        let routed = inkling2RoutedExpertGateUp(
+            x, experts: gateUp, logits: rows.logits, bias: bias, topK: k, scoreEps: 1e-20,
+            routeScale: 8, softcaps: softcaps)
+        #expect(arrayEqual(routed.indices, indices).item(Bool.self))
+        #expect(arrayEqual(routed.weights, weights, equalNAN: true).item(Bool.self))
+        let activations = inkling2ExpertGateUp(
+            x, experts: gateUp, indices: indices, softcaps: softcaps)
+        #expect(arrayEqual(routed.activations, activations).item(Bool.self))
+    }
+
     @Test(
         "Router logits equal the float32 matmul at any width and expert count",
         arguments: routerLogitsShapes)
@@ -312,14 +355,7 @@ struct Inkling2KernelTests {
         MLXRandom.seed(8)
         let (rows, d, inner, experts, k) = (2, 128, 64, 6, 3)
         func quantize(_ shape: [Int]) -> Inkling2ExpertTensors {
-            let dense = (MLXRandom.normal(shape) * 0.1).asType(.bfloat16)
-            let (weight, scales, biases) = MLX.quantized(
-                dense, groupSize: groupSize, bits: bits, mode: mode)
-            let global = mode == .nvfp4 ? MLXRandom.uniform(2000 ..< 3000, [experts]) : nil
-            return .init(
-                weight: weight, scales: scales, biases: biases, globalScale: global,
-                format: .init(
-                    mode: mode, bits: bits, groupSize: groupSize, hasGlobalScale: global != nil))
+            quantizedExperts(shape, mode: mode, bits: bits, groupSize: groupSize)
         }
         let gateUp = quantize([experts, 2 * inner, d])
         let down = quantize([experts, d, inner])

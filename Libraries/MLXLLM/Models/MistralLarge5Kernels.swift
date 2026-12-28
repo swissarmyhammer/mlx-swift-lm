@@ -227,15 +227,6 @@ enum MistralLarge5RouterKernel {
     /// The most threads of a threadgroup, thus at most 32 lists for the 32 lanes of the merge.
     private static let mostThreads = 1024
 
-    private static let header =
-        metalSimdWidthDeclaration + """
-            inline float router_score(float x) {
-                const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
-                return x < 0.0f ? y : 1.0f - y;
-            }
-
-            """
-
     private static let source = """
             const uint row = threadgroup_position_in_grid.x;
             const uint group = simdgroup_index_in_threadgroup;
@@ -246,10 +237,8 @@ enum MistralLarge5RouterKernel {
             threadgroup float keys[EXPERTS / SIMD_WIDTH * TOP_K];
             threadgroup uint experts[EXPERTS / SIMD_WIDTH * TOP_K];
 
-            // A NaN compares false with each key. As the lowest key it has a rank of its own,
-            // thus each slot of the lists is written and each chosen expert exists.
-            const float sum = router_score(float(x[expert])) + bias[expert];
-            const float key = isnan(sum) ? -INFINITY : sum;
+            // Each key has a rank of its own, thus each slot of the lists is written.
+            const float key = router_key(router_score(float(x[expert])) + bias[expert]);
             uint rank = 0;
             for (uint i = 0; i < SIMD_WIDTH; i++) {
                 const float other = simd_shuffle(key, ushort(i));
@@ -287,7 +276,8 @@ enum MistralLarge5RouterKernel {
 
     private static let kernel = MLXFast.metalKernel(
         name: "mistral_large5_router", inputNames: ["logits", "bias", "scale"],
-        outputNames: ["indices", "weights"], source: source, header: header)
+        outputNames: ["indices", "weights"], source: source,
+        header: metalSimdWidthDeclaration + metalRouterScoreDeclaration)
 
     /// Tells if the kernel can pick `k` of `experts`: on a GPU stream, with the experts in
     /// whole SIMD widths of one threadgroup and at most one pick for each lane.
