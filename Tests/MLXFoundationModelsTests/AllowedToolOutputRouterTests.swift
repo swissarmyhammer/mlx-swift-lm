@@ -2,6 +2,7 @@
 
 #if FoundationModelsIntegration && canImport(FoundationModels, _version: 2)
 
+import Foundation
 import MLXLMCommon
 import Testing
 @testable import MLXFoundationModels
@@ -39,6 +40,71 @@ struct AllowedToolOutputRouterTests {
             text += chunk
         }
         return text
+    }
+
+    /// A call of the weather tool as a model of each format writes it, and the formats without
+    /// their opening marker.
+    private static let calls: [(format: ToolCallFormat, text: String)] = {
+        let json = #"{"name":"get_weather","arguments":{"location":"Rome"}}"#
+        let xml =
+            "<function=get_weather>\n<parameter=location>\nRome\n</parameter>\n</function>\n</tool_call>"
+        let gemma = #"call:get_weather{location:<escape>Rome<escape>}"#
+        let invoke =
+            #"<invoke name="get_weather"><parameter name="location">Rome</parameter></invoke>"#
+        return [
+            (.json, "<tool_call>\(json)</tool_call>"), (.json, json),
+            (.qwen35, "<tool_call>\n\(xml)"), (.qwen35, xml),
+            (.qwen35, "<tool_call>\(json)</tool_call>"),
+            (.xmlFunction, "<tool_call>\n\(xml)"), (.xmlFunction, xml),
+            (.mistral, #"[TOOL_CALLS]get_weather[ARGS]{"location":"Rome"}"#),
+            (.llama3, "<|python_tag|>\(json)"), (.llama3, json),
+            (.lfm2, "<|tool_call_start|>[get_weather(location='Rome')]<|tool_call_end|>"),
+            (.gemma, "<start_function_call>\(gemma)<end_function_call>"),
+            (
+                .miniCPM5,
+                #"<function name="get_weather"><param name="location">Rome</param></function>"#
+            ),
+            (.minimaxM2, "<minimax:tool_call>\(invoke)</minimax:tool_call>"),
+        ]
+    }()
+
+    @Test(
+        "Text goes out character by character, and no piece of a call does, whole or broken",
+        arguments: calls)
+    func textGoesOutAndACallDoesNot(call: (format: ToolCallFormat, text: String)) {
+        let prose = "It is 5 < 7, [1] and a `<b>` tag. I look."
+        for length in [call.text.count, call.text.count * 3 / 4] {
+            var router = AllowedToolOutputRouter(format: call.format, tools: tools)
+            var written = ""
+            var shown = ""
+            var hasCall = false
+            func show(_ events: [AllowedToolOutputRouter.Event]) {
+                for event in events {
+                    if case .response(let text) = event { shown += text }
+                    if case .toolCall = event { hasCall = true }
+                }
+            }
+            for character in prose {
+                written.append(character)
+                show(router.process(String(character)))
+                #expect(written.count - shown.count <= 5, "waits after \(written)")
+            }
+            for character in "\n" + call.text.prefix(length) {
+                show(router.process(String(character)))
+            }
+            show(router.finish())
+            #expect(
+                shown.trimmingCharacters(in: .newlines) == prose, "\(length) characters of the call"
+            )
+            #expect(hasCall || length < call.text.count)
+        }
+    }
+
+    @Test func aCallInsideAStringOfUnfinishedJSONDoesNotRun() {
+        var router = AllowedToolOutputRouter(format: .json, tools: tools)
+        let data =
+            #"{"note":"<tool_call>{\"name\":\"get_weather\",\"arguments\":{}}</tool_call>","#
+        #expect(router.process(data) + router.finish() == [.response(data)])
     }
 
     @Test func plainTextRemainsAResponse() {

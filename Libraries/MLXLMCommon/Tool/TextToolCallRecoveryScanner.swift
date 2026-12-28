@@ -79,6 +79,9 @@ struct TextToolCallRecoveryScanner: Sendable {
         case jsonValue
         case nativeFrame(endMarker: String)
         case nativeUntilEOS
+        /// After a function call whose `<tool_call>` the model left out: its
+        /// `</tool_call>` can still come, and is no response text.
+        case orphanedFrameClose
         /// Once a structured data value exceeds the inspection budget, remain
         /// fail-closed until EOS. This keeps memory and work bounded without
         /// ever re-entering executable response context from the middle of a
@@ -246,7 +249,7 @@ struct TextToolCallRecoveryScanner: Sendable {
     }
 
     var canEndForSteering: Bool {
-        buffer.isEmpty && context == .response
+        buffer.isEmpty && (context == .response || context == .orphanedFrameClose)
     }
 
     /// Removes and returns the provenance recorded since the last drain.
@@ -444,6 +447,15 @@ struct TextToolCallRecoveryScanner: Sendable {
                 }
                 break scanLoop
 
+            case .orphanedFrameClose:
+                let rest = buffer.drop(while: \.isWhitespace)
+                let close = ToolCallFrameScanner.endTag
+                if rest != close[...], close.hasPrefix(rest) { break scanLoop }
+                context = .response
+                if rest.hasPrefix(close) {
+                    buffer = String(rest.dropFirst(close.count))
+                }
+
             case .nativeUntilEOS:
                 if buffer.utf8.count > maximumBufferedByteCount {
                     let raw = buffer
@@ -584,6 +596,7 @@ struct TextToolCallRecoveryScanner: Sendable {
                         } else {
                             output.append(rejection(for: raw, kind: explicitKind, atEOS: false))
                         }
+                        if explicitKind == .qwenFunction { context = .orphanedFrameClose }
                     case .needMore:
                         if buffer.utf8.count > maximumBufferedByteCount {
                             let raw = buffer
@@ -672,8 +685,9 @@ struct TextToolCallRecoveryScanner: Sendable {
     /// policy when its inner payload is structurally complete. Under the
     /// conservative policy an explicit but incomplete attempt is rejected.
     /// Unterminated reasoning, code, and JSON-data spans flush as protected
-    /// response text. Native frames alone remain the native parser's own
-    /// end-of-stream responsibility.
+    /// response text, but an unfinished bare JSON call of a declared tool is
+    /// rejected where the selected dialect writes its calls so. Native frames
+    /// alone remain the native parser's own end-of-stream responsibility.
     mutating func finish() -> [Output] {
         if blankReasoningCallPending, case .reasoning = context {
             blankReasoningCallPending = false
@@ -704,10 +718,15 @@ struct TextToolCallRecoveryScanner: Sendable {
             let match = earliestConstruct(in: buffer),
             match.range.lowerBound == buffer.startIndex
         else {
+            if context == .jsonValue, let name = declaredBareCallName(in: buffer) {
+                output.append(
+                    .rejected(rawText: buffer, reason: .incompleteOutput, toolName: name))
+                return output
+            }
             switch context {
             case .reasoning, .codeFence, .codeSpan, .jsonValue, .opaqueUntilEOS:
                 appendProtectedText(buffer, to: &output)
-            case .response, .nativeFrame, .nativeUntilEOS:
+            case .response, .nativeFrame, .nativeUntilEOS, .orphanedFrameClose:
                 appendText(buffer, to: &output)
             }
             return output
@@ -893,6 +912,16 @@ struct TextToolCallRecoveryScanner: Sendable {
         } else {
             appendProtectedText(text, to: &output)
         }
+    }
+
+    /// The declared tool that the bare JSON call at the start of `text` names,
+    /// or `nil` when `text` starts no such call or the selected parser reads
+    /// bare JSON as data.
+    private func declaredBareCallName(in text: String) -> String? {
+        let opening = #/\{\s*"name"\s*:\s*"([^"]+)"\s*,\s*"(?:arguments|parameters)"/#
+        guard supportsBareJSON, let match = text.prefixMatch(of: opening) else { return nil }
+        let name = String(match.1)
+        return allowedToolNames.contains(name) ? name : nil
     }
 
     /// Release everything except a suffix that may still complete a signal or
