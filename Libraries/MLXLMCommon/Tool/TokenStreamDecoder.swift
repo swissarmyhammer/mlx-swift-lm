@@ -30,6 +30,9 @@ package protocol TokenStreamDecoder {
     /// Sample this before feeding a token to attribute usage accurately.
     var isInsideReasoning: Bool { get }
 
+    /// Whether the decoder is collecting a tool call: the last token opened one or went into it.
+    var isInsideToolCall: Bool { get }
+
     /// Tool-call-shaped outputs rejected so far during this generation.
     ///
     /// Decoders whose response protocol never rejects tool calls report zero.
@@ -113,6 +116,7 @@ struct StandardTokenStreamDecoder: TokenStreamDecoder {
     var recoveredToolCallCount: Int { toolCallProcessor.recoveredToolCallCount }
 
     var isInsideReasoning: Bool { reasoningEmitter?.isInsideReasoning ?? false }
+    var isInsideToolCall: Bool { toolCallProcessor.isInsideToolCall }
 
     /// A step can end where the transcript renders back what the cache holds: after
     /// visible text, in a thought or in the answer, with nothing held back.

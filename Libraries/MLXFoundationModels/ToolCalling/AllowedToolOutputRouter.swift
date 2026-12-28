@@ -28,6 +28,8 @@ struct AllowedToolOutputRouter {
         reasoningEmitter?.isInsideReasoning ?? false
     }
 
+    var isInsideToolCall: Bool { toolProcessor.isInsideToolCall }
+
     mutating func process(_ chunk: String) -> [Event] {
         guard var emitter = reasoningEmitter else {
             return processResponse(chunk)

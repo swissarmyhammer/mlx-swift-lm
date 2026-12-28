@@ -72,6 +72,13 @@ private struct InklingFrameParser {
         return false
     }
 
+    var isInsideToolCall: Bool {
+        switch state {
+        case .payload(.toolJSON, _, _), .payload(.toolText, _, _): true
+        default: false
+        }
+    }
+
     mutating func push(_ token: Int) -> InklingParseStep {
         if token == controls.endSampling {
             defer { state = .finished }
@@ -192,6 +199,7 @@ private struct InklingProtocolDecoder {
     private(set) var endsInVisibleText = false
 
     var isInsideReasoning: Bool { parser.isInsideThinking }
+    var isInsideToolCall: Bool { parser.isInsideToolCall }
 
     init?(
         tokenizer: any Tokenizer, tools: [[String: any Sendable]]?,
@@ -316,6 +324,7 @@ struct InklingStreamAdapter: TokenStreamDecoder {
     let receivesStopTokens = true
 
     var isInsideReasoning: Bool { protocolDecoder.isInsideReasoning }
+    var isInsideToolCall: Bool { protocolDecoder.isInsideToolCall }
 
     /// A step can end inside a frame after text that ends in a visible character, with no
     /// stop-string prefix held back.

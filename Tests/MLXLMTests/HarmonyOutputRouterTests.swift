@@ -273,6 +273,7 @@ struct HarmonyOutputRouterTests {
         var adapter = try #require(
             HarmonyStreamAdapter(tokenizer: tokenizer, tools: tools, stopStrings: []))
         var streamEvents: [TokenStreamEvent] = []
+        var piecesInsideCalls: [String] = []
 
         for piece in pieces {
             let id = try #require(tokenizer.convertTokenToId(piece))
@@ -281,12 +282,14 @@ struct HarmonyOutputRouterTests {
                     streamEvents.append($0)
                     return true
                 })
+            if adapter.isInsideToolCall { piecesInsideCalls.append(piece) }
         }
         #expect(
             adapter.finish {
                 streamEvents.append($0)
                 return true
             })
+        #expect(piecesInsideCalls == ["<|message|>", #"{"x":1}"#, "<|message|>", "not json"])
 
         let rejections = streamEvents.compactMap { event -> RejectedToolCall? in
             guard case .rejectedToolCall(let rejection) = event else { return nil }

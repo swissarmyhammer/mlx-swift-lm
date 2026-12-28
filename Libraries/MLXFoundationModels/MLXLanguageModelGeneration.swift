@@ -579,7 +579,10 @@ extension MLXLanguageModel.Executor {
                 requestedTemperature: request.generationOptions.temperature,
                 samplingConfiguration: samplingConfiguration),
             context: context
-        ) { outputBuffer += $0 }
+        ) { text in
+            outputBuffer += text
+            MLXLanguageModel.toolCallTextObserver?(text)
+        }
         try Task.checkCancellation()
 
         GuidedGenerationDiagnosticSink.current?.recordBuffer(
@@ -1010,6 +1013,7 @@ extension MLXLanguageModel.Executor {
             stopStrings: context.configuration.effectiveStopStrings)
         var detokenizer = context.tokenizer.makeStreamingDetokenizer()
         var events = DecodedEvents(answerRelease: answerRelease)
+        var toolCallText = ToolCallTextRelay(tokenizer: context.tokenizer)
         var result = AllowedToolGenerationResult()
         try await runProtocolPass(
             input: input, parameters: parameters,
@@ -1030,6 +1034,7 @@ extension MLXLanguageModel.Executor {
                         }
                         let decoderContinues = decoder.push(token) { events.consume($0) }
                         protocolDecoder = decoder
+                        toolCallText?.read(token, endsInsideCall: decoder.isInsideToolCall)
                         if !decoderContinues {
                             passStop.end(task)
                         }
@@ -1043,6 +1048,7 @@ extension MLXLanguageModel.Executor {
                         {
                             passStop.end(task)
                         }
+                        toolCallText?.read(token, endsInsideCall: router.isInsideToolCall)
                     }
                     await Self.sendSegments(
                         of: &events, responseEntryID: responseEntryID,
@@ -1054,6 +1060,7 @@ extension MLXLanguageModel.Executor {
             }
         }
 
+        toolCallText?.finish()
         if var decoder = protocolDecoder {
             result.endedInsideReasoning = decoder.isInsideReasoning
             _ = decoder.finish { events.consume($0) }

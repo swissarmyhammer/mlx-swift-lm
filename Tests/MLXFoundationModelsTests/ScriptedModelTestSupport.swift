@@ -50,7 +50,7 @@ struct ScriptedByteTokenizer: MLXLMCommon.Tokenizer {
     func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
         let bytes = tokenIds.filter { $0 != Self.endOfTextByte }
             .map { UInt8($0 & Self.tokenByteMask) }
-        return String(bytes: bytes, encoding: .utf8) ?? ""
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     func convertTokenToId(_ token: String) -> Int? {

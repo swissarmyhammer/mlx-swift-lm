@@ -48,6 +48,13 @@ private struct OnyxFrameParser {
     private var state: State = .header(tokens: [], primed: true)
     private let maximumHeaderTokens = 64
 
+    var isInsideToolCall: Bool {
+        guard case .payload(let header, _) = state, case .tool = header.recipient else {
+            return false
+        }
+        return true
+    }
+
     init?(tokenizer: any Tokenizer) {
         guard let start = tokenizer.convertTokenToId("<|start|>"),
             let message = tokenizer.convertTokenToId("<|message|>"),
@@ -175,6 +182,7 @@ private struct OnyxProtocolDecoder {
     private var reasoningDetokenizer: any StreamingDetokenizer
     private var responseDetokenizer: any StreamingDetokenizer
     private(set) var isInsideReasoning = false
+    var isInsideToolCall: Bool { parser.isInsideToolCall }
 
     /// Whether the latest token streamed private or visible text that ends in a
     /// visible character. Headers, tool frames, and closing markers never do.
@@ -309,6 +317,7 @@ struct OnyxStreamAdapter: TokenStreamDecoder {
     let receivesStopTokens = true
 
     var isInsideReasoning: Bool { protocolDecoder.isInsideReasoning }
+    var isInsideToolCall: Bool { protocolDecoder.isInsideToolCall }
 
     /// A step can end inside a private or visible frame, after text that ends in a
     /// visible character, with no stop-string prefix held back.

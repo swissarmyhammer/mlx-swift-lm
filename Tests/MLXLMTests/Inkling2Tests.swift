@@ -918,6 +918,25 @@ struct Inkling2StreamProtocolTests {
         #expect(text(events).response.isEmpty)
     }
 
+    @Test("Only the tokens of a tool frame are inside a call")
+    func insideToolCall() throws {
+        let tokenizer = InklingTestTokenizer()
+        let payload = tokenizer.ids(
+            "<|content_invoke_tool_json|>", #"{"name":"get_weather","args":{}}"#)
+        let tokens =
+            tokenizer.ids(
+                "<|message_model|>", "<|content_text|>", "Hello", "<|end_message|>",
+                "<|message_model|>", "get_weather") + payload + tokenizer.ids("<|end_message|>")
+        var decoder = try #require(
+            ToolCallFormat.inkling.makeProtocolTokenStreamDecoder(
+                tokenizer: tokenizer, tools: [Self.weatherTool], stopStrings: []))
+        let inside = tokens.filter {
+            _ = decoder.push($0) { _ in true }
+            return decoder.isInsideToolCall
+        }
+        #expect(inside == payload)
+    }
+
     @Test("Undeclared, malformed and unfinished tool frames are rejected")
     func rejectedToolCalls() throws {
         let tokenizer = InklingTestTokenizer()

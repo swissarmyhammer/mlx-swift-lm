@@ -63,6 +63,22 @@ struct TextToolCallRecoveryTests {
         }
     }
 
+    @Test("A call is known as a call while it is written, in the selected and in another dialect")
+    func insideToolCall() {
+        let nativeCall = Dialect(
+            format: .json,
+            text: #"<tool_call>{"name":"weather","arguments":{"city":"Paris"}}</tool_call>"#)
+        for dialect in Self.alternateDialects + [nativeCall] {
+            let processor = ToolCallProcessor(format: dialect.format, tools: Self.tools)
+            _ = processor.processChunk("If 1 < 2, I look. ")
+            #expect(!processor.isInsideToolCall, "dialect: \(dialect.text)")
+            _ = processor.processChunk(String(dialect.text.dropLast()))
+            #expect(processor.isInsideToolCall, "dialect: \(dialect.text)")
+            _ = processor.processChunk(String(dialect.text.suffix(1)))
+            #expect(!processor.isInsideToolCall, "dialect: \(dialect.text)")
+        }
+    }
+
     @Test("Recovery is invariant at every streaming boundary")
     func everyStreamingBoundary() {
         for dialect in Self.alternateDialects {

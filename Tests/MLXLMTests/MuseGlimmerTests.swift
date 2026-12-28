@@ -1575,17 +1575,20 @@ struct MuseGlimmerAgenticProtocolTests {
             tokenizer.id(payload), tokenizer.eot,
         ]
         var events: [TokenStreamEvent] = []
+        var tokensInsideCalls: [Int] = []
         for token in tokens {
             _ = decoder.push(token) {
                 events.append($0)
                 return true
             }
+            if decoder.isInsideToolCall { tokensInsideCalls.append(token) }
         }
         _ = decoder.finish {
             events.append($0)
             return true
         }
 
+        #expect(tokensInsideCalls == [tokenizer.message, tokenizer.id(payload)])
         #expect(events.contains(.reasoning("private plan")))
         #expect(!events.contains(.response("private plan")))
         let calls = events.compactMap { event -> ToolCall? in

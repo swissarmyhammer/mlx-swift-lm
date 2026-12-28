@@ -13,6 +13,7 @@ struct HarmonyStreamAdapter: TokenStreamDecoder {
     let additionalStopTokenIDs: Set<Int>
     let receivesStopTokens = true
     var isInsideReasoning: Bool { parser.isInsideReasoning }
+    var isInsideToolCall: Bool { parser.isInsideToolCall }
 
     /// A step can end inside an analysis or public frame, after text that ends in a
     /// visible character, with no stop-string prefix held back.

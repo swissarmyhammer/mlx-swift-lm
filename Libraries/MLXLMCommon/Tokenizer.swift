@@ -494,7 +494,9 @@ public struct NaiveStreamingDetokenizer: StreamingDetokenizer {
         segmentTokens.append(token)
     }
 
-    mutating func startNewSegment() {
+    /// Forgets the tokens whose text ``next()`` gave, except for the last one: the decode of
+    /// the next token can depend on it.
+    package mutating func startNewSegment() {
         let lastToken = segmentTokens.last
         segmentTokens.removeAll()
         if let lastToken {

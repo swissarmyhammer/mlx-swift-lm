@@ -88,6 +88,12 @@ package struct HarmonyFrameParser: Sendable {
         return header.channel == .analysis
     }
 
+    /// Whether the open frame is directed at a recipient, which is a tool.
+    package var isInsideToolCall: Bool {
+        guard case .body(let header, _) = state else { return false }
+        return header.channel != .analysis && header.recipient != nil
+    }
+
     /// The commit token that separates an assistant function call from its
     /// tool result in a rendered Harmony conversation.
     package static func callTokenID(tokenizer: any Tokenizer) -> Int? {

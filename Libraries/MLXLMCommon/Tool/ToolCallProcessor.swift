@@ -127,6 +127,16 @@ public final class ToolCallProcessor {
 
     // MARK: - Computed Properties
 
+    /// Whether the processor is collecting a tool call. Text that only may start one, such as a
+    /// part of the start tag, does not count.
+    package var isInsideToolCall: Bool {
+        if recoveryScanner?.isInsideToolCall == true { return true }
+        return switch state {
+        case .normal, .potentialToolCall: false
+        case .collectingToolCall, .collectingJSONToolCall, .quarantiningOversizedToolCall: true
+        }
+    }
+
     var canEndForSteering: Bool {
         state == .normal && toolCallBuffer.isEmpty && orderedOutputQueue.isEmpty
             && toolCalls.isEmpty && rejectedToolCallCount == 0

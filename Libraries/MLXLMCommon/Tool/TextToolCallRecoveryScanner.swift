@@ -248,6 +248,18 @@ struct TextToolCallRecoveryScanner: Sendable {
         self.potentialPrefixEndCharacters = Set(prefixes.compactMap(\.last))
     }
 
+    /// Whether the scanner is inside a tool call: a frame of the selected format, or a call of
+    /// another dialect that it holds until the call is complete.
+    var isInsideToolCall: Bool {
+        if pendingCandidate != nil { return true }
+        switch context {
+        case .nativeFrame, .nativeUntilEOS: return true
+        case .response, .reasoning, .codeFence, .codeSpan, .jsonValue, .orphanedFrameClose,
+            .opaqueUntilEOS:
+            return false
+        }
+    }
+
     var canEndForSteering: Bool {
         buffer.isEmpty && (context == .response || context == .orphanedFrameClose)
     }
