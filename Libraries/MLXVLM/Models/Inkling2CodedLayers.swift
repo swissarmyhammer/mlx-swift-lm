@@ -21,11 +21,11 @@ enum Inkling2CodedPath {
     /// with more the matrices leave its cache before they are multiplied.
     static let unpackedExperts = 8
 
-    /// `count` slots of a call of `rows` rows, filled up to a whole multiple of an eighth of the
-    /// rows. The batches then take buffers of a few sizes, which MLX uses again: it keeps a freed
-    /// buffer for a request of its size, and would otherwise keep gigabytes that nothing asks for.
+    /// `count` slots of a call of `rows` rows, filled up to a whole multiple of a 32nd of the rows.
+    /// Batches of nearly the same size then take buffers of the same size, which MLX uses again:
+    /// it keeps a freed buffer only for a request of its size.
     static func filled(_ count: Int, rows: Int) -> Int {
-        let unit = max(rows / 8, 1)
+        let unit = max(rows / 32, 1)
         return (count + unit - 1) / unit * unit
     }
 

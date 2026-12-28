@@ -53,28 +53,23 @@ final class Inkling2TrellisExperts: Module, Inkling2ExpertBank {
                 input(x), experts: gateUp, indices: indices, softcaps: softcaps.value))
     }
 
-    /// The outputs of many rows, sorted by expert: a few experts at a time are decoded, multiply
-    /// all of their rows, and are freed before the next.
+    /// The outputs of many rows, batch by batch, and the place of the output of each slot: a few
+    /// experts at a time are decoded, multiply all of their rows, and are freed before the next.
     private func unpackedOutputs(_ x: MLXArray, _ indices: MLXArray) -> (
         MLXArray, order: MLXArray?
     ) {
         let (width, hidden) = (x.dim(-1), gateUp.scales.dim(1) / gateUpRowsPerChannel)
+        let (count, k) = (x.dim(0), indices.dim(-1))
         let rotated = input(x)
-        let order = argSort(indices.reshaped(-1))
-        let routed = indices.reshaped(-1)[order]
-        let rowOfSlot = order.floorDivide(indices.dim(-1))
-        eval(rotated, routed, rowOfSlot)
-        let rowOfSlots = rowOfSlot.asArray(Int32.self)
-        let outputs = Self.batches(of: routed.asArray(UInt32.self)).map { batch in
-            let missing =
-                Inkling2CodedPath.filled(batch.slots.count, rows: x.dim(0)) - batch.slots.count
-            /// `values` of the slots of the batch, and the last one again up to a common size.
-            func filled<T: HasDType>(_ values: [T]) -> MLXArray {
-                MLXArray(values + Array(repeating: values[values.count - 1], count: missing))
-            }
-            let experts = MLXArray(batch.experts)
-            let places = filled(batch.places)
-            let rows = rotated[filled(Array(rowOfSlots[batch.slots]))].expandedDimensions(axis: 1)
+        eval(rotated, indices)
+        let batches = Self.batches(of: indices.asArray(UInt32.self))
+        let outputs = batches.map { batch in
+            let size = Inkling2CodedPath.filled(batch.slots.count, rows: count)
+            let experts = MLXArray(
+                Self.filled(batch.experts, to: Inkling2CodedPath.unpackedExperts))
+            let places = MLXArray(Self.filled(batch.places, to: size))
+            let rows = rotated[MLXArray(Self.filled(batch.slots.map { $0 / Int32(k) }, to: size))]
+                .expandedDimensions(axis: 1)
             func product(_ x: MLXArray, _ matrices: Inkling2TrellisMatrices, columns: Int)
                 -> MLXArray
             {
@@ -90,7 +85,11 @@ final class Inkling2TrellisExperts: Module, Inkling2ExpertBank {
             eval(output)
             return output[..<batch.slots.count]
         }
-        return (concatenated(outputs), argSort(order))
+        var order = [UInt32](repeating: 0, count: indices.size)
+        for (place, slot) in batches.lazy.flatMap(\.slots).enumerated() {
+            order[Int(slot)] = UInt32(place)
+        }
+        return (concatenated(outputs), MLXArray(order))
     }
 
     /// The bytes of the matrices that are decoded at a time: more than the projections of the
@@ -100,32 +99,54 @@ final class Inkling2TrellisExperts: Module, Inkling2ExpertBank {
         return Inkling2CodedPath.unpackedExperts * weights * DType.float16.size
     }
 
-    /// The slots of ``Inkling2CodedPath/unpackedExperts`` experts.
+    /// The slots of up to ``Inkling2CodedPath/unpackedExperts`` experts.
     struct Batch: Equatable {
-        /// The slots, a range of the sorted ones.
-        var slots: Range<Int>
-        /// The experts, ascending, and for each slot the place of its expert among them.
-        var experts: [UInt32]
-        var places: [UInt32]
+        /// The experts, ascending.
+        var experts: [UInt32] = []
+        /// The slots of the experts, one expert after the other.
+        var slots: [Int32] = []
+        /// The place of the expert of each slot among ``experts``.
+        var places: [UInt32] = []
     }
 
-    /// The slots of ascending experts, a few experts a batch.
+    /// The slots of a call in batches of nearly the same size, from the expert of each slot.
+    ///
+    /// The busiest expert goes first, each into the smallest batch that has room for one more.
+    /// The products of the batches then take buffers of one size, which each batch and each layer
+    /// leaves to the next. In the order of the experts, the batches would have many sizes, and the
+    /// pool of freed buffers no room for all of them.
     static func batches(of routed: [UInt32]) -> [Batch] {
-        var batches: [Batch] = []
+        var slots = [[Int32]](repeating: [], count: Int(routed.max() ?? 0) + 1)
         for (slot, expert) in routed.enumerated() {
-            if batches.last?.experts.last != expert {
-                if batches.last.map({ $0.experts.count < Inkling2CodedPath.unpackedExperts })
-                    != true
-                {
-                    batches.append(Batch(slots: slot ..< slot, experts: [], places: []))
-                }
-                batches[batches.count - 1].experts.append(expert)
-            }
-            let last = batches.count - 1
-            batches[last].places.append(UInt32(batches[last].experts.count - 1))
-            batches[last].slots = batches[last].slots.lowerBound ..< slot + 1
+            slots[Int(expert)].append(Int32(slot))
         }
-        return batches
+        let busiest = slots.indices.filter { !slots[$0].isEmpty }
+            .sorted { (slots[$1].count, $0) < (slots[$0].count, $1) }
+        let limit = Inkling2CodedPath.unpackedExperts
+        var groups = [(experts: [Int], slots: Int)](
+            repeating: ([], 0), count: (busiest.count + limit - 1) / limit)
+        for expert in busiest {
+            let open = groups.indices.filter { groups[$0].experts.count < limit }
+            guard let smallest = open.min(by: { groups[$0].slots < groups[$1].slots }) else {
+                preconditionFailure("The batches have room for every expert")
+            }
+            groups[smallest].experts.append(expert)
+            groups[smallest].slots += slots[expert].count
+        }
+        return groups.map { group in
+            var batch = Batch()
+            for (place, expert) in group.experts.sorted().enumerated() {
+                batch.experts.append(UInt32(expert))
+                batch.slots += slots[expert]
+                batch.places += Array(repeating: UInt32(place), count: slots[expert].count)
+            }
+            return batch
+        }
+    }
+
+    /// `values`, and the last one again up to `count` of them.
+    private static func filled<T>(_ values: [T], to count: Int) -> [T] {
+        values + Array(repeating: values[values.count - 1], count: count - values.count)
     }
 
     func decode(

@@ -213,26 +213,47 @@ struct Inkling2CodedModelTests {
         #expect(codedError(actual.reshaped(tokens, width), expected) < 0.005)
     }
 
-    @Test("Batches fill up to a few sizes")
+    @Test("Batches fill up to whole multiples of a 32nd of the rows")
     func filled() {
         let sizes = (1 ... 800).map { Inkling2CodedPath.filled($0, rows: 100) }
-        #expect(zip(1 ... 800, sizes).allSatisfy { $0 <= $1 && $1 < $0 + 12 && $1 % 12 == 0 })
+        #expect(zip(1 ... 800, sizes).allSatisfy { $0 <= $1 && $1 < $0 + 3 && $1 % 3 == 0 })
         #expect(Inkling2CodedPath.filled(3, rows: 4) == 3)
     }
 
-    @Test("Slots of ascending experts split into batches of a few experts")
-    func batches() {
-        let limit = Inkling2CodedPath.unpackedExperts
-        let routed = (0 ..< UInt32(limit + 1)).flatMap { [2 * $0, 2 * $0] }
-        let batches = Inkling2TrellisExperts.batches(of: routed)
-        #expect(batches.map(\.slots) == [0 ..< 2 * limit, 2 * limit ..< 2 * limit + 2])
-        #expect(batches[0].experts == (0 ..< UInt32(limit)).map { 2 * $0 })
-        #expect(batches[0].places == (0 ..< UInt32(limit)).flatMap { [$0, $0] })
+    @Test("A batch holds the slots of its experts in ascending order of the experts")
+    func batch() {
         #expect(
-            batches[1]
-                == .init(
-                    slots: 2 * limit ..< 2 * limit + 2, experts: [UInt32(2 * limit)],
-                    places: [0, 0]))
+            Inkling2TrellisExperts.batches(of: [7, 2, 7, 5])
+                == [.init(experts: [2, 5, 7], slots: [1, 3, 0, 2], places: [0, 1, 2, 2])])
+    }
+
+    @Test("Uneven experts fill batches of nearly the same size, each slot in one of them")
+    func evenBatches() {
+        let limit = Inkling2CodedPath.unpackedExperts
+        // Expert `e` has `e + 1` slots, so batches in the order of the experts would be uneven.
+        let routed = (0 ..< UInt32(4 * limit)).flatMap { Array(repeating: $0, count: Int($0) + 1) }
+        let batches = Inkling2TrellisExperts.batches(of: routed)
+        #expect(batches.count == 4)
+        #expect(batches.allSatisfy { $0.experts.count == limit })
+        let sizes = batches.map(\.slots.count)
+        #expect(sizes.max()! - sizes.min()! <= 1)
+        #expect(batches.flatMap(\.slots).sorted() == routed.indices.map(Int32.init))
+        for batch in batches {
+            #expect(
+                zip(batch.slots, batch.places).allSatisfy {
+                    routed[Int($0)] == batch.experts[Int($1)]
+                })
+            #expect(batch.places == batch.places.sorted())
+        }
+    }
+
+    @Test("One expert more than a batch holds opens a second batch, and the two share the experts")
+    func batchLimit() {
+        let limit = Inkling2CodedPath.unpackedExperts
+        let experts = Inkling2TrellisExperts.batches(of: Array(0 ... UInt32(limit)))
+            .map(\.experts.count)
+        #expect(experts.sorted() == [limit / 2, limit / 2 + 1])
+        #expect(Inkling2TrellisExperts.batches(of: []).isEmpty)
     }
 
     @Test("A checkpoint without a tensor of the layout does not load")
