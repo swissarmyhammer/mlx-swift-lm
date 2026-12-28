@@ -56,10 +56,10 @@ func testLargestValuesOfALongRowAreThoseOfAPartition(length: Int) {
 
 /// A distribution that holds its candidates alone gives the lookups and the residual of the
 /// distribution over the whole vocabulary.
-@Test
-func testCandidateDistributionsEqualTheirVocabularyDistributions() {
+@Test(arguments: [8, 0])
+func testCandidateDistributionsEqualTheirVocabularyDistributions(topK: Int) {
     let logits = MLXRandom.normal([2, 3, 64], key: MLXRandom.key(5)) * 2
-    let sampler = TopPSampler(temperature: 0.8, topP: 0.9, topK: 8, minP: 0.01, seed: 1)
+    let sampler = TopPSampler(temperature: 0.8, topP: 0.9, topK: topK, minP: 0.01, seed: 1)
     let p = sampler.distribution(of: logits[0])
     let q = sampler.distribution(of: logits[1])
     let wholeP = TokenDistribution(logProbabilities: p.logProbabilities)
@@ -73,4 +73,25 @@ func testCandidateDistributionsEqualTheirVocabularyDistributions() {
     let wholeResidual = exp(wholeP.residual(subtracting: wholeQ).logProbabilities)
     #expect(allClose(residual, wholeResidual, atol: 1e-6).item(Bool.self))
     #expect(allClose(residual.sum(axis: -1), MLXArray(Float(1))).item(Bool.self))
+}
+
+/// Top-p alone leaves every token a candidate, and the residual of a round then looks up as many
+/// tokens as the vocabulary holds. Compared pair by pair, the vocabulary of a real model would
+/// need a buffer of 163 GB.
+@Test
+func testRejectionSamplingWithTopPAloneTakesTheVocabularyOfARealModel() throws {
+    let drafts = 4
+    let vocabulary = 202_048
+    let logits = MLXRandom.normal([2, drafts + 1, vocabulary], key: MLXRandom.key(7)) * 4
+    let sampler = TopPSampler(temperature: 0.7, topP: 0.95, seed: 1)
+
+    let round = try MLXFailureScope.run {
+        let draft = sampler.distribution(of: logits[1, ..<drafts])
+        return BatchedMTPVerification.rejectionSampled(
+            target: sampler.distribution(of: logits[0]), draft: draft, draftTokens: draft.draw(),
+            randomState: MLXRandom.RandomState(seed: 3))
+    }
+
+    #expect(round.tokens.count == round.accepted + 1)
+    #expect(round.tokens.allSatisfy { (0 ..< vocabulary).contains($0) })
 }

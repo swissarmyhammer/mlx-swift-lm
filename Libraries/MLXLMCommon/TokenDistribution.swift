@@ -40,10 +40,16 @@ public struct TokenDistribution {
 
     /// The log-probability of each of `queried`, `-inf` for a token that is no candidate.
     ///
+    /// A few tokens are compared with a few candidates. Many of both, as top-p without top-k
+    /// leaves, would make more pairs than the vocabulary has tokens, and are looked up in the row
+    /// of the vocabulary.
+    ///
     /// - Parameter queried: Tokens of each row, shape `[..., n]`.
     /// - Returns: The log-probabilities, of the shape of `queried`.
     func logProbabilities(of queried: MLXArray) -> MLXArray {
-        guard let tokens else { return takeAlong(values, queried, axis: -1) }
+        guard let tokens, queried.dim(-1) * tokens.dim(-1) <= vocabularySize else {
+            return takeAlong(logProbabilities, queried, axis: -1)
+        }
         let isQueried =
             queried.expandedDimensions(axis: -1) .== tokens.expandedDimensions(axis: -2)
         return MLX.where(isQueried, values.expandedDimensions(axis: -2), -Float.infinity)
