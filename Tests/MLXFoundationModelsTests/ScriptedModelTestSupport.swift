@@ -105,6 +105,35 @@ final class ForwardStepCounter: Sendable {
     }
 }
 
+/// A wait for a generation that runs beside the test.
+enum GenerationProgress {
+
+    /// Upper bound on the wait. A scripted model loads instantly, thus only a broken load path
+    /// reaches this bound, and the test then fails instead of polling forever.
+    static let timeout = Duration.seconds(10)
+
+    /// Pause between two reads of the progress.
+    private static let pollInterval = Duration.milliseconds(5)
+
+    /// Waits until the generation came as far as the test needs.
+    ///
+    /// - Parameters:
+    ///   - timeout: the longest wait.
+    ///   - isReached: whether the generation is there.
+    /// - Returns: true when it is, false when `timeout` won.
+    /// - Throws: `CancellationError` when the test task is cancelled.
+    static func wait(atMost timeout: Duration = timeout, until isReached: () -> Bool) async throws
+        -> Bool
+    {
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while !isReached() {
+            guard ContinuousClock.now < deadline else { return false }
+            try await Task.sleep(for: pollInterval)
+        }
+        return true
+    }
+}
+
 /// A thread-safe record of the prompt of each round a scripted model ran.
 ///
 /// The model writes it on the generation thread, and a test reads it from its own task, thus a

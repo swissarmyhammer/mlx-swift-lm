@@ -63,12 +63,6 @@ struct MTPExecutorTests {
     /// How long the cancellation test watches for decodes after the turn returned.
     private static let quiescenceWindow = Duration.milliseconds(300)
 
-    /// Upper bound on the wait for the cancelled turn to start generating.
-    private static let generationStartTimeout = Duration.seconds(30)
-
-    /// Pause between two reads of the decode count while polling.
-    private static let pollInterval = Duration.milliseconds(5)
-
     /// The reasoning resolver of the reasoning tests: its end delimiter is the token at
     /// ``reasoningEndIndex`` of the greedy decode of `prompt`, as `tokenizer` spells it.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
@@ -449,7 +443,9 @@ struct MTPExecutorTests {
                 options: GenerationOptions(
                     samplingMode: .greedy, maximumResponseTokens: Self.cancelledTurnTokenBudget))
         }
-        let started = await Self.waitForDecodes(Self.decodesBeforeCancel, of: counter)
+        let started = try await GenerationProgress.wait(atMost: .seconds(30)) {
+            counter.decodeCount >= Self.decodesBeforeCancel
+        }
         turn.cancel()
         let result = await turn.result
         let decodesAtReturn = counter.decodeCount
@@ -461,19 +457,6 @@ struct MTPExecutorTests {
         #expect(decodesAtReturn < Self.cancelledTurnTokenBudget)
         #expect(counter.decodeCount == decodesAtReturn)
         await model.evict()
-    }
-
-    /// Waits until `counter` counted `decodes` decodes.
-    ///
-    /// - Returns: true when the count was reached, false when ``generationStartTimeout`` won.
-    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    private static func waitForDecodes(_ decodes: Int, of counter: DecodeCounter) async -> Bool {
-        let deadline = ContinuousClock.now.advanced(by: generationStartTimeout)
-        while counter.decodeCount < decodes {
-            guard ContinuousClock.now < deadline else { return false }
-            try? await Task.sleep(for: pollInterval)
-        }
-        return true
     }
 }
 

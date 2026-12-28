@@ -55,16 +55,6 @@ struct CancelledGenerationDrainTests {
     /// ``forwardPassDuration``.
     private static let quiescenceWindow = Duration.milliseconds(500)
 
-    /// Upper bound on the wait for the generation to start.
-    ///
-    /// The scripted model loads instantly, thus only a broken load path
-    /// reaches this bound. The bound exists so this test FAILS instead
-    /// of polling forever.
-    private static let generationStartTimeout = Duration.seconds(10)
-
-    /// Pause between two reads of the forward-pass count while polling.
-    private static let pollInterval = Duration.milliseconds(10)
-
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     @Test("A cancelled session respond returns only after the GPU drain completes")
     func cancelledSessionRespondDrainsBeforeReturn() async throws {
@@ -167,14 +157,16 @@ struct CancelledGenerationDrainTests {
         _ turn: Task<Void, any Error>, forwardSteps: ForwardStepCounter,
         mayEndNormally: Bool
     ) async throws {
-        let started = try await waitForForwardSteps(stepsBeforeCancel, of: forwardSteps)
+        let started = try await GenerationProgress.wait {
+            forwardSteps.begun >= stepsBeforeCancel
+        }
         guard started else {
             turn.cancel()
             _ = await turn.result
             Issue.record(
                 """
                 The generation ran no forward pass within \
-                \(generationStartTimeout), so there was no mid-decode \
+                \(GenerationProgress.timeout), so there was no mid-decode \
                 generation to cancel.
                 """)
             return
@@ -211,27 +203,6 @@ struct CancelledGenerationDrainTests {
             forward pass(es) after the throw returned to the caller. A \
             process exit in that window aborts on signal 6 or 11.
             """)
-    }
-
-    /// Waits until the model started `steps` forward passes.
-    ///
-    /// - Parameters:
-    ///   - steps: the count to wait for.
-    ///   - counter: the counter the model writes.
-    /// - Returns: true when the count was reached, false when
-    ///   ``generationStartTimeout`` won.
-    /// - Throws: `CancellationError` when the test task is cancelled.
-    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    private static func waitForForwardSteps(
-        _ steps: Int, of counter: ForwardStepCounter
-    ) async throws -> Bool {
-        let deadline = ContinuousClock.now.advanced(by: generationStartTimeout)
-        while ContinuousClock.now < deadline {
-            try Task.checkCancellation()
-            if counter.begun >= steps { return true }
-            try await Task.sleep(for: pollInterval)
-        }
-        return counter.begun >= steps
     }
 }
 
