@@ -1466,7 +1466,10 @@ extension MLXLanguageModel.Executor {
     ) throws -> (
         render: ThinkingRender, config: ReasoningConfig, reasoning: ReasoningBeforeAnswer?
     )? {
-        guard let config = resolved.reasoningConfig, rendersSchemaPrompt(config) else {
+        guard
+            let config = resolved.reasoningConfig ?? resolved.toolCallFormat?.framedReasoning,
+            rendersSchemaPrompt(config)
+        else {
             return nil
         }
         let reasoning =
@@ -1538,8 +1541,8 @@ extension MLXLanguageModel.Executor {
     /// starts. A model whose reasoning protocol declares an ``ReasoningConfig/answerOpening``
     /// (Inkling 2) renders no generation prompt: the model writes the header of its answer after
     /// the prompt. The pass renders `messages` with thinking off, as no thinking frame comes
-    /// before that header then, and appends the header. Muse Glimmer writes the end of the header
-    /// itself, and its template has no thinking control, thus the
+    /// before that header then, and appends the header. Muse Glimmer and GPT-OSS write the end of
+    /// the header themselves, and their templates have no switch that turns thinking off, thus the
     /// pass appends that end to the prompt of the template. The template of a model that always
     /// thinks (DeepSeek-R1) opens a think block, and the pass appends the text that closes it. A
     /// model whose template toggles thinking with a flag (Qwen) opens a think block after its

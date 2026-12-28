@@ -22,7 +22,8 @@ struct FramedAnswerSchemaPromptTests {
 
     /// How a model whose response is a series of frames starts its answer.
     struct Framing {
-        /// The reasoning protocol that the model declares.
+        /// The reasoning protocol that the model declares, or nil for GPT-OSS: the decoder of its
+        /// response format reads its reasoning.
         let reasoningConfig: ReasoningConfig?
 
         /// What the chat template writes after the last message.
@@ -73,15 +74,12 @@ struct FramedAnswerSchemaPromptTests {
         let framing = try #require(Self.framing(of: format))
 
         let pass = try await Self.schemaPass(
-            generationPrompt: framing.generationPrompt, reasoningConfig: framing.reasoningConfig)
+            generationPrompt: framing.generationPrompt, format: format,
+            reasoningConfig: framing.reasoningConfig)
 
-        withKnownIssue("GPT-OSS declares no answer header (^3jkz0sb)") {
-            #expect(
-                pass.prompt.hasSuffix(framing.generationPrompt + framing.answerHeader),
-                "Prompt: <<<\(pass.prompt)>>>")
-        } when: {
-            format == .gptOSS
-        }
+        #expect(
+            pass.prompt.hasSuffix(framing.generationPrompt + framing.answerHeader),
+            "Prompt: <<<\(pass.prompt)>>>")
         #expect(pass.response == Self.answerScript)
     }
 
@@ -122,20 +120,21 @@ struct FramedAnswerSchemaPromptTests {
     ///
     /// - Parameters:
     ///   - generationPrompt: what the chat template writes after the last message.
+    ///   - format: the response format of the model.
     ///   - reasoningConfig: the reasoning protocol that the model declares.
     /// - Returns: The text of the prompt the pass fed, as the ledger of the prompt cache holds
     ///   it, and the answer it streamed.
     /// - Throws: The error of the executor, or an issue when the store holds no entry.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     private static func schemaPass(
-        generationPrompt: String, reasoningConfig: ReasoningConfig?
+        generationPrompt: String, format: ToolCallFormat? = nil, reasoningConfig: ReasoningConfig?
     ) async throws -> (prompt: String, response: String) {
         let weights = try makeScriptedWeightsDirectory()
         defer { try? FileManager.default.removeItem(at: weights) }
         let model = ScriptedSessionModel.make(
             weights: weights, scripts: [answerScript],
             processor: GenerationPromptBytesInputProcessor(generationPrompt: generationPrompt),
-            reasoningConfig: reasoningConfig)
+            toolCallFormat: format, reasoningConfig: reasoningConfig)
         let store = PromptCacheTestStore.withoutWrites(folderNamed: "FramedAnswerSchemaPromptTests")
         let request = makeExecutorRequest(
             transcript: ScriptedSessionModel.transcript(firstEntryID: sessionID),

@@ -14,7 +14,8 @@
 /// heuristics that belong in higher layers.
 package struct HarmonyFrameParser: Sendable {
 
-    private enum Tag {
+    /// The control tokens as text.
+    enum Tag {
         static let start = "<|start|>"
         static let channel = "<|channel|>"
         static let message = "<|message|>"

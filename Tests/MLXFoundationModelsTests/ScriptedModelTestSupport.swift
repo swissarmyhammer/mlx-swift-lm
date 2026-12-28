@@ -445,20 +445,23 @@ struct GenerationPromptBytesInputProcessor: UserInputProcessor {
 /// `weights`, `headDimension` and `promptRecorder` pass through to
 /// ``ScriptedLanguageModel/init(rounds:forwardSteps:forwardDelay:cacheLayerCount:recurrentLayerCount:weights:promptRecorder:headDimension:)``.
 /// `processor` renders the prompt of each pass. The default renders the same
-/// tokens for every prompt. `reasoningConfig` goes into the configuration of
-/// the context. The default of `nil` gives a model that does not reason.
+/// tokens for every prompt. `toolCallFormat` and `reasoningConfig` go into the
+/// configuration of the context. A `reasoningConfig` of `nil` gives a model
+/// that does not reason.
 @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
 func makeScriptedContainer(
     modelID: String, rounds: [String], forwardSteps: ForwardStepCounter? = nil,
     forwardDelay: TimeInterval = 0, cacheLayerCount: Int = 0, recurrentLayerCount: Int = 0,
     weights: MLXArray? = nil,
     processor: any UserInputProcessor = FixedPromptInputProcessor(),
+    toolCallFormat: ToolCallFormat? = nil,
     reasoningConfig: ReasoningConfig? = nil,
     headDimension: Int = ScriptedCacheShape.headDimension,
     promptRecorder: ScriptedPromptRecorder? = nil
 ) -> ModelContainer {
     let context = ModelContext(
-        configuration: ModelConfiguration(id: modelID, reasoningConfig: reasoningConfig),
+        configuration: ModelConfiguration(
+            id: modelID, toolCallFormat: toolCallFormat, reasoningConfig: reasoningConfig),
         model: ScriptedLanguageModel(
             rounds: rounds.map { ScriptedByteTokenizer.tokenIDs(for: $0) },
             forwardSteps: forwardSteps,
@@ -537,6 +540,7 @@ enum ScriptedSessionModel {
     ///   - scripts: the text that each pass generates, in the order of the
     ///     passes.
     ///   - processor: renders the prompt of each pass.
+    ///   - toolCallFormat: the response format of the model.
     ///   - reasoningConfig: the reasoning protocol of the model. When it is
     ///     set, the model declares `.reasoning`. The default of `nil` gives a
     ///     model that does not reason.
@@ -549,13 +553,15 @@ enum ScriptedSessionModel {
     static func make(
         weights: URL, scripts: [String],
         processor: any UserInputProcessor = PromptBytesInputProcessor(),
-        reasoningConfig: ReasoningConfig? = nil, recurrentLayerCount: Int = 0,
+        toolCallFormat: ToolCallFormat? = nil, reasoningConfig: ReasoningConfig? = nil,
+        recurrentLayerCount: Int = 0,
         promptRecorder: ScriptedPromptRecorder? = nil
     ) -> MLXLanguageModel {
         make(
             modelID: "probe/scripted-session-\(UUID().uuidString)", weights: weights,
             scripts: scripts, cacheLayerCount: cacheLayerCount, processor: processor,
-            reasoningConfig: reasoningConfig, recurrentLayerCount: recurrentLayerCount,
+            toolCallFormat: toolCallFormat, reasoningConfig: reasoningConfig,
+            recurrentLayerCount: recurrentLayerCount,
             promptRecorder: promptRecorder)
     }
 
@@ -567,6 +573,7 @@ enum ScriptedSessionModel {
     ///   - scripts: the text that each pass generates, in the order of the passes.
     ///   - cacheLayerCount: the KV cache layers of the model.
     ///   - processor: renders the prompt of each pass.
+    ///   - toolCallFormat: the response format of the model.
     ///   - reasoningConfig: the reasoning protocol of the model. When it is set, the model
     ///     declares `.reasoning`.
     ///   - recurrentLayerCount: the recurrent layers of the model beside its KV cache layers.
@@ -576,15 +583,17 @@ enum ScriptedSessionModel {
     /// - Returns: the model.
     static func make(
         modelID: String, weights: URL, scripts: [String], cacheLayerCount: Int,
-        processor: any UserInputProcessor, reasoningConfig: ReasoningConfig? = nil,
-        recurrentLayerCount: Int = 0, kvCache: KVCacheConfiguration? = nil,
+        processor: any UserInputProcessor, toolCallFormat: ToolCallFormat? = nil,
+        reasoningConfig: ReasoningConfig? = nil, recurrentLayerCount: Int = 0,
+        kvCache: KVCacheConfiguration? = nil,
         headDimension: Int = ScriptedCacheShape.headDimension,
         promptRecorder: ScriptedPromptRecorder? = nil
     ) -> MLXLanguageModel {
         let capabilities: [LanguageModelCapabilities.Capability] =
             reasoningConfig == nil ? [] : [.reasoning]
         return MLXLanguageModel(
-            configuration: ModelConfiguration(id: modelID, reasoningConfig: reasoningConfig),
+            configuration: ModelConfiguration(
+                id: modelID, toolCallFormat: toolCallFormat, reasoningConfig: reasoningConfig),
             capabilities: capabilities,
             kvCache: kvCache,
             weightsLocation: { _ in weights },
@@ -592,7 +601,8 @@ enum ScriptedSessionModel {
                 makeScriptedContainer(
                     modelID: modelID, rounds: scripts, cacheLayerCount: cacheLayerCount,
                     recurrentLayerCount: recurrentLayerCount, processor: processor,
-                    reasoningConfig: reasoningConfig, headDimension: headDimension,
+                    toolCallFormat: toolCallFormat, reasoningConfig: reasoningConfig,
+                    headDimension: headDimension,
                     promptRecorder: promptRecorder)
             })
     }

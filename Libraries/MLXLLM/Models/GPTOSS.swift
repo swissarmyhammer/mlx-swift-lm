@@ -585,6 +585,7 @@ extension GPTOSSModel {
     public var toolCallFormat: ToolCallFormat? { .gptOSS }
 
     /// Harmony reasoning is channel-framed, not delimiter-scanned. Leave nil
-    /// so the `<think>` emitter is not applied to GPT-OSS.
+    /// so the `<think>` emitter is not applied to GPT-OSS. A schema pass takes
+    /// ``HarmonyReasoningProtocol/frames`` from the response format.
     public var reasoningConfig: ReasoningConfig? { nil }
 }
