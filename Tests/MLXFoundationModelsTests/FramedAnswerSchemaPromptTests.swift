@@ -91,20 +91,29 @@ struct FramedAnswerSchemaPromptTests {
         "<｜Assistant｜><think>\n", "<|im_start|>assistant\n<think>",
     ]
 
-    @Test("the prompt of the pass ends outside the thinking", arguments: openThinkBlocks)
+    @Test("the prompt of the pass closes the think block", arguments: openThinkBlocks)
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    func thePromptEndsOutsideTheThinking(generationPrompt: String) async throws {
-        let config = ReasoningConfig.alwaysOnThinking
+    func thePromptClosesTheThinkBlock(generationPrompt: String) async throws {
+        let pass = try await Self.schemaPass(
+            generationPrompt: generationPrompt, reasoningConfig: .alwaysOnThinking)
+
+        #expect(
+            pass.prompt.hasSuffix(generationPrompt + "\n</think>\n\n"),
+            "Prompt: <<<\(pass.prompt)>>>")
+        #expect(pass.response == Self.answerScript)
+    }
+
+    /// LFM2.5-8B-A1B, LFM2.5-1.2B-Thinking and Flint always think too, but open the block
+    /// themselves.
+    @Test("a prompt that opens no think block stays as the template wrote it")
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    func aPromptOutsideTheThinkingStays() async throws {
+        let generationPrompt = "<|im_start|>assistant\n"
 
         let pass = try await Self.schemaPass(
-            generationPrompt: generationPrompt, reasoningConfig: config)
+            generationPrompt: generationPrompt, reasoningConfig: .alwaysOnThinking)
 
-        let endsInside = ReasoningEventEmitter.promptEndsInsideReasoning(
-            promptTokens: Array(pass.prompt.utf8).map(Int.init), config: config,
-            tokenizer: ScriptedByteTokenizer())
-        withKnownIssue("The grammar starts inside the open think block (^tee6w0v)") {
-            #expect(!endsInside, "Prompt: <<<\(pass.prompt)>>>")
-        }
+        #expect(pass.prompt.hasSuffix(generationPrompt), "Prompt: <<<\(pass.prompt)>>>")
         #expect(pass.response == Self.answerScript)
     }
 

@@ -129,8 +129,6 @@ public struct LFM25ConventionsResolver: ChatConventionsResolving {
         else {
             return nil
         }
-        return ReasoningConfig(
-            startDelimiter: "<think>", endDelimiter: "</think>",
-            promptStrategy: .alwaysOn)
+        return .alwaysOnThinking
     }
 }

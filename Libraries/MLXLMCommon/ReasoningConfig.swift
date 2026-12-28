@@ -340,6 +340,9 @@ public struct ReasoningConfig: Sendable, Equatable {
     /// header the model was trained to write, and the model then fills every string of the
     /// schema with the JSON punctuation it can still choose, or repeats itself. The default
     /// `nil` leaves the prompt of every other protocol unchanged.
+    ///
+    /// The opening of a model that always thinks closes the block that its template opened
+    /// (``answerOpeningClosesReasoning``). A prompt that ends outside such a block stays as it is.
     public var answerOpening: String?
 
     /// How the model thinks before an answer that a grammar constrains, or `nil` when the grammar
@@ -437,9 +440,16 @@ public struct ReasoningConfig: Sendable, Equatable {
     /// (DeepSeek-R1 and its distills). The protocol does not claim a known-safe
     /// hard-budget transition; applications may opt into one explicitly after
     /// validating it for their exact model and tokenizer.
-    public static let alwaysOnThinking = ReasoningConfig(
-        startDelimiter: "<think>", endDelimiter: "</think>",
-        promptStrategy: .alwaysOn)
+    ///
+    /// The templates of DeepSeek-R1 and LFM2.5-2.6B open the block, thus an answer that a grammar
+    /// constrains closes it first.
+    public static let alwaysOnThinking: ReasoningConfig = {
+        var config = ReasoningConfig(
+            startDelimiter: "<think>", endDelimiter: "</think>",
+            promptStrategy: .alwaysOn)
+        config.answerOpening = "\n</think>\n\n"
+        return config
+    }()
 
     /// Gemma 4's protocol: labeled channels (see ``ReasoningChannel/gemma4``), toggled
     /// via `enable_thinking`, whose template default is thinking off.
@@ -466,6 +476,12 @@ public struct ReasoningConfig: Sendable, Equatable {
 
 extension ReasoningConfig {
 
+    /// Whether ``answerOpening`` closes the reasoning block that the template opened. Such a
+    /// model starts its answer outside its thinking although its template cannot turn it off.
+    public var answerOpeningClosesReasoning: Bool {
+        answerOpening?.contains(endDelimiter) == true
+    }
+
     /// The tokens of a rendered prompt that ends with ``answerOpening``, one time, whether the
     /// template already wrote it or not.
     ///
@@ -473,9 +489,14 @@ extension ReasoningConfig {
     ///   - promptTokens: the tokens of a render with thinking off.
     ///   - tokenizer: the tokenizer of the model.
     /// - Returns: the tokens of the prompt that ends where the answer starts: `promptTokens`
-    ///   unchanged when the protocol declares no ``answerOpening``.
+    ///   unchanged when the protocol declares no ``answerOpening``, or when the opening closes a
+    ///   reasoning block that the prompt does not end in.
     public func openingAnswer(after promptTokens: [Int], tokenizer: any Tokenizer) -> [Int] {
-        endingBeforeAnswer(promptTokens, tokenizer: tokenizer) + openingTokens(tokenizer)
+        let prompt = endingBeforeAnswer(promptTokens, tokenizer: tokenizer)
+        if answerOpeningClosesReasoning, openBlockStart(in: prompt, tokenizer: tokenizer) == nil {
+            return promptTokens
+        }
+        return prompt + openingTokens(tokenizer)
     }
 
     /// The tokens of a rendered prompt without the ``answerOpening`` the template ended it with.

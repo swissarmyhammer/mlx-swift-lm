@@ -1451,9 +1451,9 @@ extension MLXLanguageModel.Executor {
     ///
     /// A protocol that declares a ``ReasoningConfig/reasoningBeforeAnswer`` thinks first, unless
     /// the reasoning level of the request turns thinking off. Every other render turns thinking
-    /// off, unless the template has no thinking control (Muse Glimmer): the model then thinks in a
-    /// frame that it opens itself, and the header of the answer frame takes the place of that
-    /// frame.
+    /// off, unless the template has no thinking control. Such a model thinks in a frame that it
+    /// opens itself (Muse Glimmer), and the header of the answer frame takes the place of that
+    /// frame, or its template opens a think block (DeepSeek-R1), which the opening closes.
     ///
     /// - Parameters:
     ///   - resolved: The resolver-patched configuration of the call
@@ -1471,7 +1471,9 @@ extension MLXLanguageModel.Executor {
         }
         let reasoning =
             thinkingEnabled(for: reasoningLevel) == false ? nil : config.reasoningBeforeAnswer
-        let keepsDefault = reasoning != nil || config.promptStrategy == .none
+        let keepsDefault =
+            reasoning != nil || config.promptStrategy == .none
+            || config.answerOpeningClosesReasoning
         let render = try thinkingRender(
             config: config, thinkingEnabled: keepsDefault ? nil : false,
             cannotDisableMessage: answerOpeningNeedsThinkingOffMessage)
@@ -1537,9 +1539,11 @@ extension MLXLanguageModel.Executor {
     /// (Inkling 2) renders no generation prompt: the model writes the header of its answer after
     /// the prompt. The pass renders `messages` with thinking off, as no thinking frame comes
     /// before that header then, and appends the header. Muse Glimmer writes the end of the header
-    /// itself, and its template has no thinking control, thus the pass appends that end to the
-    /// prompt of the template. A model whose template toggles thinking
-    /// with a flag (Qwen) opens a think block after its generation prompt when thinking is on.
+    /// itself, and its template has no thinking control, thus the
+    /// pass appends that end to the prompt of the template. The template of a model that always
+    /// thinks (DeepSeek-R1) opens a think block, and the pass appends the text that closes it. A
+    /// model whose template toggles thinking with a flag (Qwen) opens a think block after its
+    /// generation prompt when thinking is on.
     /// The pass renders `messages` with thinking off, as the tool path does when the caller
     /// declares no reasoning, thus the prompt ends after a closed, empty think block. Every other
     /// model keeps `input`.
