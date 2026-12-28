@@ -26,8 +26,8 @@
 //    up to 0.10 for the mean over the set.
 //
 // Each limit is three of the largest deviations of a mean above 1, the ratio of two equally near
-// decodes. The ratios measured on the three checkpoints were 0.98 to 1.01 and 0.91 to 1.00; those
-// of a decode that misses one token of its context were 2.8 to 3.1 and 2.9 to 4.3.
+// decodes. The ratios measured on the 4-bit, oQ4e and 8-bit checkpoints were 0.98 to 1.01 and 0.91
+// to 1.00; those of a decode that misses one token of its context were 2.8 to 3.1 and 2.9 to 4.3.
 //
 // Each line starts with `QWEN4 ACCURACY:`. Build for Release and run the suite by itself, as
 // `Qwen4EngineComparisonTests` says.
@@ -105,14 +105,8 @@ extension ModelLoadingSuite {
             var scored: ArraySlice<Int> { tokens.suffix(scoredSteps) }
         }
 
-        /// Without this a block that falls back to the operations scores as well as they do.
-        @Test("Every decoder layer of the checkpoint (dense router) runs in the kernels")
-        func everyLayerRunsInTheKernels() async throws {
-            let model = try await Self.model(Qwen4Workload.checkpoint).model.model
-            Self.expectKernels(in: model.layers, mixer: model.hyperConnectionMixer)
-        }
-
-        /// The router of the 8-bit checkpoint is packed, that of oQ4e is dense beside experts and a
+        /// Without this a block that falls back to the operations scores as well as they do. The
+        /// router of the 8-bit checkpoint is packed, that of oQ4e is dense beside experts and a
         /// shared expert of other bits.
         @Test(
             "Every decoder layer of a checkpoint and of its drafter runs in the kernels",
@@ -147,16 +141,15 @@ extension ModelLoadingSuite {
             expectKernel(of: mixer, "final mixer")
         }
 
-        @Test(
-            "The compiled decode is as near the float32 forward pass as the operations, and the verify as near as the decode",
-            arguments: [Qwen4Workload.checkpoint, Qwen4MoEMTPCheckpoint.affine8.configuration])
-        func compiledDecodeIsAccurate(checkpoint: ModelConfiguration) async throws {
-            try await Self.expectAccurateDecode(of: checkpoint)
-        }
-
         @Test("The compiled decode and verify of oQ4e are as near the float32 forward pass")
         func oQ4eDecodeIsAccurate() async throws {
             try await Self.expectAccurateDecode(of: Qwen4MoEMTPCheckpoint.oQ4e.configuration)
+        }
+
+        /// The router is packed here, and dense in oQ4e.
+        @Test("The compiled decode and verify of 8 bits are as near the float32 forward pass")
+        func affine8DecodeIsAccurate() async throws {
+            try await Self.expectAccurateDecode(of: Qwen4MoEMTPCheckpoint.affine8.configuration)
         }
 
         private static func expectAccurateDecode(of checkpoint: ModelConfiguration) async throws {

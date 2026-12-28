@@ -2,7 +2,8 @@
 //
 // Greedy decode speed of Qwen4-35B-A3B on the prompt tokens and the token count of the
 // `qwen4_dflash2` example of inferrax (github.com/erfanzar/inferrax). The numbers of the two
-// engines on one Mac compare when that example reads the snapshot of ``Qwen4Workload/checkpoint``:
+// engines on one Mac compare when that example reads the snapshot of
+// ``Qwen4Workload/inferraxCheckpoint``:
 //
 //     qwen4_dflash2 --draft-format mxfp4 SNAPSHOT_DIR DFLASH2_DIR code 0,7 5 -1
 //
@@ -32,7 +33,7 @@ extension ModelLoadingSuite {
 
         @Test("Greedy decode speed on the inferrax workloads", arguments: Qwen4Workload.all)
         func greedyDecode(workload: Qwen4Workload) async throws {
-            let context = try await loadLLMContext(Qwen4Workload.checkpoint)
+            let context = try await loadLLMContext(Qwen4Workload.inferraxCheckpoint)
             try await Self.bench.measureGeneration(
                 workload.name, prompt: workload.promptTokens(context.tokenizer)
             ) { input, parameters in
@@ -162,7 +163,7 @@ extension ModelLoadingSuite {
 
         @Test("Build, submit and wait times of a decode step")
         func decodeStepSplit() async throws {
-            let context = try await loadLLMContext(Qwen4Workload.checkpoint)
+            let context = try await Qwen4MoEMTPCheckpoint.oQ4e.load().target
             try Self.bench.measureStepSplit(
                 context.model, prompt: Qwen4Workload.code.promptTokens(context.tokenizer))
         }

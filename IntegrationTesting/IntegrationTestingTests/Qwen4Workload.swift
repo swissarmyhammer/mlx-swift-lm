@@ -13,9 +13,9 @@ struct Qwen4Workload: Sendable, CustomTestStringConvertible {
 
     var testDescription: String { name }
 
-    /// The checkpoint our suites load, and the one to give the inferrax example. Its router is
-    /// dense.
-    static let checkpoint = qwen4MoEFourBit
+    /// The checkpoint to give the inferrax example, which reads none with an MTP head. Our other
+    /// suites load ``qwen4MoEOQ4eMTP``.
+    static let inferraxCheckpoint = qwen4MoEFourBit
 
     static let code = Qwen4Workload(
         name: "code",
