@@ -64,7 +64,8 @@ extension MTPDrafterContinuation {
     /// - Returns: The arrays, as new handles that no drafter cache writes.
     /// - Throws: ``KVCacheError`` when a drafter cache class cannot be saved to a prompt cache.
     public func arrays() throws -> [String: MLXArray] {
-        var arrays = Self.prefixed(try preparePromptCacheSave(cache: state.cache).arrays)
+        var arrays = try preparePromptCacheSave(cache: state.cache).arrays
+            .addingKeyPrefix(SerializedKey.cachePrefix)
         arrays[SerializedKey.boundaryHidden] = targetBoundaryHidden
         arrays[SerializedKey.seedToken] = state.seedToken
         arrays[SerializedKey.seedHidden] = state.seedHidden
@@ -78,14 +79,15 @@ extension MTPDrafterContinuation {
     /// - Returns: The metadata.
     /// - Throws: ``KVCacheError`` when a drafter cache class cannot be saved to a prompt cache.
     public func metadata() throws -> [String: String] {
-        Self.prefixed(try preparePromptCacheSave(cache: state.cache).metadata).merging([
-            SerializedKey.formatVersion: Self.serializationFormatVersion,
-            SerializedKey.drafterID: drafterID.rawValue,
-            SerializedKey.cacheStartPosition: String(state.cacheStartPosition),
-            SerializedKey.nextPosition: String(state.nextPosition),
-            SerializedKey.proposalAppended: String(state.proposalAppended),
-            SerializedKey.targetTokenCount: String(targetProcessedTokenCount),
-        ]) { _, recorded in recorded }
+        try preparePromptCacheSave(cache: state.cache).metadata
+            .addingKeyPrefix(SerializedKey.cachePrefix).merging([
+                SerializedKey.formatVersion: Self.serializationFormatVersion,
+                SerializedKey.drafterID: drafterID.rawValue,
+                SerializedKey.cacheStartPosition: String(state.cacheStartPosition),
+                SerializedKey.nextPosition: String(state.nextPosition),
+                SerializedKey.proposalAppended: String(state.proposalAppended),
+                SerializedKey.targetTokenCount: String(targetProcessedTokenCount),
+            ]) { _, recorded in recorded }
     }
 
     /// Restores a continuation from its ``arrays()`` and ``metadata()``.
@@ -133,7 +135,8 @@ extension MTPDrafterContinuation {
         let seed = try Self.seedProposal(
             in: arrays, batchSize: batchSize, hiddenSize: drafter.hiddenSize)
         let snapshot = try restorePromptCacheSnapshot(
-            arrays: Self.cacheEntries(of: arrays), metadata: Self.cacheEntries(of: metadata),
+            arrays: arrays.entries(underKeyPrefix: SerializedKey.cachePrefix),
+            metadata: metadata.entries(underKeyPrefix: SerializedKey.cachePrefix),
             into: drafter.makeState(parameters: parameters).cache)
         try Self.checkCacheBatch(snapshot.cache, batchSize: batchSize)
         let state = try Self.drafterState(cache: snapshot.cache, seed: seed, metadata: metadata)
@@ -267,22 +270,6 @@ extension MTPDrafterContinuation {
             throw KVCacheError(message: "The MTP drafter continuation has no valid \(key)")
         }
         return value
-    }
-
-    /// The entries of `values` with ``SerializedKey/cachePrefix`` added to each key.
-    private static func prefixed<Value>(_ values: [String: Value]) -> [String: Value] {
-        Dictionary(
-            uniqueKeysWithValues: values.map { (SerializedKey.cachePrefix + $0.key, $0.value) })
-    }
-
-    /// The entries of `values` whose key starts with ``SerializedKey/cachePrefix``, with that
-    /// prefix removed: the prompt cache of the drafter caches.
-    private static func cacheEntries<Value>(of values: [String: Value]) -> [String: Value] {
-        Dictionary(
-            uniqueKeysWithValues: values.compactMap { key, value in
-                key.hasPrefix(SerializedKey.cachePrefix)
-                    ? (String(key.dropFirst(SerializedKey.cachePrefix.count)), value) : nil
-            })
     }
 }
 

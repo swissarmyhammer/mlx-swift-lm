@@ -16,12 +16,15 @@ import MLX
 /// checkpoint keeps that tail alone (``VarianceNormalizedKVCache/Checkpoint``),
 /// and a restore keeps the completed tiles of the live cache before it.
 ///
+/// The rule applies to each child of a ``CacheList`` on its own. A layer of
+/// Inkling 2 with global attention beside its convolutions thus copies the
+/// convolutions alone.
+///
 /// A copy shares the arrays of the live cache. MLX does not write into an array
 /// that another array still holds, thus a copy keeps the state of the
 /// checkpoint while the live caches move on. A rotating cache copy keeps only
-/// its configured history (``RotatingKVCache/copyForCheckpoint()``), also inside
-/// a ``CacheList``, so it does not pin the rows a multi-token prefill adds past
-/// the window.
+/// its configured history (``RotatingKVCache/copyForCheckpoint()``), so it does
+/// not pin the rows a multi-token prefill adds past the window.
 ///
 /// `ChatSession` and the executor of `MLXFoundationModels` both keep
 /// checkpoints. Each one takes a checkpoint at the end of the last message of a
@@ -38,8 +41,8 @@ package struct PromptCacheCheckpoint {
     /// The tokens the caches represented at the checkpoint, in order.
     package let tokens: [Int]
 
-    /// What a restore needs for one layer.
-    private enum Saved {
+    /// What a restore needs for one cache: a layer, or a child of a ``CacheList``.
+    enum Saved {
         /// A trim takes the cache back to the checkpoint.
         case trim
         /// A copy of a cache that cannot rewind.
@@ -47,13 +50,13 @@ package struct PromptCacheCheckpoint {
         /// The raw tail of a variance-normalized cache.
         case tile(VarianceNormalizedKVCache.Checkpoint)
 
-        /// The bytes this layer holds in one place: on a worker, or in the memory of this
+        /// The bytes this cache holds in one place: on a worker, or in the memory of this
         /// process. A copy of a remote cache lives on its worker; a copy of a local cache and
         /// the tail of a tile live in this process.
         ///
         /// - Parameter onWorker: true for the bytes on a worker, false for the bytes of this
         ///   process.
-        /// - Returns: the bytes this layer holds in that place.
+        /// - Returns: the bytes this cache holds in that place.
         func bytes(onWorker: Bool) -> Int {
             switch self {
             case .trim: 0
@@ -62,7 +65,7 @@ package struct PromptCacheCheckpoint {
             }
         }
 
-        /// The arrays this layer holds in the memory of this process.
+        /// The arrays this cache holds in the memory of this process.
         var arrays: [MLXArray] {
             switch self {
             case .trim: []
@@ -74,16 +77,37 @@ package struct PromptCacheCheckpoint {
         /// The sum of ``bytes(onWorker:)`` over `copies`.
         ///
         /// - Parameters:
-        ///   - copies: what a restore needs, one for each layer.
+        ///   - copies: what a restore needs, one for each cache.
         ///   - onWorker: true for the bytes on a worker, false for the bytes of this process.
-        /// - Returns: the bytes the layers hold in that place.
+        /// - Returns: the bytes the caches hold in that place.
         static func bytes(of copies: [Saved], onWorker: Bool) -> Int {
             copies.reduce(0) { $0 + $1.bytes(onWorker: onWorker) }
         }
+
+        /// The cache that stands at the checkpoint, made from `cache`, or nil when `cache`
+        /// cannot go back there.
+        ///
+        /// - Parameters:
+        ///   - cache: the live cache. A trim and a tile change it.
+        ///   - position: the number of tokens at the checkpoint.
+        func restored(onto cache: KVCache, at position: Int) -> KVCache? {
+            switch self {
+            case .copy(let copy):
+                return copy.copy()
+            case .tile(let checkpoint):
+                guard let tiles = cache as? VarianceNormalizedKVCache,
+                    tiles.canRestore(checkpoint)
+                else { return nil }
+                tiles.restore(checkpoint)
+                return tiles
+            case .trim:
+                return rewindPromptCache([cache], to: position) ? cache : nil
+            }
+        }
     }
 
-    /// For each layer, what a restore needs.
-    private let copies: [Saved]
+    /// What a restore needs for each of ``leaves(of:)``, in that order.
+    let copies: [Saved]
 
     /// The model state the prefill left at the checkpoint, or nil.
     package let state: LMOutput.State?
@@ -128,19 +152,29 @@ package struct PromptCacheCheckpoint {
         guard Self.applies(to: caches), caches.allSatisfy({ $0.offset == tokens.count }) else {
             return nil
         }
-        let copies = caches.map(Self.saved)
-        let storedContinuation = drafterContinuation.flatMap { continuation in
-            continuation.isAligned(
-                withMainTokenCount: tokens.count, drafterID: continuation.drafterID)
-                ? continuation.compacted() : nil
-        }
+        self.init(
+            tokens: tokens,
+            copies: Self.leaves(of: caches).map { Self.saved($0, at: tokens.count) },
+            state: state,
+            drafterContinuation: drafterContinuation.flatMap { continuation in
+                continuation.isAligned(
+                    withMainTokenCount: tokens.count, drafterID: continuation.drafterID)
+                    ? continuation.compacted() : nil
+            })
+    }
+
+    /// Makes the checkpoint of parts that all stand at the end of `tokens`.
+    init(
+        tokens: [Int], copies: [Saved], state: LMOutput.State?,
+        drafterContinuation: MTPDrafterContinuation?
+    ) {
         self.tokens = tokens
         self.copies = copies
         self.state = state
-        self.drafterContinuation = storedContinuation
+        self.drafterContinuation = drafterContinuation
         self.byteCount =
             Saved.bytes(of: copies, onWorker: false)
-            + (state?.residentByteCount ?? 0) + (storedContinuation?.byteCount ?? 0)
+            + (state?.residentByteCount ?? 0) + (drafterContinuation?.byteCount ?? 0)
         self.workerByteCount = Saved.bytes(of: copies, onWorker: true)
     }
 
@@ -189,7 +223,7 @@ package struct PromptCacheCheckpoint {
     /// - Parameter caches: one cache for each layer of the model.
     /// - Returns: `true` for the caches of a hybrid or sliding-window model.
     package static func applies(to caches: [KVCache]) -> Bool {
-        caches.contains(where: canLoseRewind)
+        leaves(of: caches).contains(where: canLoseRewind)
     }
 
     /// Whether `caches` can lose a rewind while they take `positions` more
@@ -206,13 +240,18 @@ package struct PromptCacheCheckpoint {
         caches.contains { !$0.isTrimmable(after: positions) }
     }
 
+    /// The caches a checkpoint handles one by one: each layer, or each child of
+    /// a layer that is a ``CacheList``.
+    static func leaves(of caches: [KVCache]) -> [KVCache] {
+        KVCacheTree.leaves(in: caches, includingAuxiliary: true).map(\.cache)
+    }
+
     /// Whether `cache` cannot rewind now or can stop being able to: a cache with
-    /// a window (``KVCache/maxSize``, as a rotating cache or a composite over
-    /// one reports it) rewinds until its window wraps, a recurrent or
-    /// convolution cache (an ``ArraysCache``) rewinds at most inside its
-    /// rollback, and a variance-normalized cache rewinds exactly only inside its
-    /// raw tail. A ``CacheList`` can lose its rewind when one of its children
-    /// can. A remote cache answers for the layers it holds on its worker.
+    /// a window (``KVCache/maxSize``, as a rotating cache reports it) rewinds
+    /// until its window wraps, a recurrent or convolution cache (an
+    /// ``ArraysCache``) rewinds at most inside its rollback, and a
+    /// variance-normalized cache rewinds exactly only inside its raw tail. A
+    /// remote cache answers for the layers it holds on its worker.
     ///
     /// It reads no ``KVCache/isTrimmable(after:)``, which a cache may answer
     /// with a side effect for the width of a pass it is asked about.
@@ -220,36 +259,37 @@ package struct PromptCacheCheckpoint {
         if let remote = cache as? RemoteKVCache {
             return remote.status.canLoseRewind
         }
-        if let list = cache as? CacheList {
-            return list.children.contains(where: canLoseRewind)
-        }
         return !cache.isTrimmable || cache.maxSize != nil || cache is ArraysCache
             || cache is VarianceNormalizedKVCache
     }
 
-    /// What a restore of `cache` needs.
-    private static func saved(_ cache: KVCache) -> Saved {
+    /// What a restore of `cache` to `position`, where it stands now, needs.
+    ///
+    /// A child of a ``CacheList`` that the model does not feed stands elsewhere,
+    /// and no trim takes it back to `position`: the checkpoint copies it.
+    private static func saved(_ cache: KVCache, at position: Int) -> Saved {
         switch cache {
+        case _ where cache.offset != position:
+            .copy(cache.copy())
         case let tiles as VarianceNormalizedKVCache:
-            return .tile(tiles.checkpoint())
+            .tile(tiles.checkpoint())
+        case let rotating as RotatingKVCache:
+            .copy(rotating.copyForCheckpoint())
         case _ where canLoseRewind(cache):
-            return .copy(checkpointCopy(of: cache))
+            .copy(cache.copy())
         default:
-            return .trim
+            .trim
         }
     }
 
-    /// A copy of `cache` for a checkpoint. A rotating cache keeps only its
-    /// configured history, also inside a ``CacheList``.
-    private static func checkpointCopy(of cache: KVCache) -> KVCache {
-        switch cache {
-        case let rotating as RotatingKVCache:
-            rotating.copyForCheckpoint()
-        case let list as CacheList:
-            CacheList(caches: list.children.map(checkpointCopy))
-        default:
-            cache.copy()
-        }
+    /// What a restore of `cache` to the earlier `position` needs, taken from a
+    /// copy of `cache` that goes back there.
+    ///
+    /// - Returns: what a restore needs, or nil when the copy cannot go back.
+    static func saved(rewinding cache: KVCache, to position: Int) -> Saved? {
+        guard canLoseRewind(cache) else { return .trim }
+        let rewound = cache.copy()
+        return rewindPromptCache([rewound], to: position) ? saved(rewound, at: position) : nil
     }
 
     /// Whether this checkpoint can serve `promptTokens`: the prompt starts with
@@ -271,24 +311,7 @@ package struct PromptCacheCheckpoint {
     /// - Returns: the caches at the checkpoint, or nil when a cache did not land
     ///   on the checkpoint and the caller must build new ones.
     package func restored(onto caches: [KVCache]) -> [KVCache]? {
-        guard caches.count == copies.count else { return nil }
-        var restored: [KVCache] = []
-        for (cache, saved) in zip(caches, copies) {
-            switch saved {
-            case .copy(let copy):
-                restored.append(copy.copy())
-            case .tile(let checkpoint):
-                guard let tiles = cache as? VarianceNormalizedKVCache,
-                    tiles.canRestore(checkpoint)
-                else { return nil }
-                tiles.restore(checkpoint)
-                restored.append(tiles)
-            case .trim:
-                guard rewindPromptCache([cache], to: tokens.count) else { return nil }
-                restored.append(cache)
-            }
-        }
-        return restored
+        restored(from: caches) { $0 }
     }
 
     /// The caches at this checkpoint, made from copies, thus neither `caches`
@@ -303,14 +326,31 @@ package struct PromptCacheCheckpoint {
     ///   on the checkpoint.
     /// - Throws: the error of the copy of a ``RemoteKVCache`` on its worker.
     package func restoredCopy(of caches: [KVCache]) throws -> [KVCache]? {
-        guard caches.count == copies.count else { return nil }
-        let targets = try zip(caches, copies).map { cache, saved in
-            // A copy layer restores from its checkpoint copy and never reads
-            // the live cache, thus the live cache goes in as it is.
-            if case .copy = saved { return cache }
-            return try cache.checkedCopy()
+        try restored(from: caches) { try $0.checkedCopy() }
+    }
+
+    /// The caches at this checkpoint, made from `caches`.
+    ///
+    /// - Parameters:
+    ///   - caches: the live caches, one for each layer of the model.
+    ///   - target: gives the cache a trim or a tile may change, from the live
+    ///     one. A copy never reads the live cache, thus it asks for none.
+    private func restored(
+        from caches: [KVCache], onto target: (KVCache) throws -> KVCache
+    ) rethrows -> [KVCache]? {
+        let leaves = Self.leaves(of: caches)
+        guard leaves.count == copies.count else { return nil }
+        var restored: [KVCache] = []
+        for (leaf, saved) in zip(leaves, copies) {
+            let live =
+                switch saved {
+                case .copy: leaf
+                case .tile, .trim: try target(leaf)
+                }
+            guard let cache = saved.restored(onto: live, at: tokens.count) else { return nil }
+            restored.append(cache)
         }
-        return restored(onto: targets)
+        return KVCacheTree.replacingLeaves(of: caches, with: restored)
     }
 
     /// Feeds `tokens` into `caches` in forward passes, the way a prefill does,

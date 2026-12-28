@@ -1179,9 +1179,35 @@ public class VarianceNormalizedKVCache: BaseKVCache, KVCacheAttentionProtocol,
         package func innerState() -> [MLXArray] {
             [tailKeys, tailValues].compactMap { $0 }
         }
+
+        /// A cache that holds the tail alone, as a prompt cache file keeps this checkpoint.
+        /// ``VarianceNormalizedKVCache/checkpoint(ofTailAt:)`` reads it back.
+        func tailCache() -> VarianceNormalizedKVCache {
+            let cache = VarianceNormalizedKVCache(
+                tileSize: tileSize, keyBits: keyBits, valueBits: valueBits,
+                sinkhornIterations: sinkhornIterations)
+            cache.tailKeys = tailKeys
+            cache.tailValues = tailValues
+            cache.offset = offset % tileSize
+            cache.keyDType = keyDType
+            cache.valueDType = valueDType
+            return cache
+        }
+    }
+
+    /// The checkpoint at `position` of a stream whose incomplete tile this cache holds alone.
+    ///
+    /// - Returns: The checkpoint, or nil when this cache is not the tail at `position`.
+    func checkpoint(ofTailAt position: Int) -> Checkpoint? {
+        guard completedTileCount == 0, offset == position % tileSize else { return nil }
+        return checkpoint(at: position)
     }
 
     package func checkpoint() -> Checkpoint {
+        checkpoint(at: offset)
+    }
+
+    private func checkpoint(at offset: Int) -> Checkpoint {
         let keys = tailKeys.map(materializedCacheState)
         let values = tailValues.map(materializedCacheState)
         return Checkpoint(

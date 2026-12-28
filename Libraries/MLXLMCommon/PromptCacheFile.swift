@@ -62,6 +62,9 @@ public struct PromptCacheSnapshot {
     /// written before drafter continuations were saved loads with `nil`.
     public let drafterContinuation: SerializedMTPDrafterContinuation?
 
+    /// The checkpoints saved beside the cache, by the name each was saved under.
+    package internal(set) var checkpoints: [String: SerializedPromptCacheCheckpoint] = [:]
+
     /// Pair a cache with the model state that belongs with it.
     ///
     /// Use this when the cache was built in process — ``loadPromptCacheSnapshot(url:)`` returns a
@@ -135,6 +138,35 @@ public struct PromptCacheSaveInput: @unchecked Sendable {
 
     /// The class name of each top-level cache, in cache order, as the file writes it.
     public let classNames: [String]
+
+    /// This input with `checkpoints` of its caches beside them, each under a name of its own.
+    package func adding(
+        _ checkpoints: [String: SerializedPromptCacheCheckpoint]
+    ) -> PromptCacheSaveInput {
+        var (arrays, metadata) = (arrays, metadata)
+        for (name, checkpoint) in checkpoints {
+            let prefix = SerializedPromptCacheCheckpoint.keyPrefix(of: name)
+            arrays.merge(checkpoint.arrays.addingKeyPrefix(prefix)) { main, _ in main }
+            metadata.merge(checkpoint.metadata.addingKeyPrefix(prefix)) { main, _ in main }
+        }
+        return PromptCacheSaveInput(arrays: arrays, metadata: metadata, classNames: classNames)
+    }
+}
+
+extension Dictionary where Key == String {
+
+    /// The entries with `prefix` before each key.
+    func addingKeyPrefix(_ prefix: String) -> Self {
+        Dictionary(uniqueKeysWithValues: map { (prefix + $0.key, $0.value) })
+    }
+
+    /// The entries whose key starts with `prefix`, without that prefix.
+    func entries(underKeyPrefix prefix: String) -> Self {
+        Dictionary(
+            uniqueKeysWithValues: compactMap { key, value in
+                key.hasPrefix(prefix) ? (String(key.dropFirst(prefix.count)), value) : nil
+            })
+    }
 }
 
 /// Reads the caches and the model state that a prompt cache file saves, and makes the input of
@@ -395,8 +427,11 @@ private struct PromptCacheFileContents {
     /// The MTP drafter continuation, when the file holds one.
     let drafterContinuation: SerializedMTPDrafterContinuation?
 
-    /// Every array that the file holds: the cache arrays, the model-state arrays and the arrays
-    /// of the drafter continuation.
+    /// The checkpoints of the caches, by name.
+    let checkpoints: [String: SerializedPromptCacheCheckpoint]
+
+    /// Every array that the file holds: the cache arrays, the model-state arrays, and the arrays
+    /// of the drafter continuation and of the checkpoints.
     let fileArrays: [MLXArray]
 
     /// Reads a prompt cache file.
@@ -419,8 +454,10 @@ private struct PromptCacheFileContents {
     init(arrays: [String: MLXArray], metadata: [String: String]) throws {
         var arrays = arrays
         fileArrays = Array(arrays.values)
-        // The drafter continuation stands beside the three metadata parts, which ignore its
-        // keys, and beside the cache arrays, which must not count it as a layer.
+        // The checkpoints and the drafter continuation stand beside the three metadata parts,
+        // which ignore their keys, and beside the cache arrays, which must not count them as
+        // layers.
+        checkpoints = SerializedPromptCacheCheckpoint.removed(from: &arrays, metadata: metadata)
         drafterContinuation = SerializedMTPDrafterContinuation.removed(
             from: &arrays, metadata: metadata)
 
@@ -453,15 +490,17 @@ private struct PromptCacheFileContents {
         }
     }
 
-    /// The snapshot of the restored caches, with the user metadata, the model state and the
-    /// drafter continuation of the file.
+    /// The snapshot of the restored caches, with the user metadata, the model state, the
+    /// drafter continuation and the checkpoints of the file.
     ///
     /// - Parameter caches: The caches restored from ``layers``.
     /// - Returns: The snapshot.
     func snapshot(of caches: [KVCache]) -> PromptCacheSnapshot {
-        PromptCacheSnapshot(
+        var snapshot = PromptCacheSnapshot(
             cache: caches, metadata: userMetadata, state: state,
             drafterContinuation: drafterContinuation)
+        snapshot.checkpoints = checkpoints
+        return snapshot
     }
 }
 

@@ -991,6 +991,37 @@ enum ExecutorPromptCacheReport {
             + "\(error)"
     }
 
+    /// The line of a spill whose checkpoint cannot be written. The file keeps
+    /// the rest, thus only a turn that needs that checkpoint reads more.
+    ///
+    /// - Parameters:
+    ///   - key: the session of the entry.
+    ///   - name: the name of the checkpoint.
+    ///   - error: why the checkpoint cannot be written.
+    /// - Returns: one line with the session, the name and the error.
+    static func checkpointSpillFailureLine(
+        key: ExecutorPromptCacheKey, name: String, error: any Error
+    ) -> String {
+        "prompt cache spill \(session(key)) \(name) checkpoint failed, the file goes without it: "
+            + "\(error)"
+    }
+
+    /// The line of a turn whose spilled checkpoint did not read back. The
+    /// main caches restored, thus only a turn that needs that checkpoint
+    /// reads more.
+    ///
+    /// - Parameters:
+    ///   - key: the session of the turn.
+    ///   - name: the name of the checkpoint.
+    ///   - error: why the read failed.
+    /// - Returns: one line with the session, the name and the error.
+    static func checkpointRestoreFailureLine(
+        key: ExecutorPromptCacheKey, name: String, error: any Error
+    ) -> String {
+        "prompt cache restore \(session(key)) \(name) checkpoint failed, the entry goes without it: "
+            + "\(error)"
+    }
+
     /// The source field of a plan line: `source=none`, `source=memory`, or
     /// `source=disk` and the seconds of the restore.
     private static func field(of source: ExecutorPromptCacheSource) -> String {

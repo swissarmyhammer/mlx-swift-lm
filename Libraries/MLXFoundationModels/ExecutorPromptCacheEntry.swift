@@ -80,9 +80,8 @@ final class ExecutorPromptCacheEntry: @unchecked Sendable {
     ///
     /// A next render that parts from `tokens` before their end cannot rewind
     /// the recurrent layers, but it can go back to this checkpoint when it
-    /// agrees with `tokens` up to the checkpoint. The checkpoint lives in
-    /// memory only: ``ExecutorPromptCacheFile`` does not write it, thus an
-    /// entry that comes back from disk carries none.
+    /// agrees with `tokens` up to the checkpoint. ``ExecutorPromptCacheFile``
+    /// writes it, thus an entry that comes back from disk carries it too.
     let checkpoint: PromptCacheCheckpoint?
 
     /// The position of `checkpoint`: the number of tokens the caches held
@@ -98,7 +97,7 @@ final class ExecutorPromptCacheEntry: @unchecked Sendable {
     /// it serves only a render that keeps that whole message. This one serves
     /// every render that starts with the same instructions, such as the first
     /// render of a session seeded with a copy of a template whose prompt was
-    /// another. It lives in memory only, as `checkpoint` does.
+    /// another. It goes to disk and comes back as `checkpoint` does.
     let instructionsCheckpoint: PromptCacheCheckpoint?
 
     /// The checkpoints the entry carries: `checkpoint`, then

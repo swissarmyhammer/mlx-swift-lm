@@ -32,18 +32,22 @@ enum ExecutorPromptCacheFileError: Error, Equatable {
 
 /// Writes one ``ExecutorPromptCacheEntry`` to one safetensors file and reads it back.
 ///
-/// The file holds the caches, the model state, the two token ledgers, the uncommitted tokens and
-/// the MTP drafter state of the entry. The write has two steps: ``prepare(_:key:report:)`` reads
-/// the caches while the caller owns them, and ``write(_:to:)`` writes the file later, on any
-/// task. The write goes to a partial file first and then takes the real name, thus a crash never
-/// leaves a half file under the real name.
+/// The file holds the caches, the model state, the two token ledgers, the uncommitted tokens, the
+/// MTP drafter state and the checkpoints of the entry. The write has two steps:
+/// ``prepare(_:key:report:)`` reads the caches while the caller owns them, and ``write(_:to:)``
+/// writes the file later, on any task. The write goes to a partial file first and then takes the
+/// real name, thus a crash never leaves a half file under the real name.
 ///
 /// The drafter state goes in under ``MTPDrafterContinuation/reservedKeyPrefix``, beside the main
 /// caches. The format name does not change with it or with the uncommitted tokens: a file
 /// without the drafter keys, as the writer wrote before it kept drafter states, reads back with
 /// no drafter state, and the next turn starts its drafter cold. A file without the uncommitted
 /// tokens key, as the writer wrote before it kept them, reads back with no uncommitted tokens.
-/// The checkpoint of an entry is not written.
+///
+/// A checkpoint goes in as a prompt cache of its own beside the main caches
+/// (``SerializedPromptCacheCheckpoint``), and only with the states that the main caches of the
+/// file cannot give back. A checkpoint that cannot be written or read goes to the log, and the
+/// entry goes without it.
 enum ExecutorPromptCacheFile {
 
     /// The format that each file of this writer names.
@@ -85,8 +89,25 @@ enum ExecutorPromptCacheFile {
         static let byteCount = "byteCount"
     }
 
-    /// Reads the caches, the model state, the ledgers and the drafter state of `entry`, and
-    /// makes the input of ``write(_:to:)``.
+    /// The names of the checkpoints of an entry in the file.
+    private enum CheckpointName: String, CaseIterable {
+        /// ``ExecutorPromptCacheEntry/checkpoint``.
+        case message
+
+        /// ``ExecutorPromptCacheEntry/instructionsCheckpoint``.
+        case instructions
+
+        /// The checkpoint of `entry` that goes under this name.
+        func checkpoint(of entry: ExecutorPromptCacheEntry) -> PromptCacheCheckpoint? {
+            switch self {
+            case .message: entry.checkpoint
+            case .instructions: entry.instructionsCheckpoint
+            }
+        }
+    }
+
+    /// Reads the caches, the model state, the ledgers, the drafter state and the checkpoints of
+    /// `entry`, and makes the input of ``write(_:to:)``.
     ///
     /// The caller runs this function while it owns the caches of `entry`. The input holds new
     /// array handles and no reference to a cache, thus the caches can take more tokens before
@@ -95,8 +116,8 @@ enum ExecutorPromptCacheFile {
     /// - Parameters:
     ///   - entry: The entry to write.
     ///   - key: The session that the entry belongs to.
-    ///   - report: Receives the log line of a drafter state that cannot be written. The file
-    ///     then keeps the main caches alone.
+    ///   - report: Receives the log line of a drafter state or a checkpoint that cannot be
+    ///     written. The file then goes without it.
     /// - Returns: The input of ``write(_:to:)``.
     /// - Throws: ``ExecutorPromptCacheFileError/tokenOutOfRange(_:)`` for a token ID that does
     ///   not fit in an Int32, or the `KVCacheError` of the prompt cache save.
@@ -119,25 +140,54 @@ enum ExecutorPromptCacheFile {
         }
         return try preparePromptCacheSave(
             cache: entry.caches, metadata: metadata, state: entry.state,
-            drafterContinuation: serializedDrafterState(of: entry, key: key, report: report))
+            drafterContinuation: serialized(entry.drafterState, key: key, report: report)
+        ).adding(serializedCheckpoints(of: entry, key: key, report: report))
     }
 
-    /// The serialized drafter state of `entry`.
+    /// The serialized checkpoints of `entry`, by name.
+    ///
+    /// - Parameters:
+    ///   - entry: The entry to write.
+    ///   - key: The session that the entry belongs to.
+    ///   - report: Receives the log line of a checkpoint that cannot be serialized, which the
+    ///     result leaves out.
+    /// - Returns: The checkpoints.
+    private static func serializedCheckpoints(
+        of entry: ExecutorPromptCacheEntry, key: ExecutorPromptCacheKey, report: (String) -> Void
+    ) -> [String: SerializedPromptCacheCheckpoint] {
+        var serializedCheckpoints: [String: SerializedPromptCacheCheckpoint] = [:]
+        for name in CheckpointName.allCases {
+            guard let checkpoint = name.checkpoint(of: entry) else { continue }
+            do {
+                serializedCheckpoints[name.rawValue] = try SerializedPromptCacheCheckpoint(
+                    checkpoint, beside: entry.caches, holding: entry.tokens,
+                    drafterContinuation: serialized(
+                        checkpoint.drafterContinuation, key: key, report: report))
+            } catch {
+                report(
+                    ExecutorPromptCacheReport.checkpointSpillFailureLine(
+                        key: key, name: name.rawValue, error: error))
+            }
+        }
+        return serializedCheckpoints
+    }
+
+    /// The serialized form of a drafter state of an entry.
     ///
     /// A drafter state is worth less than the main caches beside it, thus a drafter state that
     /// cannot be serialized goes to the log and the file keeps the main caches.
     ///
     /// - Parameters:
-    ///   - entry: The entry to write.
+    ///   - drafterState: The drafter state of the entry or of a checkpoint, or nil.
     ///   - key: The session that the entry belongs to.
     ///   - report: Receives the log line of a drafter state that cannot be serialized.
-    /// - Returns: The serialized drafter state, or nil when the entry keeps none or it cannot be
+    /// - Returns: The serialized drafter state, or nil when there is none or it cannot be
     ///   serialized.
-    private static func serializedDrafterState(
-        of entry: ExecutorPromptCacheEntry, key: ExecutorPromptCacheKey,
+    private static func serialized(
+        _ drafterState: MTPDrafterContinuation?, key: ExecutorPromptCacheKey,
         report: (String) -> Void
     ) -> SerializedMTPDrafterContinuation? {
-        guard let drafterState = entry.drafterState else { return nil }
+        guard let drafterState else { return nil }
         do {
             return try SerializedMTPDrafterContinuation(drafterState)
         } catch {
@@ -181,8 +231,8 @@ enum ExecutorPromptCacheFile {
     ///   - drafter: The MTP drafter that reads the drafter state of the file, or nil. Without a
     ///     drafter the entry keeps no drafter state.
     ///   - parameters: The generation parameters of the turn, which decide the drafter caches.
-    ///   - report: Receives the log line of a drafter state that does not read back. The entry
-    ///     then keeps no drafter state, and the main caches still read back.
+    ///   - report: Receives the log line of a drafter state or a checkpoint that does not read
+    ///     back. The entry then goes without it, and the main caches still read back.
     /// - Returns: The entry. Its caches are the templates, or the caches that the load made in
     ///   place of a template.
     /// - Throws: ``ExecutorPromptCacheFileError`` when the file is truncated, names another
@@ -217,21 +267,39 @@ enum ExecutorPromptCacheFile {
             throw ExecutorPromptCacheFileError.offsetMismatch(
                 offsets: offsets, ledgerLength: tokens.count)
         }
+        func drafterState(
+            _ serialized: SerializedMTPDrafterContinuation?, at position: Int
+        ) -> MTPDrafterContinuation? {
+            restoredDrafterState(
+                serialized, at: position, drafter: drafter, parameters: parameters, key: key,
+                report: report)
+        }
+        func checkpoint(_ name: CheckpointName) -> PromptCacheCheckpoint? {
+            do {
+                return try snapshot.checkpoints[name.rawValue]?.restored(
+                    beside: snapshot.cache, holding: tokens, drafterContinuation: drafterState)
+            } catch {
+                report(
+                    ExecutorPromptCacheReport.checkpointRestoreFailureLine(
+                        key: key, name: name.rawValue, error: error))
+                return nil
+            }
+        }
         return ExecutorPromptCacheEntry(
             caches: snapshot.cache, tokens: tokens, renderTokens: renderTokens,
             committedTurn: committedTurn,
             uncommittedTokens: uncommittedTokens, state: snapshot.state,
-            drafterState: restoredDrafterState(
-                snapshot.drafterContinuation, at: tokens.count, drafter: drafter,
-                parameters: parameters, key: key, report: report))
+            checkpoint: checkpoint(.message), instructionsCheckpoint: checkpoint(.instructions),
+            drafterState: drafterState(snapshot.drafterContinuation, at: tokens.count))
     }
 
-    /// The drafter state a file keeps, restored for `drafter`.
+    /// The drafter state a file keeps with its caches or with a checkpoint, restored for
+    /// `drafter`.
     ///
     /// - Parameters:
     ///   - serialized: The serialized drafter state of the file, or nil when the file keeps none.
-    ///   - mainTokenCount: The length of the ledger of the file, where the drafter state must
-    ///     stand.
+    ///   - mainTokenCount: The length of the ledger of the file or of the checkpoint, where the
+    ///     drafter state must stand.
     ///   - drafter: The drafter of the turn, or nil.
     ///   - parameters: The generation parameters of the turn.
     ///   - key: The session of the file.

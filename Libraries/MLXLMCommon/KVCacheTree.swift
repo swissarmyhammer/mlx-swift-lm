@@ -207,6 +207,22 @@ enum KVCacheTree {
         }
     }
 
+    /// The topology of `cache` over other leaves. `cache` itself does not change.
+    ///
+    /// - Parameters:
+    ///   - cache: The caches whose lists the result repeats.
+    ///   - leaves: One cache for each leaf of `cache`, the auxiliary ones included, in the order
+    ///     of ``leaves(in:includingAuxiliary:)``.
+    /// - Returns: The new caches.
+    static func replacingLeaves(of cache: [KVCache], with leaves: [KVCache]) -> [KVCache] {
+        var remaining = leaves[...]
+        func replacement(of entry: KVCache) -> KVCache {
+            guard let list = entry as? CacheList else { return remaining.removeFirst() }
+            return CacheList(caches: list.children.map(replacement))
+        }
+        return cache.map(replacement)
+    }
+
     static func turboQuantProtectedPaths(
         in leaves: [KVCacheLeaf],
         keyBits: Int,
