@@ -1040,9 +1040,9 @@ private struct CausalLMReranker {
     ) throws -> [Double] {
         if batch.count == 1, let input = batch.first?.input {
             let lmInput = LMInput(tokens: MLXArray(input.tokenIds))
-            let cache = try model.newCache(parameters: nil)
-            let output = try nextTokenLogits(input: lmInput, model: model, cache: cache)
-            let logits = output[0..., -1, 0...]
+            let logits = try model.nextTokenLogits(
+                afterPrefilling: lmInput, cache: model.newCache(parameters: nil),
+                prefill: .init(stepSize: options.prefillStepSize))
             return scorePolicy(logits)
         }
 
@@ -1068,25 +1068,6 @@ private struct CausalLMReranker {
             }
         return scorePolicy(logits)
     }
-
-    private func nextTokenLogits(
-        input: LMInput, model: any LanguageModel, cache: [KVCache]
-    ) throws -> MLXArray {
-        switch try model.prepare(
-            input,
-            cache: cache,
-            state: nil,
-            prefill: .init(stepSize: options.prefillStepSize)
-        ) {
-        case .logits(let output):
-            return output.logits
-        case .tokens(let tokens):
-            return withPreparedCache(cache, lengths: tokens.sequenceLengths) {
-                model(tokens[text: .newAxis], cache: cache.isEmpty ? nil : cache, state: nil).logits
-            }
-        }
-    }
-
 }
 
 private struct EncodedCausalDocument {

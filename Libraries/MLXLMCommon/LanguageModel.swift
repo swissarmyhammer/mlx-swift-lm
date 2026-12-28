@@ -655,6 +655,30 @@ extension LanguageModel {
         callAsFunction(input, cache: cache, state: state)
     }
 
+    /// The logits after a whole prompt, `[B, V]`, which runs through ``prepare(_:cache:state:prefill:)``
+    /// as the prompt of a generation does. A long prompt thus never needs more memory than one
+    /// prefill step and its cache.
+    ///
+    /// - Parameters:
+    ///   - prompt: The prompt.
+    ///   - cache: The caches of the layers, which end after the prompt.
+    ///   - prefill: The step size and the chunking of the prompt.
+    /// - Returns: The logits of the last position.
+    public func nextTokenLogits(
+        afterPrefilling prompt: LMInput, cache: [KVCache], prefill: PrefillParameters = .init()
+    ) throws -> MLXArray {
+        let output =
+            switch try prepare(prompt, cache: cache, state: nil, prefill: prefill) {
+            case .logits(let output): output
+            case .tokens(let rest):
+                withPreparedCache(cache, lengths: rest.sequenceLengths) {
+                    nextTokenLogits(
+                        rest[text: .newAxis], cache: cache.isEmpty ? nil : cache, state: nil)
+                }
+            }
+        return output.logits[0..., -1, 0...]
+    }
+
     /// Most language models have no derived inference state to prepare.
     public func prepare() throws {}
 

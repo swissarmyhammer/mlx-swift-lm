@@ -774,6 +774,41 @@ struct Inkling2ModelTests {
         }
     }
 
+    /// A decision reads the logits after a whole prompt, and those of every position would not fit
+    /// in memory.
+    @Test("The next-token logits hold the last position alone", arguments: [false, true])
+    func nextTokenLogits(emitsDrafterState: Bool) throws {
+        let model = try Self.makeModel()
+        let tokens = MLXArray((0 ..< 30).map { Int32(($0 * 5 + 1) % 48) }).reshaped(1, -1)
+        var state = LMOutput.State()
+        state[mtpEmitFlagKey] = emitsDrafterState
+        let caches = try (0 ..< 2).map { _ in try model.newCache(parameters: nil) }
+        let every = model(.init(tokens: tokens), cache: caches[0], state: state)
+        let last = model.nextTokenLogits(.init(tokens: tokens), cache: caches[1], state: state)
+
+        #expect(last.logits.shape == [1, 1, 48])
+        #expect(maxAbsoluteDifference(last.logits, every.logits[0..., (-1)..., 0...]) < 1e-2)
+        #expect(caches[0].map(\.offset) == caches[1].map(\.offset))
+        let taps = [last, every].map { $0.state?[mtpLastHiddenStatesKey]?.shape }
+        #expect(taps[0] == taps[1])
+        #expect((taps[0] != nil) == emitsDrafterState)
+    }
+
+    @Test("The logits after a prefill match those of one pass", arguments: [4, 512])
+    func logitsAfterPrefill(stepSize: Int) throws {
+        let model = try Self.makeModel()
+        let tokens = MLXArray((0 ..< 30).map { Int32(($0 * 5 + 1) % 48) })
+        let cache = try model.newCache(parameters: nil)
+        let logits = try model.nextTokenLogits(
+            afterPrefilling: LMInput(tokens: tokens), cache: cache,
+            prefill: .init(stepSize: stepSize))
+
+        let once = model(tokens.reshaped(1, -1), cache: nil)
+        #expect(logits.shape == [1, 48])
+        #expect(maxAbsoluteDifference(logits, once[0..., -1, 0...]) < 1e-2)
+        #expect(cache.allSatisfy { $0.offset == 30 })
+    }
+
     @Test("Chunked prefill matches one prefill")
     func chunkedPrefill() throws {
         let model = try Self.makeModel()

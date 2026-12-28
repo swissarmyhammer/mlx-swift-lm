@@ -379,19 +379,33 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider,
             asyncEval(cache)
         }
         if processed > 0 { eval(cache) }
-        let remaining = embeddings[processed...]
-        let last = remaining.dim(1)
         defer { prefill.progress?(total, total) }
-        guard let taps else {
-            let hidden = languageModel(remaining, cache: cache, outputRows: (last - 1) ..< last)
-            return .logits(LMOutput(logits: logits(hidden)))
+        return .logits(lastRowLogits(embeddings[processed...], cache: cache, state: state))
+    }
+
+    /// The logits of the last position of `input`. The positions before it take no vocabulary
+    /// projection: over a long prompt those logits would need more memory than the model.
+    public func nextTokenLogits(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput {
+        lastRowLogits(languageModel.embed(input.tokens), cache: cache, state: state)
+    }
+
+    /// The logits of the last row of `embeddings`, `[B, L, D]`, with the drafter taps of every row
+    /// when `state` asks for them.
+    private func lastRowLogits(
+        _ embeddings: MLXArray, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput {
+        let last = embeddings.dim(1) - 1
+        guard let taps = drafterTaps(state) else {
+            let hidden = languageModel(embeddings, cache: cache, outputRows: last ..< (last + 1))
+            return LMOutput(logits: logits(hidden))
         }
         let (hidden, rows) = languageModel.forward(
-            remaining, cache: cache, outputRows: nil, taps: taps)
-        return .logits(
-            LMOutput(
-                logits: logits(hidden[0..., (last - 1)..., 0...]),
-                state: drafterOutputState(state, taps: rows)))
+            embeddings, cache: cache, outputRows: nil, taps: taps)
+        return LMOutput(
+            logits: logits(hidden[0..., last..., 0...]),
+            state: drafterOutputState(state, taps: rows))
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
