@@ -286,10 +286,7 @@ extension ModelLoadingSuite {
                 #expect(
                     (output.merged != nil) == (path != .operations),
                     "\(text.name): a \(path) step took another path")
-                let merged = output.merged ?? model.model.hyperConnectionMixer.mixed(output.streams)
-                let rows =
-                    (model.lmHead.map { $0(merged) } ?? model.model.embedTokens.asLinear(merged))[
-                        0, ..<tokens.count]
+                let rows = model.projectLogits(model.model.merged(output))[0, ..<tokens.count]
                 eval(rows)
                 #expect(
                     drafts.isEmpty
@@ -310,17 +307,21 @@ extension ModelLoadingSuite {
             return logits
         }
 
-        /// The logits after each scored token but the last, of an uncached forward pass with float32 activations.
+        /// The logits after each scored token but the last, of an uncached forward pass with float32
+        /// activations. The head reads the scored rows alone, in a command buffer of its own: over
+        /// all the rows of a long text it held the GPU for 121 ms.
         private static func referenceLogits(of texts: [Text], _ checkpoint: ModelConfiguration)
             async throws -> [MLXArray]
         {
             // Not the shared model: this one changes its weights.
-            let model = try await load(checkpoint).model
+            let model = try #require(try await load(checkpoint).model as? Qwen4ExpModel)
             return try withFloat32Activations(of: model) {
                 texts.map { text in
                     let last = text.tokens.count - 1
-                    let logits = model(batch(text.tokens), cache: nil)[
-                        0, (last - scoredSteps + 1) ..< last]
+                    let scored = model.hiddenStates(batch(text.tokens), cache: nil)[
+                        0..., (last - scoredSteps + 1) ..< last]
+                    eval(scored)
+                    let logits = model.projectLogits(scored)[0]
                     precondition(logits.dtype == .float32, "the reference runs in float32")
                     eval(logits)
                     return logits
