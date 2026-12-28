@@ -318,6 +318,11 @@ extension MLXLanguageModel.Executor {
     /// Runs allowed tool mode: native generation over the tool-aware
     /// prompt, so the model can answer in text or call a tool.
     ///
+    /// The answer goes out while the model writes it, and the calls after the generation. What
+    /// the model wrote beside its calls is part of its answer: the response entry of the turn
+    /// stands before its tool-calls entry in the transcript. A typed answer has no place for it:
+    /// the framework decodes each response text of a request with a schema, and throws on prose.
+    ///
     /// The prompt goes through the model's UserInputProcessor (like the
     /// unconstrained and guided paths) instead of hand-building an
     /// LMInput from raw applyChatTemplate output: processors produce
@@ -388,6 +393,8 @@ extension MLXLanguageModel.Executor {
             requestedMaxTokens: requestedMaxTokens,
             requestedTemperature: request.generationOptions.temperature,
             samplingConfiguration: samplingConfiguration,
+            answerRelease: schemaJSON == nil ? .fromFirstWord : .never,
+            responseEntryID: entryID,
             reasoningEntryID: reasoningEntryID,
             promptCache: promptCache,
             speculation: speculation,
@@ -398,13 +405,6 @@ extension MLXLanguageModel.Executor {
         if result.endedInsideReasoning {
             await Self.emitIncompleteOutput(entryID: entryID, into: channel)
         } else if !result.toolCalls.isEmpty {
-            // What the model wrote beside its calls is part of its answer. The response entry of
-            // the turn stands before its tool-calls entry in the transcript. A typed answer has
-            // no place for it: the framework decodes each response text of a request with a
-            // schema, and throws on prose.
-            if schemaJSON == nil, result.responseText.contains(where: { !$0.isWhitespace }) {
-                await Self.emitResponse(result.responseText, entryID: entryID, into: channel)
-            }
             for call in result.toolCalls {
                 let argumentsData = try JSONEncoder().encode(
                     call.function.arguments)
@@ -431,9 +431,6 @@ extension MLXLanguageModel.Executor {
                 speculation: speculation,
                 context: context,
                 channel: channel)
-        } else {
-            await Self.emitResponse(
-                result.responseText, entryID: entryID, into: channel)
         }
         if schemaJSON == nil || !result.toolCalls.isEmpty
             || result.endedInsideReasoning
@@ -609,9 +606,7 @@ extension MLXLanguageModel.Executor {
     }
 
     struct AllowedToolGenerationResult {
-        var responseText = ""
         var toolCalls: [MLXLMCommon.ToolCall] = []
-        var rejectedToolCalls: [RejectedToolCall] = []
         var completionInfo: GenerateCompletionInfo?
         var reasoningTokenCount = 0
         var endedInsideReasoning = false
@@ -974,6 +969,15 @@ extension MLXLanguageModel.Executor {
         return plan
     }
 
+    /// Runs the generation of an allowed tool turn, and sends its reasoning and its answer while
+    /// the model writes them.
+    ///
+    /// Only the piece of text that can still be the start of a call waits
+    /// (``AllowedToolOutputRouter``, or the decoder of a framed protocol). A rejected call ends
+    /// the generation: what follows can be the rest of that call.
+    ///
+    /// - Returns: The calls of the turn, and what its usage needs.
+    /// - Throws: ``RejectedToolCallError`` for a call that cannot run, or the error of the pass.
     func runAllowedToolGeneration(
         input: LMInput,
         checkpointBoundaries: ExecutorCheckpointBoundaries,
@@ -982,6 +986,8 @@ extension MLXLanguageModel.Executor {
         requestedMaxTokens: Int?,
         requestedTemperature: Double?,
         samplingConfiguration: MLXSamplingConfiguration?,
+        answerRelease: DecodedEvents.AnswerRelease,
+        responseEntryID: ResponseEntryID,
         reasoningEntryID: ReasoningEntryID,
         promptCache: ExecutorPromptCacheSlot,
         speculation: MTPSpeculation?,
@@ -1003,6 +1009,7 @@ extension MLXLanguageModel.Executor {
             tools: toolSpecs,
             stopStrings: context.configuration.effectiveStopStrings)
         var detokenizer = context.tokenizer.makeStreamingDetokenizer()
+        var events = DecodedEvents(answerRelease: answerRelease)
         var result = AllowedToolGenerationResult()
         try await runProtocolPass(
             input: input, parameters: parameters,
@@ -1021,20 +1028,9 @@ extension MLXLanguageModel.Executor {
                         if decoder.isInsideReasoning {
                             result.reasoningTokenCount += 1
                         }
-                        var reasoningText = ""
-                        var shouldContinue = true
-                        let decoderContinues = decoder.push(token) { event in
-                            shouldContinue = consumeProtocolEvent(
-                                event, result: &result, reasoningText: &reasoningText)
-                            return shouldContinue
-                        }
+                        let decoderContinues = decoder.push(token) { events.consume($0) }
                         protocolDecoder = decoder
-                        if !reasoningText.isEmpty {
-                            await Self.emitReasoning(
-                                reasoningText, entryID: reasoningEntryID, into: channel)
-                            try Task.checkCancellation()
-                        }
-                        if !decoderContinues || !shouldContinue {
+                        if !decoderContinues {
                             passStop.end(task)
                         }
                     } else {
@@ -1042,16 +1038,15 @@ extension MLXLanguageModel.Executor {
                             result.reasoningTokenCount += 1
                         }
                         detokenizer.append(token: token)
-                        if let chunk = detokenizer.next() {
-                            let reasoningChunks = consumeAllowedEvents(
-                                router.process(chunk), result: &result)
-                            for text in reasoningChunks {
-                                await Self.emitReasoning(
-                                    text, entryID: reasoningEntryID, into: channel)
-                                try Task.checkCancellation()
-                            }
+                        if let chunk = detokenizer.next(),
+                            !router.process(chunk).allSatisfy({ events.consume($0) })
+                        {
+                            passStop.end(task)
                         }
                     }
+                    await Self.sendSegments(
+                        of: &events, responseEntryID: responseEntryID,
+                        reasoningEntryID: reasoningEntryID, channel: channel)
                 case .info(let info):
                     Self.observeCompletion(info)
                     result.completionInfo = info
@@ -1059,66 +1054,25 @@ extension MLXLanguageModel.Executor {
             }
         }
 
-        let finalReasoningText: String
         if var decoder = protocolDecoder {
             result.endedInsideReasoning = decoder.isInsideReasoning
-            var reasoningText = ""
-            _ = decoder.finish { event in
-                consumeProtocolEvent(
-                    event, result: &result, reasoningText: &reasoningText)
-            }
-            protocolDecoder = decoder
-            finalReasoningText = reasoningText
+            _ = decoder.finish { events.consume($0) }
         } else {
             let pending = detokenizer.finish().map { router.process($0) } ?? []
-            let chunks = consumeAllowedEvents(pending + router.finish(), result: &result)
-            finalReasoningText = chunks.joined()
+            for event in pending + router.finish() { events.consume(event) }
             result.endedInsideReasoning = router.isInsideReasoning
         }
-        if !finalReasoningText.isEmpty {
-            await Self.emitReasoning(
-                finalReasoningText, entryID: reasoningEntryID, into: channel)
+        if events.toolCalls.isEmpty, !result.endedInsideReasoning {
+            events.releaseBlankAnswer()
         }
-        if let rejection = result.rejectedToolCalls.first {
+        await Self.sendSegments(
+            of: &events, responseEntryID: responseEntryID, reasoningEntryID: reasoningEntryID,
+            channel: channel)
+        if let rejection = events.rejectedToolCall {
             throw RejectedToolCallError(rejection)
         }
+        result.toolCalls = events.toolCalls
         return result
-    }
-
-    func consumeProtocolEvent(
-        _ event: TokenStreamEvent,
-        result: inout AllowedToolGenerationResult,
-        reasoningText: inout String
-    ) -> Bool {
-        switch event {
-        case .reasoning(let text): reasoningText += text
-        case .response(let text): result.responseText += text
-        case .toolCall(let call): result.toolCalls.append(call)
-        case .rejectedToolCall(let rejection): result.rejectedToolCalls.append(rejection)
-        case .protocolError(let message): Self.protocolLogger.error("\(message)")
-        case .stop: return false
-        }
-        return true
-    }
-
-    func consumeAllowedEvents(
-        _ events: [AllowedToolOutputRouter.Event],
-        result: inout AllowedToolGenerationResult
-    ) -> [String] {
-        var reasoningChunks: [String] = []
-        for event in events {
-            switch event {
-            case .reasoning(let text):
-                reasoningChunks.append(text)
-            case .response(let text):
-                result.responseText += text
-            case .toolCall(let call):
-                result.toolCalls.append(call)
-            case .rejectedToolCall(let rejection):
-                result.rejectedToolCalls.append(rejection)
-            }
-        }
-        return reasoningChunks
     }
 
     func emitAllowedUsage(
@@ -1905,7 +1859,7 @@ extension MLXLanguageModel.Executor {
         // Surfaced as a thrown error, as on the schema and allowed-tool
         // paths: this path passes no tools, so a tool-call-shaped output is
         // never executable.
-        var decodedEvents = ReasoningDecodedEvents()
+        var events = DecodedEvents(answerRelease: .atOnce)
         try await runProtocolPass(
             input: input, parameters: parameters,
             handler: RawTokenLoopHandler(decoder: protocolDecoder),
@@ -1923,19 +1877,15 @@ extension MLXLanguageModel.Executor {
                         if decoder.isInsideReasoning {
                             reasoningTokenCount += 1
                         }
-                        let decoderContinues = decoder.push(token) { event in
-                            Self.consumeDecodedEvent(event, into: &decodedEvents)
-                        }
+                        let decoderContinues = decoder.push(token) { events.consume($0) }
                         protocolDecoder = decoder
-                        for segment in decodedEvents.takeSegments() {
-                            await Self.send(
-                                segment, responseEntryID: responseEntryID,
-                                reasoningEntryID: reasoningEntryID, channel: channel)
-                        }
-                        if let rejection = decodedEvents.rejectedToolCall {
+                        await Self.sendSegments(
+                            of: &events, responseEntryID: responseEntryID,
+                            reasoningEntryID: reasoningEntryID, channel: channel)
+                        if let rejection = events.rejectedToolCall {
                             throw RejectedToolCallError(rejection)
                         }
-                        if !decoderContinues || !decodedEvents.shouldContinue {
+                        if !decoderContinues {
                             passStop.end(task)
                         }
                     } else {
@@ -1962,18 +1912,20 @@ extension MLXLanguageModel.Executor {
         let endedInsideReasoning: Bool
         if var decoder = protocolDecoder {
             endedInsideReasoning = decoder.isInsideReasoning
-            _ = decoder.finish { event in
-                _ = Self.consumeDecodedEvent(event, into: &decodedEvents)
-                return true
-            }
-            for segment in decodedEvents.takeSegments() {
-                await Self.send(
-                    segment, responseEntryID: responseEntryID,
-                    reasoningEntryID: reasoningEntryID, channel: channel)
-            }
+            _ = decoder.finish { events.consume($0) }
+            await Self.sendSegments(
+                of: &events, responseEntryID: responseEntryID,
+                reasoningEntryID: reasoningEntryID, channel: channel)
             protocolDecoder = decoder
-            if let rejection = decodedEvents.rejectedToolCall {
+            if let rejection = events.rejectedToolCall {
                 throw RejectedToolCallError(rejection)
+            }
+            // This path declares no tools: a protocol decoder then accepts a tool frame the model
+            // wrote, and the frame has nowhere to go. Model output reaches this, so it is logged
+            // rather than asserted.
+            for call in events.toolCalls {
+                Self.protocolLogger.error(
+                    "Dropping a tool call to \(call.function.name) on a turn with no tools")
             }
         } else {
             for segment in collector.finalize() {
@@ -2020,6 +1972,18 @@ extension MLXLanguageModel.Executor {
             await Self.emitReasoning(text, entryID: reasoningEntryID, into: channel)
         case .response(let text):
             await Self.emitResponse(text, entryID: responseEntryID, into: channel)
+        }
+    }
+
+    /// Sends the text that waits in `events`, in the order the model wrote it.
+    static func sendSegments(
+        of events: inout DecodedEvents, responseEntryID: ResponseEntryID,
+        reasoningEntryID: ReasoningEntryID, channel: LanguageModelExecutorGenerationChannel
+    ) async {
+        for segment in events.takeSegments() {
+            await send(
+                segment, responseEntryID: responseEntryID, reasoningEntryID: reasoningEntryID,
+                channel: channel)
         }
     }
 
@@ -2082,20 +2046,79 @@ extension MLXLanguageModel.Executor {
         )
     }
 
-    /// The events of a token-stream decoder on the no-tools reasoning path.
-    struct ReasoningDecodedEvents {
+    /// What a pass decoded from its tokens: its calls, and the text that waits to go to the
+    /// channel.
+    struct DecodedEvents {
+        /// When the answer text of a pass goes out.
+        enum AnswerRelease {
+            /// Each piece at once.
+            case atOnce
+            /// From the first word on. White space alone before a call makes no response entry.
+            case fromFirstWord
+            /// Never: the pass is no place for the answer.
+            case never
+        }
+
+        /// When the next piece of the answer goes out.
+        private var answerRelease: AnswerRelease
+
+        /// The white space that waits for the first word of the answer.
+        private var blankStart = ""
+
         /// The text segments that wait to go to the channel.
-        private(set) var segments: [ReasoningEventEmitter.Segment] = []
+        private var segments: [ReasoningEventEmitter.Segment] = []
 
-        /// The first tool-call-shaped output, which this path cannot execute.
-        var rejectedToolCall: RejectedToolCall?
+        /// The calls of the model, in its order.
+        private(set) var toolCalls: [MLXLMCommon.ToolCall] = []
 
-        /// Whether generation goes on after these events.
-        var shouldContinue = true
+        /// The first tool-call-shaped output that cannot run.
+        private(set) var rejectedToolCall: RejectedToolCall?
 
-        /// Queues one text segment for the channel.
-        mutating func append(_ segment: ReasoningEventEmitter.Segment) {
-            segments.append(segment)
+        /// Creates the record of a pass that decoded nothing yet.
+        ///
+        /// - Parameter answerRelease: When the answer text goes out.
+        init(answerRelease: AnswerRelease) {
+            self.answerRelease = answerRelease
+        }
+
+        /// Records one event of a decoder. After a rejected call it records nothing more.
+        ///
+        /// - Parameter event: The event.
+        /// - Returns: Whether the generation goes on.
+        @discardableResult
+        mutating func consume(_ event: TokenStreamEvent) -> Bool {
+            guard rejectedToolCall == nil else { return false }
+            switch event {
+            case .reasoning(let text): segments.append(.reasoning(text))
+            case .response(let text): append(answer: text)
+            case .toolCall(let call): toolCalls.append(call)
+            case .rejectedToolCall(let rejection):
+                rejectedToolCall = rejection
+                return false
+            case .protocolError(let message): protocolLogger.error("\(message)")
+            case .stop: return false
+            }
+            return true
+        }
+
+        /// Queues a piece of the answer as ``answerRelease`` tells.
+        private mutating func append(answer text: String) {
+            switch answerRelease {
+            case .never: break
+            case .atOnce: segments.append(.response(text))
+            case .fromFirstWord:
+                blankStart += text
+                guard text.contains(where: { !$0.isWhitespace }) else { return }
+                releaseBlankAnswer()
+            }
+        }
+
+        /// Queues the start of the answer that still waits. A pass that wrote no word and no call
+        /// answered with that white space, or with nothing. A rejected call is no answer.
+        mutating func releaseBlankAnswer() {
+            guard answerRelease == .fromFirstWord, rejectedToolCall == nil else { return }
+            segments.append(.response(blankStart))
+            answerRelease = .atOnce
         }
 
         /// Gives the queued segments, and empties the queue.
@@ -2105,36 +2128,6 @@ extension MLXLanguageModel.Executor {
             defer { segments.removeAll() }
             return segments
         }
-    }
-
-    /// Records one event of the no-tools reasoning path.
-    ///
-    /// A tool call stops nothing here: this path declares no tools, a protocol decoder then
-    /// accepts a tool frame the model wrote, and the frame has nowhere to go. Model output
-    /// reaches this, so it is logged rather than asserted.
-    ///
-    /// - Parameters:
-    ///   - event: The event of the decoder.
-    ///   - events: The record of the pass.
-    /// - Returns: Whether the decoder goes on.
-    static func consumeDecodedEvent(
-        _ event: TokenStreamEvent, into events: inout ReasoningDecodedEvents
-    ) -> Bool {
-        switch event {
-        case .reasoning(let text): events.append(.reasoning(text))
-        case .response(let text): events.append(.response(text))
-        case .toolCall(let call):
-            protocolLogger.error(
-                "Dropping a tool call to \(call.function.name) on a turn with no tools")
-        case .rejectedToolCall(let rejection):
-            events.rejectedToolCall = rejection
-            events.shouldContinue = false
-        case .protocolError(let message):
-            protocolLogger.error("\(message)")
-        case .stop:
-            events.shouldContinue = false
-        }
-        return events.shouldContinue
     }
 
     /// Maps a requested reasoning level to a thinking on/off/unspecified

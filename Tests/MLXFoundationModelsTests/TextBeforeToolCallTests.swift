@@ -4,6 +4,7 @@
 
 import Foundation
 import FoundationModels
+import MLX
 import MLXLMCommon
 import Testing
 import os
@@ -30,9 +31,11 @@ private struct ProbeTool: FoundationModels.Tool {
     func call(arguments: ProbeArguments) async throws -> String { "found \(arguments.query)" }
 }
 
+/// What a model writes in a session with tools goes to the reader while the model writes it.
+///
 /// A model can write text and then call a tool in one turn. That text is part of the answer: the
 /// reader gets it before the call, and the transcript keeps it for the next prompt.
-@Suite("Text before a tool call")
+@Suite("The text of a turn with tools")
 struct TextBeforeToolCallTests {
 
     /// The text the scripted model writes before its call.
@@ -50,11 +53,13 @@ struct TextBeforeToolCallTests {
     /// - Parameters:
     ///   - rounds: what the model writes in each generation, in order.
     ///   - respond: the request to the session.
-    /// - Returns: the result of `respond`, the events of the executor, and the transcript.
+    /// - Returns: the result of `respond`, the events of the executor with adjacent text as one,
+    ///   each piece of text and each end of a generation as the executor gave it, and the
+    ///   transcript.
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     private static func run<Result>(
         rounds: [String], _ respond: (LanguageModelSession) async throws -> Result
-    ) async throws -> (result: Result, events: [String], transcript: Transcript) {
+    ) async throws -> Turn<Result> {
         let weights = try makeScriptedWeightsDirectory()
         defer { try? FileManager.default.removeItem(at: weights) }
         // A fresh identity for each run keeps the process-wide model cache out of other tests.
@@ -66,17 +71,58 @@ struct TextBeforeToolCallTests {
             load: { _, _ in makeScriptedContainer(modelID: modelID, rounds: rounds) })
         let session = LanguageModelSession(
             model: model, tools: [ProbeTool()], instructions: nil)
-        let events = OSAllocatedUnfairLock(initialState: [String]())
+        let log = OSAllocatedUnfairLock(initialState: (events: [String](), pieces: [String]()))
         let result = try await MLXLanguageModel.Executor.$generationObserver.withValue({ event in
-            switch event {
-            case .appendText(let text, _, .response): events.withLock { $0.append("text " + text) }
-            case .toolCall(_, let name, _): events.withLock { $0.append("call " + name) }
-            default: break
+            log.withLock { log in
+                switch event {
+                case .appendText(let text, _, .response):
+                    if log.pieces.last != endOfGeneration,
+                        log.events.last?.hasPrefix("text ") == true
+                    {
+                        log.events[log.events.count - 1] += text
+                    } else {
+                        log.events.append("text " + text)
+                    }
+                    log.pieces.append(text)
+                case .toolCall(_, let name, _): log.events.append("call " + name)
+                case .completion: log.pieces.append(endOfGeneration)
+                default: break
+                }
             }
         }) {
             try await respond(session)
         }
-        return (result, events.withLock { $0 }, session.transcript)
+        let (events, pieces) = log.withLock { $0 }
+        return Turn(
+            result: result, events: events, pieces: pieces, transcript: session.transcript)
+    }
+
+    /// What ``run(rounds:_:)`` gives.
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    private struct Turn<Result> {
+        let result: Result
+        let events: [String]
+        let pieces: [String]
+        let transcript: Transcript
+    }
+
+    /// The mark of the end of a generation between the pieces of text.
+    private static let endOfGeneration = "<end>"
+
+    /// The contents a stream shows, and the error that ends it.
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    private static func contents(
+        of session: LanguageModelSession
+    ) async -> (shown: [String], error: (any Error)?) {
+        var shown: [String] = []
+        do {
+            for try await snapshot in session.streamResponse(to: "Use the probe tool.") {
+                shown.append(snapshot.content)
+            }
+            return (shown, nil)
+        } catch {
+            return (shown, error)
+        }
     }
 
     /// The kind of each entry of `transcript`, with the text of a response.
@@ -155,15 +201,100 @@ struct TextBeforeToolCallTests {
     func aStreamShowsTheTextAndThenTheAnswer() async throws {
         guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
         let turn = try await Self.run(rounds: [Self.textBeforeCall + Self.call, Self.answer]) {
-            session in
-            var contents: [String] = []
-            for try await snapshot in session.streamResponse(to: "Use the probe tool.") {
-                contents.append(snapshot.content)
-            }
-            return contents
+            await Self.contents(of: $0)
         }
-        #expect(turn.result.first == Self.textBeforeCall)
-        #expect(turn.result.last == Self.answer)
+        #expect(turn.result.shown.contains(Self.textBeforeCall))
+        #expect(turn.result.shown.last == Self.answer)
+    }
+
+    @Test("An answer arrives in pieces while the model writes it")
+    func anAnswerArrivesInPieces() async throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let turn = try await Self.run(rounds: [Self.answer]) {
+            try await $0.respond(to: "Is it done?").content
+        }
+        #expect(turn.pieces.count > 2)
+        #expect(turn.pieces.last == Self.endOfGeneration)
+        #expect(turn.pieces.dropLast().joined() == Self.answer)
+        #expect(turn.result == Self.answer)
+    }
+
+    @Test(
+        "The transcript holds the reply byte for byte",
+        arguments: ["\n\n The \"probe\" [1] is `<b>` {done}.\n", "a < b", " \n", ""])
+    func theTranscriptHoldsTheReply(reply: String) async throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let turn = try await Self.run(rounds: [reply]) {
+            try await $0.respond(to: "Is it done?").content
+        }
+        #expect(Self.outline(turn.transcript).last == "response " + reply)
+        #expect(turn.result == reply)
+    }
+
+    @Test("White space before a text goes out with its first word")
+    func whiteSpaceWaitsForTheFirstWord() async throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let turn = try await Self.run(rounds: ["\n\n" + Self.answer]) {
+            try await $0.respond(to: "Is it done?").content
+        }
+        #expect(turn.pieces.first == "\n\nT")
+    }
+
+    @Test("A rejected call with no word beside it sends no response text", arguments: ["", "\n\n"])
+    func aRejectedCallAloneSendsNoText(blank: String) async throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let turn = try await Self.run(rounds: [blank + "<tool_call>{broken}</tool_call>"]) {
+            await Self.contents(of: $0)
+        }
+        #expect(turn.result.error is RejectedToolCallError)
+        #expect(turn.events.isEmpty)
+    }
+
+    @Test(
+        "No text of a call that cannot run goes out, and the transcript drops the turn",
+        arguments: [
+            #"<tool_call>{"name":"probe","arg"#,
+            #"<tool_call>{"name":"other","arguments":{}}</tool_call> and more"#,
+            #"<tool_call>{broken}</tool_call> and more"#,
+        ])
+    func noTextOfARejectedCallGoesOut(call: String) async throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let turn = try await Self.run(rounds: [Self.textBeforeCall + call, Self.answer]) {
+            session in
+            await #expect(throws: RejectedToolCallError.self) {
+                try await session.respond(to: "Use the probe tool.")
+            }
+            return try await session.respond(to: "Is it done?").content
+        }
+        #expect(turn.events == ["text " + Self.textBeforeCall, "text " + Self.answer])
+        #expect(turn.result == Self.answer)
+        #expect(
+            Self.outline(turn.transcript).suffix(2) == ["prompt", "response " + Self.answer])
+    }
+
+    @Test("Text that went out before the GPU had no memory does not go out again")
+    func aFailedAnswerIsNotRepeated() async throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        // The generation runs one token ahead, thus the B is lost with the step that fails.
+        let turn = try await Self.run(
+            rounds: ["AB" + ScriptedLanguageModel.outOfMemoryCharacter, Self.answer]
+        ) {
+            await Self.contents(of: $0)
+        }
+        #expect(turn.result.error is MLXError)
+        #expect(turn.events == ["text A"])
+    }
+
+    @Test("White space that waits is no answer: the reply is made on the second try")
+    func waitingWhiteSpaceAllowsASecondTry() async throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let turn = try await Self.run(
+            rounds: ["\n\n" + ScriptedLanguageModel.outOfMemoryCharacter, Self.answer]
+        ) {
+            try await $0.respond(to: "Is it done?").content
+        }
+        #expect(turn.events == ["text " + Self.answer])
+        #expect(turn.result == Self.answer)
     }
 }
 

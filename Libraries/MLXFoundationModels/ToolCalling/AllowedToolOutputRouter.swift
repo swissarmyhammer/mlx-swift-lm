@@ -8,12 +8,7 @@ import MLXLMCommon
 /// Detokenized routing for ordinary, unframed tool-call formats.
 /// Framed protocols are selected by `ToolCallFormat` and bypass this router.
 struct AllowedToolOutputRouter {
-    enum Event: Sendable, Equatable {
-        case reasoning(String)
-        case response(String)
-        case toolCall(MLXLMCommon.ToolCall)
-        case rejectedToolCall(RejectedToolCall)
-    }
+    typealias Event = TokenStreamEvent
 
     private var reasoningEmitter: ReasoningEventEmitter?
     private let toolProcessor: ToolCallProcessor
