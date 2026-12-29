@@ -870,9 +870,10 @@ extension MLXLanguageModel.Executor {
     func withCommittedGeneration<Element: Sendable>(
         plan: ExecutorPromptCachePlan?,
         promptCache: ExecutorPromptCacheSlot,
-        generate: @escaping (
-            _ preparedState: PreparedGenerationState, _ handOff: GenerationHandOff
-        ) throws -> (AsyncStream<Element>, Task<[Int], Never>),
+        generate:
+            @escaping (
+                _ preparedState: PreparedGenerationState, _ handOff: GenerationHandOff
+            ) throws -> (AsyncStream<Element>, Task<[Int], Never>),
         consume: (_ stream: AsyncStream<Element>, _ task: Task<[Int], Never>) async throws -> Void
     ) async throws {
         let prefill = ExecutorPrefillRecorder(promptCache: promptCache)
