@@ -570,7 +570,7 @@ extension MLXLanguageModel.Executor {
         }
 
         var outputBuffer = ""
-        let pass = try Self.runGuidedLoop(
+        let pass = try await Self.runGuidedLoop(
             input: phase.input, checkpointBoundaries: phase.checkpointBoundaries,
             grammar: grammar,
             maxTokens: phase.maxTokens, promptCache: promptCache, speculation: speculation,
@@ -629,13 +629,13 @@ extension MLXLanguageModel.Executor {
     /// The wait must not depend on the respond task making progress —
     /// a cancellation handler runs BEFORE the runtime resumes that
     /// task's suspended continuations, so a wait on the whole `respond`
-    /// deadlocks against its own delivery. Every section therefore
-    /// leaves through a path that needs no cancellation delivery: a
-    /// token-producer task polls its own flag, which the direct
-    /// `cancel()` here sets, and a watcher task reports its end; a
-    /// guided-generation loop polls the respond task's flag, which the
-    /// runtime sets before it runs this handler, and leaves on its own
-    /// thread.
+    /// deadlocks against its own delivery. The runtime also holds the
+    /// status lock of that task while the handler runs, and a task-local
+    /// value, a nested cancellation handler and a suspension each take
+    /// that lock: a forward pass on the respond task would stop there and
+    /// never leave its section. Every section therefore runs on a task of
+    /// its own, which polls its own flag, and the direct `cancel()` here
+    /// sets that flag.
     ///
     /// An `NSCondition` guards the state; every access takes the lock,
     /// which is the synchronization invariant behind
@@ -668,9 +668,25 @@ extension MLXLanguageModel.Executor {
         /// work after the canceller was released.
         func enterSection() throws {
             try Task.checkCancellation()
-            condition.lock()
-            activeSections += 1
-            condition.unlock()
+            try condition.withLock {
+                guard !cancellationRequested else { throw CancellationError() }
+                activeSections += 1
+            }
+        }
+
+        /// Holds a section of its own for `producer` until it ends.
+        ///
+        /// Call it inside the section that made `producer`, thus the
+        /// canceller never finds zero sections between the two. The watcher
+        /// `Task` is deliberately unstructured: it must outlive a `respond`
+        /// the framework abandoned, and it ends the moment the producer does.
+        func track<Value: Sendable>(_ producer: Task<Value, Never>) {
+            condition.withLock { activeSections += 1 }
+            attachCancel { producer.cancel() }
+            Task {
+                _ = await producer.value
+                leaveSection()
+            }
         }
 
         /// Registers the closure that cancels the section's generation.
@@ -722,79 +738,81 @@ extension MLXLanguageModel.Executor {
         }
     }
 
+    /// Runs `body` inside one section of `coordinator`, on a task of its own.
+    ///
+    /// The respond task must not run it: see ``GenerationDrainCoordinator``.
+    /// The new task takes the task-local values of the respond task, and only
+    /// one of the two runs at a time, thus `body` may capture what the respond
+    /// task holds.
+    ///
+    /// - Parameters:
+    ///   - coordinator: the coordinator of the current `respond`.
+    ///   - body: the generation work.
+    /// - Returns: what `body` returned.
+    /// - Throws: `CancellationError` when the respond task is already
+    ///   cancelled, and whatever `body` throws.
+    private static func inSection<Value>(
+        of coordinator: GenerationDrainCoordinator, _ body: @escaping () throws -> Value
+    ) async throws -> Value {
+        try coordinator.enterSection()
+        let body = SendableBox(body)
+        let work = Task {
+            defer { coordinator.leaveSection() }
+            return SendableBox(Result(catching: body.consume()))
+        }
+        coordinator.attachCancel { work.cancel() }
+        return try await work.value.consume().get()
+    }
+
     /// Starts a token-producer task inside a drain-coordinator section.
     ///
-    /// The section is entered BEFORE `make` runs, so a cancellation that
-    /// strikes between the two finds the section active and waits for
-    /// it; ``GenerationDrainCoordinator/attachCancel(_:)`` then cancels
-    /// the fresh producer at registration. The watcher `Task` is
-    /// deliberately unstructured: it must outlive a `respond` the
-    /// framework abandoned, it only awaits the producer and reports its
-    /// end, and it ends the moment the producer does.
+    /// `make` prepares the prompt, which runs forward passes, thus it has a
+    /// section too. The section of the producer starts before that one ends.
     ///
     /// - Parameter make: builds the stream and its producer task.
     /// - Returns: what `make` returned.
     /// - Throws: `CancellationError` when the respond task is already
     ///   cancelled, and whatever `make` throws.
     static func startTrackedGeneration<Element: Sendable, Value: Sendable>(
-        _ make: () throws -> (AsyncStream<Element>, Task<Value, Never>)
-    ) throws -> (AsyncStream<Element>, Task<Value, Never>) {
+        _ make: @escaping () throws -> (AsyncStream<Element>, Task<Value, Never>)
+    ) async throws -> (AsyncStream<Element>, Task<Value, Never>) {
         guard let coordinator = drainCoordinator else { return try make() }
-        try coordinator.enterSection()
-        do {
-            let (stream, task) = try make()
-            coordinator.attachCancel { task.cancel() }
-            Task {
-                _ = await task.value
-                coordinator.leaveSection()
-            }
-            return (stream, task)
-        } catch {
-            coordinator.leaveSection()
-            throw error
+        return try await inSection(of: coordinator) {
+            let (stream, producer) = try make()
+            coordinator.track(producer)
+            return (stream, producer)
         }
     }
 
     /// Runs one guided-generation pass inside a drain-coordinator section.
     ///
-    /// A guided loop runs synchronously on the respond task and polls
-    /// `Task.isCancelled` per token, so it leaves its section on its own
-    /// thread with no cancellation delivery needed. The GPU stream is
-    /// synchronized before the section leaves, thus a canceller that the
-    /// coordinator releases finds the GPU quiet.
+    /// A guided loop is synchronous and polls `Task.isCancelled` per token.
+    /// The GPU stream is synchronized before the section leaves, thus a
+    /// canceller that the coordinator releases finds the GPU quiet.
     ///
     /// The MTP rounds and fallbacks of the pass go into the MTP outcome of
     /// the call, when the model speculates.
-    ///
-    /// A forward of a `ClusterLanguageModel` that fails leaves the respond
-    /// task uncancelled (see ``runGuidedPass(_:)``), thus its cancellation
-    /// handler never waits on the section this same task holds.
     ///
     /// - Parameter body: the guided-generation pass.
     /// - Returns: what `body` returned.
     /// - Throws: `CancellationError` when the respond task is already
     ///   cancelled, and whatever `body` throws.
     static func withGuidedGenerationSection<Value>(
-        _ body: () throws -> Value
-    ) throws -> Value {
+        _ body: @escaping () throws -> Value
+    ) async throws -> Value {
         guard let coordinator = drainCoordinator else {
             return try runGuidedPass(body)
         }
-        try coordinator.enterSection()
-        defer {
-            Stream.gpu.synchronize()
-            coordinator.leaveSection()
+        return try await inSection(of: coordinator) {
+            defer { Stream.gpu.synchronize() }
+            return try runGuidedPass(body)
         }
-        return try runGuidedPass(body)
     }
 
     /// Runs one guided pass, records its MTP outcome, and keeps a failed
-    /// cluster forward from cancelling the respond task.
+    /// cluster forward from cancelling the task of the pass.
     ///
-    /// The pass runs on the respond task, whose cancellation handler waits
-    /// until the guided section of the pass ends. A failed cluster forward
-    /// that cancelled the task would run that handler on the thread of the
-    /// pass, which then waited on itself for the whole quiescence timeout.
+    /// A cancelled pass ends with no error, or with a `CancellationError`.
     /// The forward instead keeps its failure, and the guided loop throws it
     /// at that forward (see `GuidedTarget.checkFailure()`), which ends the
     /// pass at once with the `ClusterModelError` itself.
@@ -852,14 +870,14 @@ extension MLXLanguageModel.Executor {
     func withCommittedGeneration<Element: Sendable>(
         plan: ExecutorPromptCachePlan?,
         promptCache: ExecutorPromptCacheSlot,
-        generate: (
+        generate: @escaping (
             _ preparedState: PreparedGenerationState, _ handOff: GenerationHandOff
         ) throws -> (AsyncStream<Element>, Task<[Int], Never>),
         consume: (_ stream: AsyncStream<Element>, _ task: Task<[Int], Never>) async throws -> Void
     ) async throws {
         let prefill = ExecutorPrefillRecorder(promptCache: promptCache)
         let handOff = ExecutorGenerationHandOff()
-        let (stream, task) = try Self.startTrackedGeneration {
+        let (stream, task) = try await Self.startTrackedGeneration {
             try generate(prefill.record, handOff.generationHandOff)
         }
         do {
@@ -1284,8 +1302,8 @@ extension MLXLanguageModel.Executor {
     /// session to the pass, thus the session then starts cold.
     ///
     /// The plan runs inside the section, because a checkpoint before the end of the prompt feeds
-    /// the model, and a forward of a `ClusterLanguageModel` that fails there must leave the
-    /// respond task uncancelled as the forwards of the loop do (see ``runGuidedPass(_:)``).
+    /// the model, and a forward of a `ClusterLanguageModel` that fails there must keep its
+    /// failure as the forwards of the loop do (see ``runGuidedPass(_:)``).
     ///
     /// The pass prefills with the step of the model the current `respond`
     /// serves (``prefillStepSize``), and builds its caches under the KV-cache
@@ -1312,13 +1330,13 @@ extension MLXLanguageModel.Executor {
         speculation: MTPSpeculation?,
         sampling: GuidedSampling? = nil,
         context: ModelContext,
-        onText: (String) -> Void
-    ) throws -> GuidedPassOutcome {
+        onText: @escaping (String) -> Void
+    ) async throws -> GuidedPassOutcome {
         let handOff = ExecutorGuidedHandOff(promptCache: promptCache)
         var plan: ExecutorPromptCachePlan?
         let generatedTokenCount: Int?
         do {
-            generatedTokenCount = try withGuidedGenerationSection {
+            generatedTokenCount = try await withGuidedGenerationSection {
                 plan = try planPromptCache(
                     promptCache, input: input, parameters: guidedCacheParameters,
                     checkpointBoundaries: checkpointBoundaries, speculation: speculation,
@@ -1666,7 +1684,7 @@ extension MLXLanguageModel.Executor {
             }
         }()
 
-        let pass = try Self.runGuidedLoop(
+        let pass = try await Self.runGuidedLoop(
             input: phase.input, checkpointBoundaries: phase.checkpointBoundaries,
             grammar: grammar.sized(for: phase.maxTokens),
             maxTokens: phase.maxTokens, promptCache: promptCache, speculation: speculation,

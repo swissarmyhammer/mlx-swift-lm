@@ -114,10 +114,9 @@ public final class ClusterLanguageModel: Module, LanguageModel, SuppressedTokens
     /// Runs `body`, in which a forward that fails keeps its failure and leaves the current task
     /// uncancelled.
     ///
-    /// A generation that runs on a task whose cancellation does more than end the generation
-    /// runs here, for example a guided pass on the task of a `respond` whose cancellation
-    /// handler waits for that same pass to end. The generation then calls ``checkFailure()``
-    /// after each forward, and throws the failure itself.
+    /// A generation that must end with the failure, and not as a cancelled one, runs here, for
+    /// example a guided pass. It then calls ``checkFailure()`` after each forward, and throws the
+    /// failure itself.
     ///
     /// - Parameter body: The generation.
     /// - Returns: What `body` returns.

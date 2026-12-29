@@ -4,6 +4,7 @@
 
 import Foundation
 import FoundationModels
+import MLX
 import MLXLMCommon
 import Testing
 
@@ -111,6 +112,59 @@ struct CancelledGenerationDrainTests {
         // then returns the text it streamed so far.
         try await Self.cancelMidDecodeAndExpectDrain(
             turn, forwardSteps: forwardSteps, mayEndNormally: true)
+    }
+
+    /// The work a cancellation can strike before the respond task awaits anything.
+    enum SynchronousSection: CaseIterable {
+        case promptPreparation, guidedPass
+    }
+
+    /// The longest a cancellation of a section that ends at once may take.
+    ///
+    /// It stands far under the 60 s limit of the drain coordinator.
+    private static let promptCancelDeadline = Duration.seconds(10)
+
+    /// The cancelled task holds its status lock while its cancellation handler waits, and a
+    /// task-local value takes that lock. The section therefore enters one only when it sees the
+    /// cancellation, thus the handler already waits for it.
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    @Test(
+        "A cancellation does not wait on work that sets a task-local value",
+        arguments: SynchronousSection.allCases)
+    func cancellationDuringSynchronousWorkReturnsPromptly(section: SynchronousSection) async {
+        let coordinator = MLXLanguageModel.Executor.GenerationDrainCoordinator()
+        let (entered, entry) = AsyncStream<Void>.makeStream()
+        let enterTaskLocalOnceCancelled: @Sendable () -> Void = {
+            entry.finish()
+            while !Task.isCancelled { Thread.sleep(forTimeInterval: 0.001) }
+            withRandomState(MLXRandom.RandomState(seed: 0)) {}
+        }
+        let turn = Task {
+            try await withTaskCancellationHandler {
+                try await MLXLanguageModel.Executor.$drainCoordinator.withValue(coordinator) {
+                    switch section {
+                    case .promptPreparation:
+                        let (_, producer) =
+                            try await MLXLanguageModel.Executor.startTrackedGeneration {
+                                enterTaskLocalOnceCancelled()
+                                return (AsyncStream<Int> { $0.finish() }, Task {})
+                            }
+                        await producer.value
+                    case .guidedPass:
+                        try await MLXLanguageModel.Executor.withGuidedGenerationSection(
+                            enterTaskLocalOnceCancelled)
+                    }
+                }
+            } onCancel: {
+                coordinator.cancelActiveAndAwaitQuiescence()
+            }
+        }
+        for await _ in entered {}
+
+        let elapsed = ContinuousClock().measure { turn.cancel() }
+        _ = await turn.result
+
+        #expect(elapsed < Self.promptCancelDeadline)
     }
 
     /// Builds the model the drain probes cancel.

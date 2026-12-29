@@ -11,7 +11,7 @@ import MLXLMCommon
 /// the tokens it counted with the caches of its target and the MTP drafter continuation where
 /// they end -- until the pass commits its cache.
 ///
-/// The loop runs on the respond task, which then commits, thus one task at a time reads and
+/// The respond task waits for the loop, and then commits, thus one task at a time reads and
 /// writes this box.
 @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
 final class ExecutorGuidedHandOff {

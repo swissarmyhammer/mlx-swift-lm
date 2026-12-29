@@ -86,8 +86,8 @@ struct GuidedPrefillStepSizeTests {
             kind: .json, source: schema, reserveSchemaJSON: schema, maxTokens: maxTokens,
             modelID: modelID, context: context)
         let input = try await context.processor.prepare(input: UserInput(prompt: ""))
-        try MLXLanguageModel.Executor.$prefillStepSize.withValue(prefillStepSize) {
-            _ = try MLXLanguageModel.Executor.runGuidedLoop(
+        try await MLXLanguageModel.Executor.$prefillStepSize.withValue(prefillStepSize) {
+            _ = try await MLXLanguageModel.Executor.runGuidedLoop(
                 input: input, checkpointBoundaries: ExecutorCheckpointBoundaries(),
                 grammar: grammar,
                 maxTokens: maxTokens,

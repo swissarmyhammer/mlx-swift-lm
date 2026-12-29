@@ -153,8 +153,8 @@ struct KVCacheConfigurationOptionTests {
             maxTokens: Self.guidedMaxTokens, modelID: modelID, context: context)
         let input = try await context.processor.prepare(input: UserInput(prompt: ""))
 
-        try MLXLanguageModel.Executor.$kvCache.withValue(KVCacheOptionFixtures.eightBit) {
-            _ = try MLXLanguageModel.Executor.runGuidedLoop(
+        try await MLXLanguageModel.Executor.$kvCache.withValue(KVCacheOptionFixtures.eightBit) {
+            _ = try await MLXLanguageModel.Executor.runGuidedLoop(
                 input: input, checkpointBoundaries: ExecutorCheckpointBoundaries(),
                 grammar: grammar,
                 maxTokens: Self.guidedMaxTokens, promptCache: ExecutorPromptCacheSlot(nil),
