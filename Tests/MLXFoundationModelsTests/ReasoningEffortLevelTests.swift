@@ -15,8 +15,9 @@ import Testing
 ///
 /// The scripted processor states the contract of the Qwen3.8 template
 /// (``Qwen35TemplateContractProcessor``): the reasoning instructions name the level of
-/// `reasoning_effort`, and `xhigh` when it is undefined. A request with no level, or with
-/// thinking off, renders as before. A protocol with no effort key ignores the level.
+/// `reasoning_effort`, and `xhigh` when it is undefined. A request with no level renders as
+/// before. A request with thinking off keeps the level, and only the end of its prompt changes.
+/// A protocol with no effort key ignores the level.
 ///
 /// The executor is available from iOS 27, macOS 27 and visionOS 27. On an earlier system
 /// each test records an issue, thus it fails and does not pass with no assertion.
@@ -78,6 +79,23 @@ struct ReasoningEffortLevelTests {
         }
     }
 
+    @Test func `thinking off keeps the effort of the other turns`() {
+        if #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) {
+            let off = ContextOptions.ReasoningLevel.thinkingOff(keepingEffortOf:)
+            #expect(off(nil) == .custom("no_think"))
+            #expect(off(.deep) == .custom("no_think"))
+            #expect(off(.custom(" Low\n")) == .custom("no_think low"))
+            #expect(off(.custom("no_think low")) == .custom("no_think low"))
+
+            let executor = MLXLanguageModel.Executor.self
+            #expect(executor.thinkingEnabled(for: .custom(" No_Think  LOW ")) == false)
+            #expect(executor.reasoningEffort(for: .custom(" No_Think  LOW ")) == "low")
+            #expect(executor.thinkingEnabled(for: .custom("no_thinking")) == true)
+        } else {
+            Issue.record(Self.unsupportedSystem)
+        }
+    }
+
     // MARK: - The render
 
     @Test("a named level renders its reasoning instructions", arguments: [false, true])
@@ -130,6 +148,25 @@ struct ReasoningEffortLevelTests {
                     Qwen35TemplateContractProcessor.assistantHeader
                         + Qwen35TemplateContractProcessor.closedThinkBlock),
                 "Render: <<<\(render)>>>")
+        } else {
+            Issue.record(Self.unsupportedSystem)
+        }
+    }
+
+    /// The prompt cache of a session is of use for a turn with thinking off only when the
+    /// prompts differ in nothing but the think block at the end.
+    @Test(
+        "at each level, thinking off changes only the think block at the end",
+        arguments: [nil, "xhigh", "medium", "low"] as [String?], [false, true])
+    func thinkingOffChangesOnlyTheEnd(effort: String?, withTools: Bool) async throws {
+        if #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) {
+            let level = effort.map { ContextOptions.ReasoningLevel.custom($0) }
+            let on = try await renderOfOnePass(level: level, withTools: withTools)
+            let off = try await renderOfOnePass(
+                level: .thinkingOff(keepingEffortOf: level), withTools: withTools)
+            #expect(
+                off == on.dropLast(Qwen35TemplateContractProcessor.openThinkBlock.count)
+                    + Qwen35TemplateContractProcessor.closedThinkBlock)
         } else {
             Issue.record(Self.unsupportedSystem)
         }

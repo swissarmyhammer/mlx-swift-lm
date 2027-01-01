@@ -6,7 +6,7 @@ import Testing
 @testable import MLXLMCommon
 
 /// A named reasoning effort level gets to the template under the effort key of the protocol,
-/// only when thinking is on.
+/// when the template renders thinking on. Thinking off as a closed block is such a render.
 ///
 /// The Qwen3.8 template reads `reasoning_effort` (`xhigh` by default, `medium`, `low`). The
 /// Inkling 2 template reads its level and its off value `none` from the same key. A protocol
@@ -46,14 +46,18 @@ struct ReasoningEffortRenderTests {
         #expect(render.additionalContext?[Self.thinkingFlag] as? Bool == true)
     }
 
-    @Test func `a Qwen 3.5 render with thinking off states no level`() throws {
+    /// The template writes the level at the start of the prompt, thus a render that drops it
+    /// shares no prompt cache with the turns that state it.
+    @Test(arguments: [QwenReasoningProtocol.qwen35, QwenReasoningProtocol.qwen4])
+    func `a closed block keeps the level of the turns with thinking on`(
+        config: ReasoningConfig
+    ) throws {
         let withLevel = try ThinkingRender(
-            config: QwenReasoningProtocol.qwen35, thinkingEnabled: false, effort: Self.level)
-        let withoutLevel = try ThinkingRender(
-            config: QwenReasoningProtocol.qwen35, thinkingEnabled: false)
+            config: config, thinkingEnabled: false, effort: Self.level)
+        let withoutLevel = try ThinkingRender(config: config, thinkingEnabled: false)
 
-        #expect(withLevel.additionalContext?[Self.effortKey] == nil)
-        #expect(withLevel.additionalContext?.keys.sorted() == [Self.thinkingFlag])
+        #expect(withLevel.additionalContext?[Self.effortKey] as? String == Self.level)
+        #expect(withLevel.additionalContext?[Self.thinkingFlag] as? Bool == true)
         #expect(withoutLevel.additionalContext?.keys.sorted() == [Self.thinkingFlag])
     }
 

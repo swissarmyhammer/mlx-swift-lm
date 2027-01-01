@@ -46,7 +46,8 @@ public enum QwenReasoningProtocol {
     /// Card `^v3dt28p` measured the two full prefills.
     ///
     /// A named level goes to the template as `reasoning_effort`
-    /// (``ReasoningConfig/effortKey``).
+    /// (``ReasoningConfig/effortKey``), with thinking off too: the template
+    /// writes it into the same system block.
     ///
     /// Qwen3.5 answers from a span that was only closed, thus its hard-budget
     /// transition is ``ReasoningBudgetTransition/immediate``. Qwen publishes no

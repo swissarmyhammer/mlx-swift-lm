@@ -2165,17 +2165,16 @@ extension MLXLanguageModel.Executor {
 
     /// Maps a requested reasoning level to a thinking on/off/unspecified
     /// flag. `nil` (no opinion) defers to the strategy's default; any
-    /// concrete level means "think" (v1 does not modulate depth); only the
-    /// package convention `.custom("no_think")` means "off".
+    /// concrete level means "think" (v1 does not modulate depth); only
+    /// ``FoundationModels/ContextOptions/ReasoningLevel/thinkingOff(keepingEffortOf:)``
+    /// means "off".
     static func thinkingEnabled(for level: ContextOptions.ReasoningLevel?) -> Bool? {
         guard let level else { return nil }
         switch level {
         case .light, .moderate, .deep:
             return true
         case .custom(let value):
-            let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased()
-            return normalized == "no_think" ? false : true
+            return CustomReasoningLevel(value).thinkingEnabled
         @unknown default:
             // A future level we don't recognize → default to thinking on.
             assertionFailure("Unrecognized reasoning level: \(level)")
@@ -2187,15 +2186,14 @@ extension MLXLanguageModel.Executor {
     /// The named reasoning effort level that a requested level sends to the template, or
     /// `nil` to keep the default level of the template.
     ///
-    /// Only a `.custom` level has a name: `.custom("low")` gives `low`. The package convention
-    /// `.custom("no_think")` turns thinking off and names no level. An empty name, the levels
+    /// Only a `.custom` level has a name: `.custom("low")` gives `low`. The level that turns
+    /// thinking off names the effort that it keeps, if any: `.custom("no_think low")` gives
+    /// `low`, and `.custom("no_think")` gives `nil`. An empty name, the levels
     /// `.light`, `.moderate` and `.deep`, and no level give `nil`, thus their renders do not
     /// change. A model whose protocol has no ``ReasoningConfig/effortKey`` ignores the name.
     static func reasoningEffort(for level: ContextOptions.ReasoningLevel?) -> String? {
         guard case .custom(let value) = level else { return nil }
-        let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !normalized.isEmpty, normalized != "no_think" else { return nil }
-        return normalized
+        return CustomReasoningLevel(value).effort
     }
 
     /// The effective thinking state for a `.templateFlag` model: an

@@ -17,6 +17,19 @@ extension ModelLoadingSuite.QwenReasoningTemplateIntegrationTests {
             supportsInlineReasoning: template == .qwen36)
     }
 
+    // The levels that the template of Qwen4 accepts. The other two templates read no level.
+    @Test(
+        arguments: [
+            (QwenTemplate.qwen35, nil), (.qwen36, nil), (.qwen4, nil), (.qwen4, "xhigh"),
+            (.qwen4, "high"), (.qwen4, "low"),
+        ] as [(QwenTemplate, String?)])
+    func thinkingOffChangesOnlyTheEndOfThePrompt(
+        template: QwenTemplate, effort: String?
+    ) async throws {
+        try await QwenReasoningTemplateTests.thinkingOffChangesOnlyTheEnd(
+            tokenizer: template.tokenizer(), format: template.format, effort: effort)
+    }
+
     @Test(arguments: QwenReasoningTemplateTests.Continuation.allCases)
     func liveHybridSessionUsesOnlyMatchingTokens(
         variant: QwenReasoningTemplateTests.Continuation

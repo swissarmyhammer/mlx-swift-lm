@@ -181,6 +181,49 @@ public enum QwenReasoningTemplateTests {
             "enable_thinking=false changed the model's generation prompt")
     }
 
+    /// Checks that a turn with thinking off has the prompt of a turn with thinking on, token for
+    /// token, up to the think block at its end. Only then is the prompt cache of a session of
+    /// use for a turn that turns thinking off.
+    ///
+    /// - Parameters:
+    ///   - tokenizer: the tokenizer with the real template.
+    ///   - format: the think block of the template, and the protocol of its models.
+    ///   - effort: the effort level of both turns, or nil for none.
+    public static func thinkingOffChangesOnlyTheEnd(
+        tokenizer: any Tokenizer, format: QwenThinkFormat, effort: String?
+    ) async throws {
+        let history: [Chat.Message] = [
+            .system("Be terse."), .user("Read README.md."),
+            .assistant("\n\n", toolCalls: [call], reasoning: "\n\(reasoning)\n"),
+            .tool(result, id: "read_fixture"), .assistant("Done."), .user("Sum it up."),
+        ]
+        func prompt(thinking: Bool) async throws -> [Int] {
+            let render = try ThinkingRender(
+                config: format.reasoningProtocol, thinkingEnabled: thinking, effort: effort)
+            return try await render.prepare(
+                UserInput(chat: history, tools: tools),
+                processor: RecordingProcessor(tokenizer: tokenizer), tokenizer: tokenizer
+            ).text.tokens.asArray(Int.self)
+        }
+        let open = tokenizer.encode(text: format.open, addSpecialTokens: false)
+        let closed = tokenizer.encode(text: format.closedBlock, addSpecialTokens: false)
+        let on = try await prompt(thinking: true)
+        let off = try await prompt(thinking: false)
+        let level = effort ?? "no level"
+        try check(
+            Array(on.suffix(open.count)) == open,
+            "The prompt with thinking on does not end with an open think block (\(level))")
+        try check(
+            off == on.dropLast(open.count) + closed,
+            "Thinking off changed more than the think block at the end (\(level))")
+        if let effort {
+            try check(
+                tokenizer.decode(tokenIds: off, skipSpecialTokens: false)
+                    .contains("Reasoning effort is set to \(effort)."),
+                "The prompt with thinking off does not name the level \(effort)")
+        }
+    }
+
     public static func liveContinuation(
         tokenizer: any Tokenizer, format: QwenThinkFormat, variant: Continuation
     ) async throws {

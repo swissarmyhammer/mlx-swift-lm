@@ -360,8 +360,9 @@ public struct ReasoningConfig: Sendable, Equatable {
     /// A render with thinking on and a named level states the level under this key
     /// (``ThinkingRender/init(config:thinkingEnabled:effort:)``). A render with no level
     /// states nothing under it, thus the template keeps its own default level. A render with
-    /// thinking off never states a level. The key can be the key of the thinking flag: the
-    /// Inkling 2 template reads its level and its off value from `reasoning_effort`.
+    /// thinking off states a level only when it keeps the template flag on and closes the
+    /// block (``ThinkingOffRender/closedBlock(_:)``). The key can be the key of the thinking
+    /// flag: the Inkling 2 template reads its level and its off value from `reasoning_effort`.
     public var effortKey: String?
 
     /// Creates a reasoning protocol.

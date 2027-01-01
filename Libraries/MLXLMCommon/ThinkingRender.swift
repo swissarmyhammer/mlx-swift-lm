@@ -64,23 +64,26 @@ public struct ThinkingRender: Sendable {
     ///     render states the default of the strategy.
     ///   - effort: the named reasoning effort level, for example `low`, or `nil` to keep
     ///     the default level of the template. The render states it under the
-    ///     ``ReasoningConfig/effortKey`` of `config` only when thinking is on. A protocol
-    ///     with no effort key ignores it.
+    ///     ``ReasoningConfig/effortKey`` of `config` when the template renders thinking on.
+    ///     That includes thinking off as a closed block: the template writes the level at the
+    ///     start of the prompt, thus the render of thinking off must name the level of the
+    ///     turns with thinking on, or the prompt cache holds no part of it. A protocol with no
+    ///     effort key ignores it.
     /// - Throws: ``ReasoningError/cannotDisableReasoning`` when `false` is
     ///   requested on a strategy that cannot turn thinking off.
     public init(config: ReasoningConfig, thinkingEnabled: Bool?, effort: String? = nil) throws {
         let strategy = config.promptStrategy
         var context = try strategy.additionalContext(forThinkingEnabled: thinkingEnabled)
         let closedBlock = strategy.closedBlock(forThinkingEnabled: thinkingEnabled)
-        if let effort, let effortKey = config.effortKey, closedBlock == nil,
-            case .templateFlag(_, let defaultOn, _) = strategy,
-            thinkingEnabled ?? defaultOn
+        let turnsThinkingOff = strategy.turnsThinkingOff(forThinkingEnabled: thinkingEnabled)
+        if let effort, let effortKey = config.effortKey, case .templateFlag = strategy,
+            !turnsThinkingOff || closedBlock != nil
         {
             context = (context ?? [:]).merging([effortKey: effort]) { _, level in level }
         }
         additionalContext = context
         self.closedBlock = closedBlock
-        turnsThinkingOff = strategy.turnsThinkingOff(forThinkingEnabled: thinkingEnabled)
+        self.turnsThinkingOff = turnsThinkingOff
         self.config = config
     }
 
